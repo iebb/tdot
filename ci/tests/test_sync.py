@@ -27,6 +27,11 @@ class SyncTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 sync.scan(data)
 
+    def test_translation_separators_do_not_look_like_conflicts(self):
+        sync.scan(b'"Format" = "Help us\n================================\nDetails";\n')
+        with self.assertRaisesRegex(RuntimeError, "Unresolved merge markers"):
+            sync.scan(b'<<<<<<< branch\r\nours\r\n=======\r\ntheirs\r\n>>>>>>> upstream\r\n')
+
     def test_clean_merge_keeps_both_sides_without_model(self):
         base = b"a\nb\nc\nd\ne\n"
         ours = b"A\nb\nc\nd\ne\n"
@@ -109,9 +114,38 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(changes, {})
 
     def test_large_snapshot_is_not_limited_to_compare_file_list(self):
-        after = {f"Nagram/Source{i}.swift": b"public code\n" for i in range(320)}
-        changes, _, _, _ = self.plan({}, {}, after)
-        self.assertEqual(len(changes), 320)
+        after = {f"Nagram/Source{i}.swift": b"public code\n" for i in range(7600)}
+        with patch.object(sync, "archive_sources", return_value=after) as archive:
+            changes, _, _, reviews = self.plan({}, {}, after)
+        self.assertEqual(changes, after)
+        self.assertFalse(reviews)
+        self.assertEqual(archive.call_count, 1)
+        sync.validate_changes(changes)
+
+    def test_new_clean_source_is_checked_for_credentials(self):
+        changes, _, _, _ = self.plan({}, {}, {"Nagram/New.swift": b'APP_HASH = "' + b'a' * 32 + b'"'})
+        with self.assertRaisesRegex(RuntimeError, "Potential credential"):
+            sync.validate_changes(changes)
+
+    def test_publisher_batches_text_and_preserves_dependency_objects(self):
+        sources = {f"Nagram/File{i}.swift": b"public code\n" for i in range(501)}
+        sources["dependency"] = b"a" * 40
+        with patch.object(sync, "api", side_effect=[{"sha": "first"}, {"sha": "last"}]) as api:
+            result = sync.publish_tree("parent", sources, {"dependency": "160000"})
+        first, last = [call.args[2] for call in api.call_args_list]
+        self.assertEqual(result, "last")
+        self.assertEqual(len(first["tree"]), 500)
+        self.assertEqual(first["tree"][0]["content"], "public code\n")
+        self.assertEqual(last["base_tree"], "first")
+        self.assertEqual(last["tree"][-1], {"path": "dependency", "mode": "160000", "type": "commit", "sha": "a" * 40})
+
+    def test_deferral_has_distinct_workflow_status_and_summary(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output, summary = Path(folder) / "outputs", Path(folder) / "summary"
+            with patch.dict(os.environ, {"GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary)}):
+                sync.sync_status("deferred", "Sync deferred after an invalid model response.")
+            self.assertEqual(output.read_text(), "status=deferred\n")
+            self.assertIn("Sync deferred after an invalid model response.", summary.read_text())
 
     def test_submodule_and_executable_modes_follow_upstream(self):
         path = "third-party/library"
@@ -209,7 +243,7 @@ class SyncTests(unittest.TestCase):
     def test_daily_budget(self):
         reviewer = sync.Reviewer()
         reviewer.calls = sync.MAX_CALLS
-        with self.assertRaises(RuntimeError):
+        with self.assertRaises(sync.DeferredSync):
             reviewer.ask("Review", {})
 
     def test_empty_dispatch_response(self):

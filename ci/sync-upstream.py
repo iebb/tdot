@@ -11,7 +11,9 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -19,10 +21,18 @@ import urllib.request
 UPSTREAM = "NextAlone/Nagram-iOS"
 REPO = "iebb/tdot"
 GENERATED = {"versions.json", "README.md", "docs/upstream-sync.md"}
+RELEASE_FILES = {"build-system/example-configuration/variables.bzl", "build-system/verify.sh",
+                 "sync-proposal.json"}
 TOOLCHAIN_KEYS = {"xcode", "deploy_xcode", "bazel", "macos"}
 OWNED_ROOTS = (".github/", "ci/", "docs/", "scripts/", "build/", "build-input/", ".git/", ".jj/")
-MAX_CALLS = 18
+MAX_CALLS = 40
 FREE_MODELS = ["poolside/laguna-s-2.1:free", "nvidia/nemotron-3-ultra-550b-a55b:free", "cohere/north-mini-code:free"]
+MAX_SOURCE_BYTES = 512_000_000
+MAX_FILE_BYTES = 64_000_000
+MARKER = re.compile(rb"(?m)^(?:<{7}|>{7}|\|{7})(?:[ \t]+[^\r\n]*)?\r?$")
+ROLE_BADGE = re.compile(r"(?i)(?:developer|sponsor|donator)(?:User)?Ids\s*[:=]|\bNagramProfileBadge\w*")
+LOCALIZATION_ROW = re.compile(rb'^"([^"\r\n]+)"[ \t]*=.*;[ \t]*\r?$', re.MULTILINE)
+ROLE_BADGE_VIEW = re.compile(rb"(?ms)^private final class NagramProfileBadgeView: UIControl \{\r?\n.*?^\}\r?\n")
 POLICY = """Maintain t. as the latest Nagram plus its existing Ayu overlay.
 Use three-way semantics: if only one side changed a value from BASE, keep that
 change. Adjacent independent edits must both survive even when diff3 groups them
@@ -86,7 +96,7 @@ def allowed(path):
     # These files belong to t., regardless of upstream rename/status. Everything
     # else (including Bazel, build-system and new source directories) follows Nagram.
     return (bool(p.parts) and path == str(p) and not p.is_absolute() and ".." not in p.parts and
-            not path.startswith(OWNED_ROOTS) and path not in GENERATED and
+            not path.startswith(OWNED_ROOTS) and path not in GENERATED | RELEASE_FILES and
             not any(part in {".git", ".jj"} or part.startswith(".env") for part in p.parts) and
             p.name not in {".gitignore", ".gitattributes", ".gitlab-ci.yml",
                            "local.bazelrc", "build_number_offset"} and
@@ -129,6 +139,31 @@ def source(repo, entry):
     return source_blob(repo, entry["sha"])
 
 
+def archive_sources(revision, entries):
+    """Read changed blobs from one pinned archive, without extracting files."""
+    result = {}
+    archive_url = f"https://codeload.github.com/{UPSTREAM}/tar.gz/{revision}"
+    with urllib.request.urlopen(archive_url, timeout=120) as response:
+        with tarfile.open(fileobj=response, mode="r|gz") as archive:
+            for member in archive:
+                path = member.name.partition("/")[2]
+                if path not in entries:
+                    continue
+                if member.issym():
+                    data = member.linkname.encode()
+                elif member.isfile() and member.size <= MAX_FILE_BYTES:
+                    data = archive.extractfile(member).read()
+                else:
+                    raise RuntimeError("Unsupported member in the upstream source archive")
+                sha = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+                if sha != entries[path]["sha"]:
+                    raise RuntimeError(f"Upstream source archive differs from the pinned tree at {path}")
+                result[path] = data
+    if result.keys() != entries.keys():
+        raise RuntimeError("Pinned upstream source archive is incomplete")
+    return result
+
+
 def text_delta(before, after):
     try:
         if b"\0" in (before or b"") + (after or b""):
@@ -148,7 +183,7 @@ def scan(data):
                 r'(?i)(?:api_id|APP_ID)\s*[=:]\s*[\"\x27]?\d{4,}']
     if any(re.search(pattern, text) for pattern in patterns):
         raise RuntimeError("Potential credential in source; refusing to send or publish it")
-    if re.search(r"(?m)^(?:<<<<<<<|\|\|\|\|\|\|\||=======|>>>>>>>)", text):
+    if MARKER.search(data):
         raise RuntimeError("Unresolved merge markers")
 
 
@@ -158,6 +193,7 @@ class Reviewer:
 
     def ask(self, task, payload):
         payload = dict(payload)
+        last_failure = "decision blocked"
         for attempt in range(len(FREE_MODELS)):
             try:
                 answer = self.request(task, payload, attempt)
@@ -188,16 +224,15 @@ class Reviewer:
             except DeferredSync:
                 raise
             except RuntimeError as error:
-                if self.calls >= MAX_CALLS:
-                    raise
-                payload["retryReason"] = str(error)
-                print("Automatic decision retry: " + str(error), flush=True)
+                last_failure = str(error)
+                payload["retryReason"] = last_failure
+                print("Automatic decision retry: " + last_failure, flush=True)
             print("Retrying the automatic decision with another free coding model.")
-        raise DeferredSync("Free models could not produce a valid automatic decision; unchanged source will be retried next daily run")
+        raise DeferredSync(f"Free models could not produce a valid decision ({last_failure}); next daily run will retry")
 
     def request(self, task, payload, attempt=0):
         if self.calls >= MAX_CALLS:
-            raise RuntimeError("Daily free-model budget exhausted; retry next daily run")
+            raise DeferredSync("Daily free-model budget exhausted; next daily run will retry")
         self.calls += 1
         content = json.dumps(payload, ensure_ascii=False)
         scan(content.encode())
@@ -277,6 +312,23 @@ def merge(path, base, ours, theirs, reviewer):
     if ours is None or theirs is None:
         return ours
     base = base or b""
+    if path.endswith("/PeerInfoHeaderNode.swift") and not ROLE_BADGE_VIEW.search(ours):
+        # The upstream view can move independently of its callers. Strip the
+        # removed class on both comparison sides so a move can't restore it.
+        base, theirs = ROLE_BADGE_VIEW.sub(b"", base), ROLE_BADGE_VIEW.sub(b"", theirs)
+    if path.endswith("/NagramLocalizable.strings"):
+        # Upstream reorganizes sections, while t. keeps existing settings labels
+        # and branding. Resolve each key independently of its file position.
+        upstream_values = {match[1]: match[0] for match in LOCALIZATION_ROW.finditer(theirs)}
+        base_rows = {match[1]: match[0] for match in LOCALIZATION_ROW.finditer(base)}
+        local_keys = {match[1] for match in LOCALIZATION_ROW.finditer(ours)}
+        def update_label(match):
+            key = match[1]
+            return upstream_values.get(key, match[0]) if match[0] == base_rows.get(key) else match[0]
+        localized = LOCALIZATION_ROW.sub(update_label, ours)
+        new_rows = [row for key, row in upstream_values.items()
+                    if key not in local_keys and key not in base_rows and not key.startswith(b"Nagram.ProfileBadge.")]
+        return localized.rstrip() + b"\n" + (b"\n".join(new_rows) + b"\n" if new_rows else b"")
     try:
         if b"\0" in ours + base + theirs:
             raise UnicodeDecodeError("utf-8", b"\0", 0, 1, "binary")
@@ -289,17 +341,40 @@ def merge(path, base, ours, theirs, reviewer):
         files = [Path(folder) / name for name in ("ours", "base", "upstream")]
         for file, content in zip(files, contents):
             file.write_text(content)
-        result = subprocess.run(["diff3", "-m", *map(str, files)], capture_output=True, text=True)
+        result = subprocess.run(["diff3", "-m", "-A", "-L", "OURS", "-L", "BASE", "-L", "UPSTREAM",
+                                 *map(str, files)], capture_output=True)
     if result.returncode not in (0, 1):
         raise RuntimeError("Three-way merge failed")
-    if result.returncode == 1 and path.startswith("Nagram/SettingsUI/"):
+    output = result.stdout.decode()
+    # diff3 -A also reports regions where both sides made the same edit.
+    block = r"(?:(?!^(?:<<<<<<<|>>>>>>>)).)*?"
+    output = re.sub(rf"^<<<<<<< BASE\n{block}^=======\n({block})^>>>>>>> UPSTREAM\n",
+                    r"\1", output, flags=re.MULTILINE | re.DOTALL)
+    output = re.sub(rf"^<<<<<<< OURS\n({block})^\|\|\|\|\|\|\| BASE\n{block}^>>>>>>> BASE\n",
+                    r"\1", output, flags=re.MULTILINE | re.DOTALL)
+    pattern = re.compile(r"^<<<<<<< OURS\n(.*?)^\|\|\|\|\|\|\| BASE\n(.*?)^=======\n(.*?)^>>>>>>> UPSTREAM\n",
+                         re.MULTILINE | re.DOTALL)
+    def independent(match):
+        ours, base, upstream = match.groups()
+        if ours == base:
+            return upstream
+        if upstream == base or ours == upstream:
+            return ours
+        rows = [text.splitlines(keepends=True) for text in (ours, base, upstream)]
+        if len(rows[0]) != len(rows[1]) or len(rows[1]) != len(rows[2]):
+            return match[0]
+        merged = []
+        for left, old, right in zip(*rows):
+            if left != old and right != old and left != right:
+                return match[0]
+            merged.append(right if left == old else left)
+        return "".join(merged)
+    output = pattern.sub(independent, output)
+    if pattern.search(output) and path.startswith("Nagram/SettingsUI/"):
         # Settings tab/namespace changes cross hunk boundaries. Review the whole
         # file so the model can reconcile declarations, callers and link aliases.
-        settings_payload = {"path": path, "ours": contents[0], "base": contents[1], "upstream": contents[2],
+        settings_payload = {"path": path, "ours": contents[0], "upstreamDiff": text_delta(base, theirs),
                             "categoryHub": Path("Nagram/SettingsUI/TDotSettingsCategoriesController.swift").read_text()[:4000]}
-        upstream_diff = text_delta(base, theirs)
-        if len(json.dumps(settings_payload, ensure_ascii=False)) + len(upstream_diff) < 380_000:
-            settings_payload["upstreamDiff"] = upstream_diff
         answer = reviewer.ask('Resolve complete file: use OURS as the foundation, integrate upstream functional changes and new link aliases (see upstreamDiff), and preserve our eight-category layout and all existing callbacks. Return decision merge with minimal exact before/after textual edits to OURS in the edits array; set content empty. Every before string must be copied verbatim from OURS (never from BASE or UPSTREAM) with enough surrounding lines to occur in OURS exactly once. Do not copy the entire file. An empty edits array is allowed only when upstream changes are entirely covered by our explicit UI exception. Or return block, a reason in content, and empty edits. Annotate new downstream integration sites with // MARK: NEXTGRAM.',
                               settings_payload)
         if answer.get("decision") != "merge" or not isinstance(answer.get("edits"), list):
@@ -319,13 +394,9 @@ def merge(path, base, ours, theirs, reviewer):
         output = output.encode()
         scan(output)
         return output
-    pattern = r"(?m)^<<<<<<< .*?\n(.*?)^\|\|\|\|\|\|\| .*?\n(.*?)^=======\n(.*?)^>>>>>>> .*?\n"
     def resolve(match):
-        context = {"before": result.stdout[max(0, match.start()-2000):match.start()],
-                   "after": result.stdout[match.end():match.end()+2000]}
-        if path.startswith("Nagram/SettingsUI/"):
-            context["currentDeclarations"] = contents[0][:4000]
-            context["categoryHub"] = Path("Nagram/SettingsUI/TDotSettingsCategoriesController.swift").read_text()[:2000]
+        context = {"before": output[max(0, match.start()-1500):match.start()],
+                   "after": output[match.end():match.end()+1500]}
         answer = reviewer.ask('Resolve only this conflict. Return {"decision":"merge","content":"complete resolved hunk"} or {"decision":"block"}.',
                               {"path": path, "context": context, "ours": match[1], "base": match[2], "upstream": match[3]})
         if answer.get("decision") != "merge" or not isinstance(answer.get("content"), str):
@@ -336,8 +407,8 @@ def merge(path, base, ours, theirs, reviewer):
             raise RuntimeError("No valid automatic conflict resolution in " + path + "; retry next daily run")
         resolved = answer["content"]
         scan(resolved.encode())
-        return resolved if resolved.endswith("\n") else resolved + "\n"
-    output = re.sub(pattern, resolve, result.stdout, flags=re.DOTALL)
+        return resolved if not resolved or resolved.endswith("\n") else resolved + "\n"
+    output = pattern.sub(resolve, output)
     scan(output.encode())
     return output.encode()
 
@@ -356,7 +427,7 @@ def retain_localization_keys(ours, merged):
 
 def validate_changes(changes, modes=None, renames=None):
     modes, renames = modes or {}, renames or {}
-    if not changes or len(changes) > 5000:
+    if not changes or len(changes) > 100_000:
         raise RuntimeError("Unexpected change count")
     total = 0
     for path, value in changes.items():
@@ -365,7 +436,7 @@ def validate_changes(changes, modes=None, renames=None):
         if value is not None:
             total += len(value)
             scan(value)
-            if len(value) > 64_000_000:
+            if len(value) > MAX_FILE_BYTES:
                 raise RuntimeError("Changed file exceeds sync budget")
         mode = modes.get(path, "100644")
         if mode not in {"100644", "100755", "120000", "160000"}:
@@ -377,7 +448,7 @@ def validate_changes(changes, modes=None, renames=None):
             resolved = os.path.normpath(str(PurePosixPath(path).parent / target))
             if target.is_absolute() or not allowed(resolved):
                 raise RuntimeError("Source symlink points outside public app source")
-    if total > 128_000_000:
+    if total > MAX_SOURCE_BYTES:
         raise RuntimeError("Sync exceeds source budget")
     # Preserve all existing settings keys/callback rows and downstream category IDs.
     for path, value in changes.items():
@@ -388,6 +459,8 @@ def validate_changes(changes, modes=None, renames=None):
                 raise RuntimeError("Invalid source rename")
             value = changes[destination]
         if Path(path).is_symlink() or not Path(path).is_file():
+            if value is not None and ROLE_BADGE.search(value.decode("utf-8", errors="replace")):
+                raise RuntimeError(f"A removed UID-based role badge was reintroduced in {path}")
             continue
         old = Path(path).read_text(errors="replace")
         new = "" if value is None else value.decode("utf-8", errors="replace")
@@ -410,31 +483,31 @@ def validate_changes(changes, modes=None, renames=None):
         for token in ("allowSecretChatScreenshots", "TDotSettingsCategory", "AyuSync"):
             if token in old and token not in new:
                 raise RuntimeError("A protected downstream integration was removed")
-        added = "\n".join(line[1:] for line in difflib.unified_diff(old.splitlines(), new.splitlines())
-                          if line.startswith("+") and not line.startswith("+++"))
-        if re.search(r'(?i)(?:developer|sponsor|donator)(?:User)?Ids\s*[:=]', added):
-            raise RuntimeError("A removed UID-based role list was reintroduced")
+        if ROLE_BADGE.search(new):
+            added = set(new.splitlines()) - set(old.splitlines())
+            if any(ROLE_BADGE.search(line) for line in added):
+                raise RuntimeError(f"A removed UID-based role badge was reintroduced in {path}")
 
 
 def review_changes(changes, reviewer, upstream_deltas=None, attempt=0):
     chunks = []
     upstream_deltas = upstream_deltas or {}
-    for path in sorted(set(changes) | set(upstream_deltas)):
+    for path in sorted(upstream_deltas):
         if path in GENERATED:
             continue
         old = Path(path).read_bytes() if Path(path).is_file() and not Path(path).is_symlink() else b""
         value = changes.get(path, old)
         delta = text_delta(old, value)
         chunks.append("\nFILE: " + path + "\nEXPECTED UPSTREAM DELTA:\n" + upstream_deltas.get(path, "") + "\nPROPOSED DOWNSTREAM DELTA:\n" + delta)
-    # Review every line, batching files to stay within the free daily quota.
-    delta = "".join(chunks)
-    for start in range(0, len(delta), 50_000):
+    # Only settings reorganizations need a second semantic review. Straight
+    # upstream copies, mechanical merges and individual hunks use source checks.
+    for chunk in chunks:
         answer = reviewer.ask('Review proposed source deltas against the expected upstream changes and policy. Require unrelated upstream behavior and preserve our explicit UI exception. Binary overlay conflicts retain our asset; dependency commits follow upstream. If correct return decision approve, content empty and repairs empty. If corrections are needed, return decision repair with minimal exact before/after replacements against the proposed downstream file in repairs, including each path. Do not request human review. Keep existing settings and integrate missing upstream settings into our category-based groups, not upstream tabs. Annotate new downstream integration sites with // MARK: NEXTGRAM.',
-                              {"diff": delta[start:start + 50_000]})
+                              {"diff": chunk})
         if answer.get("decision") == "repair" and attempt < 2 and answer.get("repairs"):
             for edit in answer["repairs"]:
                 path = edit.get("path", "")
-                if not allowed(path):
+                if not allowed(path) or path not in upstream_deltas:
                     raise RuntimeError("Automatic repair attempted a private or release-owned path")
                 current = changes.get(path, Path(path).read_bytes() if Path(path).is_file() else b"")
                 before, after = edit.get("before"), edit.get("after")
@@ -459,9 +532,11 @@ def synced_versions(upstream, latest):
 
 def plan_changes(pin, latest, head, reviewer):
     before, after, current = snapshot(UPSTREAM, pin), snapshot(UPSTREAM, latest), snapshot(REPO, head)
+    def identity(entry):
+        return (entry["sha"], entry["mode"]) if entry else None
+
     changed = {path for path in set(before) | set(after)
-               if (before.get(path) or {}).get("sha") != (after.get(path) or {}).get("sha") or
-                  (before.get(path) or {}).get("mode") != (after.get(path) or {}).get("mode")}
+               if allowed(path) and identity(before.get(path)) != identity(after.get(path))}
     # Compare's rename hints are optional. Tree diff remains complete even when
     # upstream history is rewritten or GitHub truncates its 300-file compare.
     try:
@@ -470,41 +545,69 @@ def plan_changes(pin, latest, head, reviewer):
         comparison = {} # Rename hints are optional; never omit tree differences.
     renames = {e["previous_filename"]: e["filename"] for e in comparison.get("files", [])
                if e.get("status") == "renamed" and allowed(e["filename"]) and allowed(e["previous_filename"])}
+    additions = {}
+    for new in changed - set(before):
+        additions.setdefault(after[new]["sha"], []).append(new)
     for old in sorted(changed - set(after)):
-        candidates = [new for new in changed - set(before) if after[new]["sha"] == before[old]["sha"] and allowed(new)]
-        if allowed(old) and len(candidates) == 1 and candidates[0] not in renames.values():
+        candidates = additions.get(before[old]["sha"], [])
+        if old not in renames and len(candidates) == 1 and candidates[0] not in renames.values():
             renames[old] = candidates[0]
     changes, modes, upstream_deltas = {}, {}, {}
     destinations = {new: old for old, new in renames.items()}
+    requested = {path: after[path] for path in changed & after.keys()
+                 if after[path]["mode"] != "160000" and identity(after[path]) != identity(current.get(path))}
+    archive = archive_sources(latest, requested) if len(requested) > 400 else {}
     for path in sorted(changed | set(destinations)):
         if not allowed(path) or path in renames:
             continue
         old_path = destinations.get(path, path)
         base_entry, new_entry = before.get(old_path), after.get(path)
         our_entry = current.get(path) or (current.get(old_path) if path in destinations else None)
-        base, theirs, ours = source(UPSTREAM, base_entry), source(UPSTREAM, new_entry), source(REPO, our_entry)
-        for data in (base, theirs, ours):
-            if data is not None:
-                scan(data)
+        if path not in destinations and identity(new_entry) == identity(our_entry):
+            continue
+        # Git object identity establishes which side changed without reading the
+        # historical upstream blob or sending an ordinary update to a model.
+        theirs = archive[path] if path in archive else source(UPSTREAM, new_entry)
         mode = (new_entry or our_entry or base_entry)["mode"]
-        if mode == "160000":
+        if path not in destinations and (mode == "160000" or
+                (identity(our_entry) == identity(base_entry) and not path.endswith("/NagramLocalizable.strings"))):
             # Dependency commits follow canonical Nagram. They are hydrated from
             # the exact upstream checkout for the candidate's native build.
-            value = theirs
-        else:
-            value = merge(path, base, ours, theirs, reviewer)
-            if value == ours and our_entry:
-                mode = our_entry["mode"] if our_entry["mode"] != (base_entry or {}).get("mode") else mode
+            changes[path], modes[path] = theirs, mode
+            continue
+        base = source(UPSTREAM, base_entry)
+        ours = source(REPO, our_entry)
+        try:
+            for data in (base, theirs, ours):
+                if data is not None:
+                    scan(data)
+            model_calls = reviewer.calls
+            value = theirs if mode == "160000" else merge(path, base, ours, theirs, reviewer)
+        except (RuntimeError, DeferredSync) as error:
+            raise type(error)(f"{path}: {error}") from None
+        if value == ours and our_entry and our_entry["mode"] != (base_entry or {}).get("mode"):
+            mode = our_entry["mode"]
         if path.endswith("/NagramLocalizable.strings"):
             value = retain_localization_keys(ours, value)
-        original = source(REPO, current[path]) if path in current else None
-        upstream_deltas[path] = ("RENAMED FROM " + old_path + "\n" if path in destinations else "") + text_delta(base, theirs)
+        if reviewer.calls > model_calls and path.startswith("Nagram/SettingsUI/"):
+            upstream_deltas[path] = text_delta(base, theirs)
+        original = ours if path not in destinations else source(REPO, current.get(path))
         if value != original or (value is not None and mode != (current.get(path) or {}).get("mode")):
             changes[path], modes[path] = value, mode
         if path in destinations and old_path in current:
             changes[path], modes[path] = value, mode
             changes[old_path], modes[old_path] = None, current[old_path]["mode"]
     return changes, modes, {old: new for old, new in renames.items() if old in changes}, upstream_deltas
+
+
+def sync_status(status, summary):
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            output.write(f"status={status}\n")
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as output:
+            output.write(f"### Nagram sync\n\n{summary}\n")
+    print(summary)
 
 
 def prepare(smoke=False):
@@ -523,11 +626,11 @@ def prepare(smoke=False):
     pin = json.loads(Path("versions.json").read_text())["nagram_revision"]
     latest = api(UPSTREAM, "/commits/HEAD")["sha"]
     if latest == pin:
-        print("Nagram is current; no commit or release needed.")
+        sync_status("current", f"Already current at Nagram `{pin[:12]}`.")
         return
     runs = api(REPO, "/actions/workflows/build.yml/runs?per_page=30")["workflow_runs"]
     if any(run["status"] != "completed" for run in runs):
-        print("A release is already running; preserving it until the next daily check.")
+        sync_status("deferred", "Sync deferred while the current release is running.")
         return
     changes, modes, renames, upstream_deltas = plan_changes(pin, latest, head, reviewer)
     versions = synced_versions(json.loads(blob(UPSTREAM, latest, "versions.json")), latest)
@@ -545,7 +648,47 @@ def prepare(smoke=False):
     Path("sync-proposal.json").write_text(json.dumps(proposal))
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         output.write("changed=true\n")
-    print(f"Validated {len(changes)} snapshot changes; no upstream history imported.")
+    sync_status("candidate", f"Prepared {len(changes)} source changes at Nagram `{latest[:12]}` for signed validation.")
+
+
+def publish_tree(base_tree, changes, modes):
+    # Send inline UTF-8 source in bounded requests. GitHub's content-write
+    # limits apply even when a blob is reused, so avoid a request per text file.
+    tree = []
+    encoded_size = 0
+    blobs = {}
+    next_write = 0
+    for path, data in changes.items():
+        mode = modes.get(path, "100644")
+        entry = {"path": path, "mode": mode, "type": "commit" if mode == "160000" else "blob"}
+        if data is None or mode == "160000":
+            entry["sha"] = None if data is None else data.decode()
+        else:
+            text = None
+            if len(data) <= 1_000_000 and b"\0" not in data:
+                try:
+                    text = data.decode()
+                except UnicodeDecodeError:
+                    pass
+            if text is not None:
+                entry["content"] = text
+            else:
+                digest = hashlib.sha256(data).digest()
+                if digest not in blobs:
+                    time.sleep(max(0, next_write - time.monotonic()))
+                    blobs[digest] = api(REPO, "/git/blobs", {
+                        "encoding": "base64", "content": base64.b64encode(data).decode()})["sha"]
+                    next_write = time.monotonic() + 1
+                entry["sha"] = blobs[digest]
+        size = len(json.dumps(entry))
+        if tree and (len(tree) >= 500 or encoded_size + size > 4_000_000):
+            base_tree = api(REPO, "/git/trees", {"base_tree": base_tree, "tree": tree})["sha"]
+            tree, encoded_size = [], 0
+        tree.append(entry)
+        encoded_size += size
+    if tree:
+        base_tree = api(REPO, "/git/trees", {"base_tree": base_tree, "tree": tree})["sha"]
+    return base_tree
 
 
 def publish():
@@ -566,21 +709,15 @@ def publish():
                                 ("docs/upstream-sync.md", old_pin, proposal["upstream"])):
         if changes.get(path) != Path(path).read_text().replace(before, after, 1).encode():
             raise RuntimeError("Unexpected change to protected documentation")
-    tree = []
-    for path, data in changes.items():
-        mode = modes.get(path, "100755" if Path(path).exists() and Path(path).stat().st_mode & 0o111 else "100644")
-        if mode == "160000":
-            sha = None if data is None else data.decode()
-        else:
-            sha = None if data is None else api(REPO, "/git/blobs", {"encoding": "base64", "content": base64.b64encode(data).decode()})["sha"]
-        tree.append({"path": path, "mode": mode, "type": "commit" if mode == "160000" else "blob", "sha": sha})
-    new_tree = api(REPO, "/git/trees", {"base_tree": current["commit"]["tree"]["sha"], "tree": tree})["sha"]
+    new_tree = publish_tree(current["commit"]["tree"]["sha"], changes, modes)
+    if api(UPSTREAM, "/commits/HEAD")["sha"] != proposal["upstream"]:
+        raise RuntimeError("Nagram advanced while writing source objects; the next daily run will retry")
     commit = api(REPO, "/git/commits", {"message": "chore: sync Nagram " + proposal["upstream"][:12],
                  "tree": new_tree, "parents": [current["sha"]]})["sha"]
     api(REPO, "/git/refs/heads/master", {"sha": commit, "force": False}, "PATCH")
     # GITHUB_TOKEN pushes do not trigger push workflows. Dispatch explicitly.
     api(REPO, "/actions/workflows/build.yml/dispatches", {"ref": "master", "inputs": {"distribution": "testflight"}})
-    print("Published single-parent snapshot on master and dispatched signed CI.")
+    sync_status("published", f"Published Nagram `{proposal['upstream'][:12]}` on master as `{commit[:12]}` and dispatched signed CI.")
 
 
 def apply_proposal():
@@ -697,7 +834,7 @@ if __name__ == "__main__":
         else:
             prepare(args.smoke)
     except DeferredSync as error:
-        print("Sync deferred: " + str(error))
+        sync_status("deferred", "Sync deferred: " + str(error))
     except (RuntimeError, KeyError, ValueError, OSError) as error:
         # Never echo model text, API response bodies or credentials into logs.
         print("Sync stopped: " + (str(error) if isinstance(error, RuntimeError) else type(error).__name__))
