@@ -210,7 +210,7 @@ class SyncTests(unittest.TestCase):
     def test_source_review_repairs_omitted_behavior_without_human_approval(self):
         changes = {"Nagram/Example.swift": b"overlay\n"}
         reviewer = sync.Reviewer()
-        answers = [{"decision": "repair", "repairs": [{"path": "Nagram/Example.swift", "before": "overlay\n", "after": "overlay + upstream\n"}]}, {"decision": "approve"}]
+        answers = [{"decision": "repair", "edits": [{"startLine": 1, "endLine": 1, "replacement": "overlay + upstream\n"}]}, {"decision": "approve"}]
         with patch.object(reviewer, "ask", side_effect=answers):
             sync.review_changes(changes, reviewer, {"Nagram/Example.swift": "upstream feature"})
         self.assertEqual(changes["Nagram/Example.swift"], b"overlay + upstream\n")

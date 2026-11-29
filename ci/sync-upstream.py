@@ -239,13 +239,14 @@ class Reviewer:
         payload = dict(payload)
         last_failure = "decision blocked"
         original = payload.get("ours")
-        if task.startswith("Resolve complete file") and isinstance(original, str):
+        numbered = isinstance(original, str) and task.startswith(("Resolve complete file", "Review proposed"))
+        if numbered:
             payload["ours"] = "\n".join(f"{index}: {line}" for index, line in enumerate(original.splitlines(), 1))
         for attempt in range(len(FREE_MODELS)):
             try:
                 answer = self.request(task, payload, attempt)
                 if answer.get("decision") != "block":
-                    if task.startswith("Resolve complete file") and isinstance(original, str):
+                    if numbered and answer.get("decision") in {"merge", "repair"}:
                         preview = numbered_edits(original, answer.get("edits"))
                         validate_settings_ui(payload["path"], original, preview)
                         scan(preview.encode())
@@ -272,11 +273,7 @@ class Reviewer:
             raise RuntimeError("Model context budget exceeded; source remains unchanged for the next run")
         properties = {"decision": {"type": "string", "enum": ["merge", "block"] if task.startswith("Resolve") else ["approve", "repair", "block"]},
                       "content": {"type": "string"}}
-        if task.startswith("Review proposed"):
-            properties["repairs"] = {"type": "array", "items": {"type": "object", "properties": {
-                "path": {"type": "string"}, "before": {"type": "string"}, "after": {"type": "string"}},
-                "required": ["path", "before", "after"], "additionalProperties": False}}
-        if task.startswith("Resolve complete file"):
+        if task.startswith(("Resolve complete file", "Review proposed")):
             properties["edits"] = {"type": "array", "items": {"type": "object", "properties": {
                 "startLine": {"type": "integer"}, "endLine": {"type": "integer"}, "replacement": {"type": "string"}},
                 "required": ["startLine", "endLine", "replacement"], "additionalProperties": False}}
@@ -504,35 +501,30 @@ def validate_changes(changes, modes=None, renames=None):
                 raise RuntimeError(f"A removed UID-based role badge was reintroduced in {path}")
 
 
-def review_changes(changes, reviewer, upstream_deltas=None, attempt=0):
-    chunks = []
+def review_changes(changes, reviewer, upstream_deltas=None):
     upstream_deltas = upstream_deltas or {}
+    # Ordinary upstream copies and individual hunks use source checks. Settings
+    # reorganizations get a separate review of behavior against the upstream diff.
     for path in sorted(upstream_deltas):
-        if path in GENERATED:
-            continue
+        if not allowed(path):
+            raise RuntimeError("Automatic review attempted a protected path")
         old = Path(path).read_bytes() if Path(path).is_file() and not Path(path).is_symlink() else b""
-        value = changes.get(path, old)
-        delta = text_delta(old, value)
-        chunks.append("\nFILE: " + path + "\nEXPECTED UPSTREAM DELTA:\n" + upstream_deltas.get(path, "") + "\nPROPOSED DOWNSTREAM DELTA:\n" + delta)
-    # Only settings reorganizations need a second semantic review. Straight
-    # upstream copies, mechanical merges and individual hunks use source checks.
-    for chunk in chunks:
-        answer = reviewer.ask('Review proposed source deltas against the expected upstream changes and policy. Require unrelated upstream behavior and preserve our explicit UI exception. Binary overlay conflicts retain our asset; dependency commits follow upstream. If correct return decision approve, content empty and repairs empty. If corrections are needed, return decision repair with minimal exact before/after replacements against the proposed downstream file in repairs, including each path. Do not request human review. Keep existing settings and integrate missing upstream settings into our category-based groups, not upstream tabs. Annotate new downstream integration sites with // MARK: NEXTGRAM.',
-                              {"diff": chunk})
-        if answer.get("decision") == "repair" and attempt < 2 and answer.get("repairs"):
-            for edit in answer["repairs"]:
-                path = edit.get("path", "")
-                if not allowed(path) or path not in upstream_deltas:
-                    raise RuntimeError("Automatic repair attempted a private or release-owned path")
-                current = changes.get(path, Path(path).read_bytes() if Path(path).is_file() else b"")
-                before, after = edit.get("before"), edit.get("after")
-                if current is None or not isinstance(before, str) or not before or not isinstance(after, str) or current.decode().count(before) != 1:
-                    raise RuntimeError("Ambiguous automatic repair; retry next daily run")
-                changes[path] = current.decode().replace(before, after, 1).encode()
-                scan(changes[path])
-            return review_changes(changes, reviewer, upstream_deltas, attempt + 1)
-        if answer.get("decision") != "approve":
-            raise RuntimeError("Automatic source review did not pass; retry next daily run")
+        for _ in range(3):
+            value = changes.get(path, old)
+            answer = reviewer.ask(
+                'Review proposed settings against the upstream and downstream diffs. Preserve the eight-category layout, existing callbacks and links. Return decision approve with empty content and edits if required upstream behavior is present. Otherwise return decision repair with minimal numbered edits to OURS. startLine and endLine are original 1-based inclusive line numbers. To insert before line N, set startLine=N and endLine=N-1. Replacement is Swift source without line numbers. Combine edits at the same line and use disjoint ranges. Add // MARK: NEXTGRAM at new downstream integration sites.',
+                {"path": path, "ours": value.decode(), "diff": upstream_deltas[path],
+                 "proposedDiff": text_delta(old, value)})
+            if answer.get("decision") == "approve":
+                break
+            if answer.get("decision") != "repair" or not answer.get("edits"):
+                raise RuntimeError(f"Automatic source review did not pass for {path}")
+            updated = numbered_edits(value.decode(), answer["edits"])
+            validate_settings_ui(path, old.decode(), updated)
+            changes[path] = updated.encode()
+            scan(changes[path])
+        else:
+            raise DeferredSync(f"Settings review did not converge for {path}; next daily run will retry")
 
 
 def synced_versions(upstream, latest):
