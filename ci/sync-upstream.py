@@ -33,6 +33,7 @@ MARKER = re.compile(rb"(?m)^(?:<{7}|>{7}|\|{7})(?:[ \t]+[^\r\n]*)?\r?$")
 ROLE_BADGE = re.compile(r"(?i)(?:developer|sponsor|donator)(?:User)?Ids\s*[:=]|\bNagramProfileBadge\w*")
 LOCALIZATION_ROW = re.compile(rb'^"([^"\r\n]+)"[ \t]*=.*;[ \t]*\r?$', re.MULTILINE)
 ROLE_BADGE_VIEW = re.compile(rb"(?ms)^private final class NagramProfileBadgeView: UIControl \{\r?\n.*?^\}\r?\n")
+SETTINGS_CONTROLLER = "Nagram/SettingsUI/NagramSettingsController.swift"
 POLICY = """Maintain t. as the latest Nagram plus its existing Ayu overlay.
 Use three-way semantics: if only one side changed a value from BASE, keep that
 change. Adjacent independent edits must both survive even when diff3 groups them
@@ -231,6 +232,18 @@ def validate_settings_ui(path, old, new):
             raise RuntimeError(f"The category hub, search or focused-page routing was removed in {path}")
 
 
+def recorded_settings_merge(base, ours, theirs):
+    """Replay the reconciled menu for the exact three catch-up inputs."""
+    resolution = json.loads(Path(__file__).with_name("sync-settings-resolution.json").read_text())
+    if [hashlib.sha256(source).hexdigest() for source in (base, ours, theirs)] != resolution["inputs"]:
+        return None
+    old = ours.decode()
+    merged = numbered_edits(old, resolution["edits"])
+    validate_settings_ui(SETTINGS_CONTROLLER, old, merged)
+    scan(merged.encode())
+    return merged.encode()
+
+
 class Reviewer:
     def __init__(self):
         self.calls = 0
@@ -341,6 +354,10 @@ def merge(path, base, ours, theirs, reviewer):
     if ours is None or theirs is None:
         return ours
     base = base or b""
+    if path == SETTINGS_CONTROLLER:
+        reconciled = recorded_settings_merge(base, ours, theirs)
+        if reconciled is not None:
+            return reconciled
     if path.endswith("/PeerInfoHeaderNode.swift") and not ROLE_BADGE_VIEW.search(ours):
         # The upstream view can move independently of its callers. Strip the
         # removed class on both comparison sides so a move can't restore it.

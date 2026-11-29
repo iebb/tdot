@@ -1,0 +1,134 @@
+{
+  "inputs": [
+    "0292f02082cc21448b299f099d0467494ec125ee8594baf669efd0cc0df82e94",
+    "2448f722e60bf17b5ca8b73e488ad745afb174f06b10dc4b981b98af3061667a",
+    "d01301086383e736954fffdd30c051cdc12a25c173124efc9a247d11f5ecbcff"
+  ],
+  "edits": [
+    {
+      "startLine": 111,
+      "endLine": 110,
+      "replacement": "    case \"Nagram.RegexFilters.AutoReadHidden\":\n        return [\"RegexFiltersAutoRead\", \"AutoReadFiltered\", \"MarkFilteredAsRead\"]\n    case \"Nagram.HighRefreshRateScrolling\":\n        return [\"HighRefreshRateScrolling\", \"HighFrameRateScrolling\", \"ProMotion\", \"120Hz\"]\n    case \"Nagram.IgnoreChatThemesAndWallpapers\":\n        return [\"IgnoreChatThemes\", \"IgnoreChatWallpapers\", \"ChatTheme\", \"ChatWallpaper\", \"CustomChatTheme\", \"CustomChatWallpaper\"]\n    case \"Nagram.HideContactsLimitedAccessBanner\":\n        return [\"ContactsLimitedAccess\", \"LimitedContactsAccess\", \"ContactsPermissionBanner\", \"ContactsAccess\"]\n    case \"Nagram.MemberAdminActionsOnAvatar\":\n        return [\"AdminActions\", \"ShowAdminActions\", \"ChangePermissions\", \"BanUser\", \"KickUser\", \"AvatarLongPress\"]\n    case \"Nagram.MemberAdminActionsOnUsername\":\n        return [\"AdminActions\", \"ShowAdminActions\", \"ChangePermissions\", \"BanUser\", \"KickUser\", \"MentionLongPress\", \"UsernameLongPress\"]\n    case \"Nagram.MemberAdminActionsOnMemberList\":\n        return [\"AdminActions\", \"KickUser\", \"RemoveMember\", \"DeleteAllMessages\", \"KickAndDelete\"]\n"
+    },
+    {
+      "startLine": 114,
+      "endLine": 114,
+      "replacement": "        return [\"ChatListTitle\", \"EditButton\", \"ComposeButton\", \"SettingsButton\", \"MainTabsStyle\", \"TabStyle\", \"HideTabBar\", \"HideCallsTab\", \"HideCallTab\", \"HideContactsTab\", \"HideContactTab\", \"HideChatsTab\", \"HideChatListTab\", \"HideSettingsTab\", \"ShowSearchTab\", \"SearchTab\", \"WideTabBar\"]\n"
+    },
+    {
+      "startLine": 250,
+      "endLine": 250,
+      "replacement": "private func nagramChatListStartupFolderLabel(accountPeerId: Int64, folderTitles: [Int32: String], strings: PresentationStrings, lang: String) -> String {\n"
+    },
+    {
+      "startLine": 262,
+      "endLine": 261,
+      "replacement": "        }\n        if let title = folderTitles[folderId] {\n            return title\n"
+    },
+    {
+      "startLine": 428,
+      "endLine": 427,
+      "replacement": "    settingsPageItemsAction: @escaping () -> Void,\n    chatToolsAction: @escaping () -> Void,\n    profileTabsAction: @escaping () -> Void,\n    textStyleToolbarAction: @escaping () -> Void,\n"
+    },
+    {
+      "startLine": 442,
+      "endLine": 441,
+      "replacement": "            // MARK: NEXTGRAM — Keep these Nagram controls in the native category.\n            .navigation(titleKey: \"Nagram.SettingsPageItems\", action: settingsPageItemsAction),\n            .toggle(titleKey: \"Nagram.HideContactsLimitedAccessBanner\", get: { NagramSettings.shared.hideContactsLimitedAccessBanner }, set: { NagramSettings.shared.hideContactsLimitedAccessBanner = $0 }),\n            .toggle(titleKey: \"Nagram.HighRefreshRateScrolling\", get: { NagramSettings.shared.highRefreshRateScrolling }, set: { NagramSettings.shared.highRefreshRateScrolling = $0 }),\n            .toggle(titleKey: \"Nagram.IgnoreChatThemesAndWallpapers\", get: { NagramSettings.shared.ignoreChatThemesAndWallpapers }, set: { NagramSettings.shared.ignoreChatThemesAndWallpapers = $0 }),\n"
+    },
+    {
+      "startLine": 446,
+      "endLine": 445,
+      "replacement": "            // MARK: NEXTGRAM — Keep these Nagram controls in the native category.\n            .toggle(titleKey: \"Nagram.ChatListFolderTabsAtBottom\", get: { NagramSettings.shared.chatListFolderTabsAtBottom }, set: { NagramSettings.shared.chatListFolderTabsAtBottom = $0 }),\n            .toggle(titleKey: \"Nagram.ChatListFolderSwipeWraps\", get: { NagramSettings.shared.chatListFolderSwipeWraps }, set: { NagramSettings.shared.chatListFolderSwipeWraps = $0 }),\n"
+    },
+    {
+      "startLine": 455,
+      "endLine": 454,
+      "replacement": "            // MARK: NEXTGRAM — Keep these Nagram controls in the native category.\n            .toggle(titleKey: \"Nagram.LocalPinnedChatsEnabled\", get: { NagramSettings.shared.localPinnedChatsEnabled }, set: { NagramSettings.shared.localPinnedChatsEnabled = $0 }),\n            .navigation(titleKey: \"Nagram.ChatTools.Settings\", action: chatToolsAction),\n"
+    },
+    {
+      "startLine": 499,
+      "endLine": 498,
+      "replacement": "            // MARK: NEXTGRAM — Keep these Nagram controls in the native category.\n            .toggle(titleKey: \"Nagram.GroupDescriptionExternalLinks\", get: { NagramSettings.shared.groupDescriptionExternalLinks }, set: { NagramSettings.shared.groupDescriptionExternalLinks = $0 }),\n"
+    },
+    {
+      "startLine": 534,
+      "endLine": 533,
+      "replacement": "            // MARK: NEXTGRAM — Keep these Nagram controls in the native category.\n            .toggle(titleKey: \"Nagram.ShowChannelForwardCount\", get: { NagramSettings.shared.showChannelForwardCount }, set: { NagramSettings.shared.showChannelForwardCount = $0 }),\n"
+    },
+    {
+      "startLine": 537,
+      "endLine": 536,
+      "replacement": "            // MARK: NEXTGRAM — Keep these Nagram controls in the native category.\n            .toggle(titleKey: \"Nagram.MessageTranslateButton\", get: { NagramSettings.shared.messageTranslateButton }, set: { NagramSettings.shared.messageTranslateButton = $0 }),\n"
+    },
+    {
+      "startLine": 544,
+      "endLine": 544,
+      "replacement": "            // MARK: NEXTGRAM — Keep these Nagram controls in the native category.\n            .choice(titleKey: \"Nagram.STTSystemLanguage\", prefix: \"Nagram.STTSystemLanguage\", options: NagramSettings.sttSystemLanguageOptions, current: {\n                let language = NagramSettings.shared.sttSystemLanguage\n                return NagramSettings.sttSystemLanguageOptions.contains(language) ? language : \"auto\"\n            }, set: { NagramSettings.shared.sttSystemLanguage = $0 }),\n            .choice(titleKey: \"Nagram.STTProvider\", prefix: \"Nagram.STTProvider\", options: [\"default\", \"systemSpeech\", \"openAICompatible\"], current: {\n                let provider = NagramSettings.shared.sttProvider\n                return [\"systemSpeech\", \"openAICompatible\"].contains(provider) ? provider : \"default\"\n            }, set: { NagramSettings.shared.sttProvider = $0 }),\n"
+    },
+    {
+      "startLine": 553,
+      "endLine": 552,
+      "replacement": "            // MARK: NEXTGRAM — Keep these Nagram controls in the native category.\n            .toggle(titleKey: \"Nagram.SkipOpenLinkConfirmation\", get: { NagramSettings.shared.skipOpenLinkConfirmation }, set: { NagramSettings.shared.skipOpenLinkConfirmation = $0 }),\n            .toggle(titleKey: \"Nagram.MemberAdminActionsOnAvatar\", get: { NagramSettings.shared.memberAdminActionsOnAvatar }, set: { NagramSettings.shared.memberAdminActionsOnAvatar = $0 }),\n            .toggle(titleKey: \"Nagram.MemberAdminActionsOnUsername\", get: { NagramSettings.shared.memberAdminActionsOnUsername }, set: { NagramSettings.shared.memberAdminActionsOnUsername = $0 }),\n            .toggle(titleKey: \"Nagram.MemberAdminActionsOnMemberList\", get: { NagramSettings.shared.memberAdminActionsOnMemberList }, set: { NagramSettings.shared.memberAdminActionsOnMemberList = $0 }),\n"
+    },
+    {
+      "startLine": 557,
+      "endLine": 556,
+      "replacement": "            // MARK: NEXTGRAM — Keep these Nagram controls in the native category.\n            .toggle(titleKey: \"Nagram.RegexFilters.AutoReadHidden\", get: { NagramSettings.shared.regexFiltersAutoReadHidden }, set: { NagramSettings.shared.regexFiltersAutoReadHidden = $0 }),\n"
+    },
+    {
+      "startLine": 574,
+      "endLine": 573,
+      "replacement": "            // MARK: NEXTGRAM — Keep these Nagram controls in the native category.\n            .toggle(titleKey: \"Nagram.ShowAccountAvatarInInput\", get: { NagramSettings.shared.showAccountAvatarInInput }, set: { NagramSettings.shared.showAccountAvatarInInput = $0 }),\n            .toggle(titleKey: \"Nagram.ShowAccountAvatarInInputOnlyWithMultipleAccounts\", get: { NagramSettings.shared.showAccountAvatarInInputOnlyWithMultipleAccounts }, set: { NagramSettings.shared.showAccountAvatarInInputOnlyWithMultipleAccounts = $0 }, isVisible: { NagramSettings.shared.showAccountAvatarInInput }),\n            .toggle(titleKey: \"Nagram.ForwardHideSenderNamesByDefault\", get: { NagramSettings.shared.forwardHideSenderNamesByDefault }, set: { NagramSettings.shared.forwardHideSenderNamesByDefault = $0 }),\n"
+    },
+    {
+      "startLine": 576,
+      "endLine": 580,
+      "replacement": "            .navigation(titleKey: \"Nagram.TextStyleToolbar\", action: textStyleToolbarAction),\n"
+    },
+    {
+      "startLine": 590,
+      "endLine": 589,
+      "replacement": "            // MARK: NEXTGRAM — Keep these Nagram controls in the native category.\n            .toggle(titleKey: \"Nagram.VideoControlsInFooter\", get: { NagramSettings.shared.videoControlsInFooter }, set: { NagramSettings.shared.videoControlsInFooter = $0 }),\n            .choice(titleKey: \"Nagram.VideoSeekInterval\", prefix: \"Nagram.VideoSeekInterval\", options: NagramSettings.videoSeekIntervalOptions.map { String($0) }, current: { String(NagramSettings.shared.videoSeekIntervalValue) }, set: { value in\n                if let interval = Int32(value) {\n                    NagramSettings.shared.videoSeekInterval = interval\n                }\n            }),\n"
+    },
+    {
+      "startLine": 604,
+      "endLine": 603,
+      "replacement": "            // MARK: NEXTGRAM — Keep these Nagram controls in the native category.\n            .toggle(titleKey: \"Nagram.RegisterTelegramLinks\", get: { NagramSettings.shared.registerTelegramLinks }, set: { NagramSettings.shared.registerTelegramLinks = $0 }),\n"
+    },
+    {
+      "startLine": 610,
+      "endLine": 609,
+      "replacement": "            // MARK: NEXTGRAM — Keep these Nagram controls in the native category.\n            .toggle(titleKey: \"Nagram.ShowCommonGroupMessages\", get: { NagramSettings.shared.showCommonGroupMessages }, set: { NagramSettings.shared.showCommonGroupMessages = $0 }),\n            .navigation(titleKey: \"Nagram.ProfileTabs\", action: profileTabsAction),\n"
+    },
+    {
+      "startLine": 673,
+      "endLine": 673,
+      "replacement": "        return NagramSubpageSearchRows(rows: [\"ChatListTitle\", \"TopSearch\", \"EditButton\", \"ComposeButton\", \"SettingsButton\", \"Visibility\", \"SearchStyle\", \"ShowLabels\", \"ButtonWidth\", \"Alignment\"].map { (key: $0, titleKey: \"Nagram.BottomBarLayout.\\($0)\") }, makeController: { context, key in\n"
+    },
+    {
+      "startLine": 742,
+      "endLine": 741,
+      "replacement": "        settingsPageItemsAction: {},\n        chatToolsAction: {},\n        profileTabsAction: {},\n        textStyleToolbarAction: {},\n"
+    },
+    {
+      "startLine": 1066,
+      "endLine": 1065,
+      "replacement": "    }, settingsPageItemsAction: {\n        pushControllerImpl?(nagramSettingsPageItemsController(context: context))\n    }, chatToolsAction: {\n        pushControllerImpl?(nagramChatToolsSettingsController(context: context))\n    }, profileTabsAction: {\n        pushControllerImpl?(nagramProfileTabsController(context: context))\n    }, textStyleToolbarAction: {\n        pushControllerImpl?(nagramTextStyleToolbarSettingsController(context: context))\n"
+    },
+    {
+      "startLine": 1216,
+      "endLine": 1215,
+      "replacement": "        },\n        context.engine.peers.updatedChatListFilters()\n        |> map { filters -> [Int32: String] in\n            var titles: [Int32: String] = [:]\n            for case let .filter(id, title, _, _) in filters {\n                titles[id] = title.text\n            }\n            return titles\n"
+    },
+    {
+      "startLine": 1219,
+      "endLine": 1219,
+      "replacement": "    |> map { presentationData, _, contentSettingsConfiguration, showCallsTab, folderTitles -> (ItemListControllerState, (ItemListNodeState, Any)) in\n"
+    },
+    {
+      "startLine": 1263,
+      "endLine": 1263,
+      "replacement": "                        entries.append(.disclosure(stableId: rowStableId, section: sectionId, title: ngI18n(titleKey, lang), label: nagramChatListStartupFolderLabel(accountPeerId: context.account.peerId.toInt64(), folderTitles: folderTitles, strings: presentationData.strings, lang: lang), index: rowIndex))\n"
+    }
+  ]
+}
