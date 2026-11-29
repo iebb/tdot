@@ -48,17 +48,24 @@ class SyncTests(unittest.TestCase):
 
     def test_settings_reorganization_gets_complete_file_context(self):
         reviewer = sync.Reviewer()
-        with patch.object(reviewer, "ask", return_value={"decision": "merge", "content": "", "edits": [{"before": "ours\n", "after": "resolved\n"}]}) as ask:
+        with patch.object(reviewer, "ask", return_value={"decision": "merge", "content": "", "edits": [{"startLine": 1, "endLine": 1, "replacement": "resolved\n"}]}) as ask:
             merged = sync.merge("Nagram/SettingsUI/Example.swift", b"base\n", b"ours\n", b"upstream\n", reviewer)
         self.assertEqual(merged, b"resolved\n")
         self.assertTrue(ask.call_args.args[0].startswith("Resolve complete file"))
         self.assertEqual(ask.call_args.args[1]["ours"], "ours\n")
         self.assertIn("categoryHub", ask.call_args.args[1])
 
-    def test_ambiguous_full_file_edit_fails_closed(self):
+    def test_overlapping_settings_edits_fail_closed(self):
         reviewer = sync.Reviewer()
-        with patch.object(reviewer, "ask", return_value={"decision": "merge", "edits": [{"before": "ours", "after": "resolved"}]}), self.assertRaises(RuntimeError):
+        edits = [{"startLine": 1, "endLine": 2, "replacement": "resolved"},
+                 {"startLine": 2, "endLine": 2, "replacement": "other"}]
+        with patch.object(reviewer, "ask", return_value={"decision": "merge", "edits": edits}), self.assertRaises(RuntimeError):
             sync.merge("Nagram/SettingsUI/Example.swift", b"base\n", b"ours\nours\n", b"upstream\n", reviewer)
+
+    def test_numbered_settings_edits_target_original_lines_without_text_anchors(self):
+        edits = [{"startLine": 2, "endLine": 2, "replacement": "second"},
+                 {"startLine": 1, "endLine": 0, "replacement": "inserted"}]
+        self.assertEqual(sync.numbered_edits("value\nvalue\n", edits), "inserted\nvalue\nsecond\n")
 
     def test_review_includes_upstream_changes_even_if_merge_omitted_them(self):
         reviewer = sync.Reviewer()

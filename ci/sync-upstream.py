@@ -187,6 +187,50 @@ def scan(data):
         raise RuntimeError("Unresolved merge markers")
 
 
+def numbered_edits(source_text, edits):
+    """Apply validated ranges in the original file, so repeated text is safe."""
+    if not isinstance(edits, list) or len(edits) > 40:
+        raise RuntimeError("Expected at most 40 numbered settings edits")
+    lines = source_text.splitlines(keepends=True)
+    ranges = []
+    for edit in edits:
+        if not isinstance(edit, dict):
+            raise RuntimeError("Expected a numbered settings edit")
+        start, end, replacement = edit.get("startLine"), edit.get("endLine"), edit.get("replacement")
+        if (type(start) is not int or type(end) is not int or not isinstance(replacement, str) or
+                not 1 <= start <= end + 1 <= len(lines) + 1 or end - start > 80):
+            raise RuntimeError("Settings edit falls outside a bounded original line range")
+        if replacement and not replacement.endswith("\n"):
+            replacement += "\n"
+        ranges.append((start - 1, end, replacement))
+    next_start = len(lines) + 1
+    for start, end, replacement in sorted(ranges, reverse=True):
+        if end > next_start or start == next_start:
+            raise RuntimeError("Numbered settings edits overlap")
+        lines[start:end] = [replacement]
+        next_start = start
+    return "".join(lines)
+
+
+def validate_settings_ui(path, old, new):
+    normalized = re.sub(r'\s+', '', new)
+    for key in set(re.findall(r'"(TDot\.Settings\.[^"\n]+)"', old)):
+        if key not in new:
+            raise RuntimeError(f"A downstream settings category or link ({key}) was removed")
+    rows = r'^\s*\.(?:toggle|toggleWithEnabled|choice|input|slider|navigation|startupFolder)\(titleKey:\s*("[^"\n]+"|nil)'
+    old_rows = set(re.findall(rows, old, re.M))
+    new_rows = set(re.findall(rows, new, re.M))
+    if missing := old_rows - new_rows:
+        raise RuntimeError(f"An existing settings row ({sorted(missing)[0]}) was removed")
+    actions = r'\.navigation\(titleKey:\s*"([^"\n]+)",\s*action:\s*(\w+)'
+    if set(re.findall(actions, old)) - set(re.findall(actions, new)):
+        raise RuntimeError("An existing settings navigation callback was removed")
+    for integration in ("return tdotSettingsCategoriesController(context: context)",
+                        "TDotSettingsCategory.allCases", "group.category == selectedCategory"):
+        if integration in old and re.sub(r'\s+', '', integration) not in normalized:
+            raise RuntimeError(f"The category hub, search or focused-page routing was removed in {path}")
+
+
 class Reviewer:
     def __init__(self):
         self.calls = 0
@@ -194,28 +238,16 @@ class Reviewer:
     def ask(self, task, payload):
         payload = dict(payload)
         last_failure = "decision blocked"
+        original = payload.get("ours")
+        if task.startswith("Resolve complete file") and isinstance(original, str):
+            payload["ours"] = "\n".join(f"{index}: {line}" for index, line in enumerate(original.splitlines(), 1))
         for attempt in range(len(FREE_MODELS)):
             try:
                 answer = self.request(task, payload, attempt)
                 if answer.get("decision") != "block":
-                    if task.startswith("Resolve complete file") and isinstance(payload.get("ours"), str):
-                        edits = answer.get("edits")
-                        if not isinstance(edits, list):
-                            raise RuntimeError("No valid automatic settings resolution; retry next daily run")
-                        if len(edits) > 30:
-                            raise RuntimeError("Settings edit budget exceeded; retry next daily run")
-                        preview = payload["ours"]
-                        for idx, edit in enumerate(edits):
-                            before = edit.get("before") if isinstance(edit, dict) else None
-                            after = edit.get("after") if isinstance(edit, dict) else None
-                            if not isinstance(before, str) or not before or not isinstance(after, str):
-                                raise RuntimeError("Ambiguous model edit; refusing settings merge")
-                            matches = preview.count(before)
-                            if matches != 1:
-                                raise RuntimeError(
-                                    f"Ambiguous model edit (edit #{idx + 1} matched {matches} times in OURS, expected 1; copy exact unique context lines from OURS); refusing settings merge"
-                                )
-                            preview = preview.replace(before, after, 1)
+                    if task.startswith("Resolve complete file") and isinstance(original, str):
+                        preview = numbered_edits(original, answer.get("edits"))
+                        validate_settings_ui(payload["path"], original, preview)
                         scan(preview.encode())
                     return answer
                 reason = answer.get("content", "")
@@ -246,8 +278,8 @@ class Reviewer:
                 "required": ["path", "before", "after"], "additionalProperties": False}}
         if task.startswith("Resolve complete file"):
             properties["edits"] = {"type": "array", "items": {"type": "object", "properties": {
-                "before": {"type": "string"}, "after": {"type": "string"}},
-                "required": ["before", "after"], "additionalProperties": False}}
+                "startLine": {"type": "integer"}, "endLine": {"type": "integer"}, "replacement": {"type": "string"}},
+                "required": ["startLine", "endLine", "replacement"], "additionalProperties": False}}
         if not all(model.endswith(":free") for model in FREE_MODELS):
             raise RuntimeError("Paid model selection is forbidden")
         schema = {"type": "object", "properties": properties,
@@ -375,7 +407,7 @@ def merge(path, base, ours, theirs, reviewer):
         # file so the model can reconcile declarations, callers and link aliases.
         settings_payload = {"path": path, "ours": contents[0], "upstreamDiff": text_delta(base, theirs),
                             "categoryHub": Path("Nagram/SettingsUI/TDotSettingsCategoriesController.swift").read_text()[:4000]}
-        answer = reviewer.ask('Resolve complete file: use OURS as the foundation, integrate upstream functional changes and new link aliases (see upstreamDiff), and preserve our eight-category layout and all existing callbacks. Return decision merge with minimal exact before/after textual edits to OURS in the edits array; set content empty. Every before string must be copied verbatim from OURS (never from BASE or UPSTREAM) with enough surrounding lines to occur in OURS exactly once. Do not copy the entire file. An empty edits array is allowed only when upstream changes are entirely covered by our explicit UI exception. Or return block, a reason in content, and empty edits. Annotate new downstream integration sites with // MARK: NEXTGRAM.',
+        answer = reviewer.ask('Resolve complete file: preserve the eight-category layout in OURS and integrate upstream functional changes and link aliases from upstreamDiff. Return decision merge and minimal edits using the numbered OURS lines. startLine and endLine are original 1-based inclusive line numbers. To insert before line N, set startLine=N and endLine=N-1. Replacement is Swift source without line numbers. Combine edits at the same line and never use overlapping ranges. Set content empty. Include new controls and connect their callbacks at every nagramGroups invocation. Preserve existing row title keys, closures, navigation actions and category routing. Or return block with a reason and empty edits. Annotate new downstream integration sites with // MARK: NEXTGRAM.',
                               settings_payload)
         if answer.get("decision") != "merge" or not isinstance(answer.get("edits"), list):
             reason = answer.get("content", "")
@@ -383,17 +415,10 @@ def merge(path, base, ours, theirs, reviewer):
                 scan(reason.encode())
                 print(json.dumps({"blockedPath": path, "modelReason": reason[:500]}, ensure_ascii=True))
             raise RuntimeError("No valid automatic settings resolution; retry next daily run")
-        if len(answer["edits"]) > 30:
-            raise RuntimeError("Settings edit budget exceeded; retry next daily run")
-        output = contents[0]
-        for edit in answer["edits"]:
-            before, after = edit.get("before"), edit.get("after")
-            if not isinstance(before, str) or not before or not isinstance(after, str) or output.count(before) != 1:
-                raise RuntimeError("Ambiguous model edit; refusing settings merge")
-            output = output.replace(before, after, 1)
-        output = output.encode()
-        scan(output)
-        return output
+        resolved = numbered_edits(contents[0], answer["edits"])
+        validate_settings_ui(path, contents[0], resolved)
+        scan(resolved.encode())
+        return resolved.encode()
     def resolve(match):
         context = {"before": output[max(0, match.start()-1500):match.start()],
                    "after": output[match.end():match.end()+1500]}
@@ -469,17 +494,7 @@ def validate_changes(changes, modes=None, renames=None):
             if any(key not in new for key in keys):
                 raise RuntimeError("An existing preference declaration changed; retry automatic resolution")
         if path.startswith("Nagram/SettingsUI/"):
-            for key in set(re.findall(r'"(TDot\.Settings\.[^"\n]+)"', old)):
-                if key not in new:
-                    raise RuntimeError("A downstream settings category or link was removed")
-            old_rows = re.findall(r'^\s*\.(?:toggle|choice|input|slider|navigation|startupFolder)\(titleKey:.*', old, re.M)
-            normalized = re.sub(r'\s+', '', new)
-            if any(re.sub(r'\s+', '', row) not in normalized for row in old_rows):
-                raise RuntimeError("An existing settings row/callback changed; retry automatic resolution")
-            for integration in ("return tdotSettingsCategoriesController(context: context)",
-                                "TDotSettingsCategory.allCases", "group.category == selectedCategory"):
-                if integration in old and re.sub(r'\s+', '', integration) not in normalized:
-                    raise RuntimeError("The category hub, search or focused-page routing was removed")
+            validate_settings_ui(path, old, new)
         for token in ("allowSecretChatScreenshots", "TDotSettingsCategory", "AyuSync"):
             if token in old and token not in new:
                 raise RuntimeError("A protected downstream integration was removed")
