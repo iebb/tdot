@@ -30,10 +30,11 @@ FREE_MODELS = ["poolside/laguna-s-2.1:free", "nvidia/nemotron-3-ultra-550b-a55b:
 MAX_SOURCE_BYTES = 512_000_000
 MAX_FILE_BYTES = 64_000_000
 MARKER = re.compile(rb"(?m)^(?:<{7}|>{7}|\|{7})(?:[ \t]+[^\r\n]*)?\r?$")
-ROLE_BADGE = re.compile(r"(?i)(?:developer|sponsor|donator)(?:User)?Ids\s*[:=]|\bNagramProfileBadge\w*")
+ROLE_BADGE = re.compile(r"(?i)(?:developer|sponsor|donator)(?:User)?Ids\s*[:=]|nagram(?:profile)?badge|Nagram\.ProfileBadge\.")
 LOCALIZATION_ROW = re.compile(rb'^"([^"\r\n]+)"[ \t]*=.*;[ \t]*\r?$', re.MULTILINE)
 ROLE_BADGE_VIEW = re.compile(rb"(?ms)^private final class NagramProfileBadgeView: UIControl \{\r?\n.*?^\}\r?\n")
 SETTINGS_CONTROLLER = "Nagram/SettingsUI/NagramSettingsController.swift"
+PROFILE_BADGE_SOURCE = "Nagram/SettingsUI/NagramProfileBadge.swift"
 POLICY = """Maintain t. as the latest Nagram plus its existing Ayu overlay.
 Use three-way semantics: if only one side changed a value from BASE, keep that
 change. Adjacent independent edits must both survive even when diff3 groups them
@@ -97,7 +98,7 @@ def allowed(path):
     # These files belong to t., regardless of upstream rename/status. Everything
     # else (including Bazel, build-system and new source directories) follows Nagram.
     return (bool(p.parts) and path == str(p) and not p.is_absolute() and ".." not in p.parts and
-            not path.startswith(OWNED_ROOTS) and path not in GENERATED | RELEASE_FILES and
+            not path.startswith(OWNED_ROOTS) and path not in GENERATED | RELEASE_FILES and path != PROFILE_BADGE_SOURCE and
             not any(part in {".git", ".jj"} or part.startswith(".env") for part in p.parts) and
             p.name not in {".gitignore", ".gitattributes", ".gitlab-ci.yml",
                            "local.bazelrc", "build_number_offset"} and
@@ -244,6 +245,47 @@ def recorded_settings_merge(base, ours, theirs):
     return merged.encode()
 
 
+def without_profile_badges(path, data):
+    """Remove the upstream UID role badge without affecting Telegram's badges."""
+    if data is None or b"Nagram" not in data or "/PeerInfo/" not in path:
+        return data
+    name = PurePosixPath(path).name
+    starts = {
+        "PeerInfoHeaderNode.swift": (
+            (4, rb"@objc private func nagramProfileBadgePressed"),
+            (8, rb"do \{\n {12}self.currentNagramProfileBadge"),
+            (8, rb"let profileBadge = peer.flatMap"),
+            (8, rb"if let nagramBadgeSize ="),
+            (12, rb"if self.currentNagramProfileBadge != nil"),
+        ),
+        "PeerInfoScreen.swift": ((8, rb"self.headerNode.displayNagramProfileBadgeInfo ="),),
+        "ProfilePageCore+Layout.swift": (
+            (8, rb"let role = page.headerPeer.flatMap"),
+            (8, rb"self.headerView.onNagramBadgeTap ="),
+        ),
+        "ProfileHeaderView.swift": (
+            (4, rb"@objc private func nagramBadgeTapped"),
+            (8, rb"if let nagramBadgeTitle \{"),
+            (8, rb"if roleSize.width > 0.0 \{"),
+        ),
+    }
+    if name not in starts:
+        return data
+    data = ROLE_BADGE_VIEW.sub(b"", data)
+    data = re.sub(rb"(?mi)^[ \t]*// MARK: NAGRAM[^\r\n]*\brole badges?\b[^\r\n]*\r?\n", b"", data)
+    for indent, start in starts[name]:
+        spaces = b" " * indent
+        block = rb"(?ms)^" + spaces + start + rb".*?^" + spaces + rb"\}\r?\n"
+        data = re.sub(block, spaces + b"// MARK: NEXTGRAM - Omit UID-based profile role badges.\n", data)
+    data = re.sub(rb", nagramBadgeTitle: (?:String\?(?: = nil)?|nagramBadgeTitle|roleTitle)|, self\.nagramBadge", b"", data)
+    data = re.sub(
+        rb"(?mi)^[ \t]*(?:private (?:let|var) \w*nagramBadge|var (?:onNagramBadgeTap|displayNagramProfileBadgeInfo)|"
+        rb"private var currentNagramProfileBadge|self\..*nagramBadge|let roleTitle = role\.map .*nagramProfileBadge|"
+        rb"let roleSize = self\.nagramBadge|"
+        rb"credibilityMinX = badgeFrame\.maxX).*?(?:\r?\n|$)", b"", data)
+    return data
+
+
 class Reviewer:
     def __init__(self):
         self.calls = 0
@@ -263,6 +305,14 @@ class Reviewer:
                         preview = numbered_edits(original, answer.get("edits"))
                         validate_settings_ui(payload["path"], original, preview)
                         scan(preview.encode())
+                    if task.startswith("Resolve numbered conflicts"):
+                        hunks = answer.get("hunks")
+                        if (answer.get("decision") != "merge" or not isinstance(hunks, list) or
+                                len(hunks) != len(payload["conflicts"]) or
+                                any(not isinstance(hunk, str) for hunk in hunks)):
+                            raise RuntimeError("Expected one source answer per numbered conflict")
+                        for hunk in hunks:
+                            scan(hunk.encode())
                     return answer
                 reason = answer.get("content", "")
                 scan(str(reason).encode())
@@ -286,6 +336,8 @@ class Reviewer:
             raise RuntimeError("Model context budget exceeded; source remains unchanged for the next run")
         properties = {"decision": {"type": "string", "enum": ["merge", "block"] if task.startswith("Resolve") else ["approve", "repair", "block"]},
                       "content": {"type": "string"}}
+        if task.startswith("Resolve numbered conflicts"):
+            properties["hunks"] = {"type": "array", "items": {"type": "string"}}
         if task.startswith(("Resolve complete file", "Review proposed")):
             properties["edits"] = {"type": "array", "items": {"type": "object", "properties": {
                 "startLine": {"type": "integer"}, "endLine": {"type": "integer"}, "replacement": {"type": "string"}},
@@ -416,7 +468,7 @@ def merge(path, base, ours, theirs, reviewer):
             merged.append(right if left == old else left)
         return "".join(merged)
     output = pattern.sub(independent, output)
-    if pattern.search(output) and path.startswith("Nagram/SettingsUI/"):
+    if pattern.search(output) and path.startswith("Nagram/SettingsUI/") and path.endswith(".swift"):
         # Settings tab/namespace changes cross hunk boundaries. Review the whole
         # file so the model can reconcile declarations, callers and link aliases.
         settings_payload = {"path": path, "ours": contents[0], "upstreamDiff": text_delta(base, theirs),
@@ -433,21 +485,37 @@ def merge(path, base, ours, theirs, reviewer):
         validate_settings_ui(path, contents[0], resolved)
         scan(resolved.encode())
         return resolved.encode()
-    def resolve(match):
+    def conflict(match):
         context = {"before": output[max(0, match.start()-1500):match.start()],
                    "after": output[match.end():match.end()+1500]}
+        return {"context": context, "ours": match[1], "base": match[2], "upstream": match[3]}
+
+    def complete_hunk(resolved):
+        scan(resolved.encode())
+        return resolved if not resolved or resolved.endswith("\n") else resolved + "\n"
+
+    def resolve(match):
         answer = reviewer.ask('Resolve only this conflict. Return {"decision":"merge","content":"complete resolved hunk"} or {"decision":"block"}.',
-                              {"path": path, "context": context, "ours": match[1], "base": match[2], "upstream": match[3]})
+                              {"path": path, **conflict(match)})
         if answer.get("decision") != "merge" or not isinstance(answer.get("content"), str):
             reason = answer.get("content", "")[:500]
             if isinstance(reason, str):
                 scan(reason.encode())
                 print(json.dumps({"blockedPath": path, "modelReason": reason}, ensure_ascii=True))
             raise RuntimeError("No valid automatic conflict resolution in " + path + "; retry next daily run")
-        resolved = answer["content"]
-        scan(resolved.encode())
-        return resolved if not resolved or resolved.endswith("\n") else resolved + "\n"
-    output = pattern.sub(resolve, output)
+        return complete_hunk(answer["content"])
+
+    conflicts = [conflict(match) for match in pattern.finditer(output)]
+    if 1 < len(conflicts) <= 8 and len(json.dumps(conflicts, ensure_ascii=False)) <= 45_000:
+        answer = reviewer.ask(
+            "Resolve numbered conflicts in the given order. Return decision merge and one replacement source string "
+            "per conflict in hunks. Use an empty string for an intentional deletion. Preserve indentation and provide "
+            "only the text replacing the conflict. Set content to an empty string, or return block with a reason.",
+            {"path": path, "conflicts": conflicts})
+        replacements = iter(answer["hunks"])
+        output = pattern.sub(lambda _: complete_hunk(next(replacements)), output)
+    else:
+        output = pattern.sub(resolve, output)
     scan(output.encode())
     return output.encode()
 
@@ -504,6 +572,18 @@ def validate_changes(changes, modes=None, renames=None):
         old = Path(path).read_text(errors="replace")
         new = "" if value is None else value.decode("utf-8", errors="replace")
         if path == "Nagram/Settings/NagramSettings.swift":
+            # Nagram moved these literals into constants. Accept equivalent
+            # declarations only while the stored preference keys stay identical.
+            if 'autoShowMaskedContentKey = "nagram.skipSensitiveContentWarning"' in new:
+                new = new.replace("@NagramDefault(NagramSettings.autoShowMaskedContentKey,",
+                                  '@NagramDefault("nagram.skipSensitiveContentWarning",')
+            share_path = "Nagram/Settings/NagramShareFolderPreference.swift"
+            share = changes.get(share_path)
+            if share is None and share_path not in changes and Path(share_path).is_file() and not Path(share_path).is_symlink():
+                share = Path(share_path).read_bytes()
+            if share and b'static let key = "nagram.showFoldersInShareSheet"' in share:
+                new = new.replace("@NagramDefault(NagramShareFolderPreference.key,",
+                                  '@NagramDefault("nagram.showFoldersInShareSheet",')
             keys = re.findall(r'@NagramDefault\([^\n]*', old)
             if any(key not in new for key in keys):
                 raise RuntimeError("An existing preference declaration changed; retry automatic resolution")
@@ -591,7 +671,7 @@ def plan_changes(pin, latest, head, reviewer):
             continue
         # Git object identity establishes which side changed without reading the
         # historical upstream blob or sending an ordinary update to a model.
-        theirs = archive[path] if path in archive else source(UPSTREAM, new_entry)
+        theirs = without_profile_badges(path, archive[path] if path in archive else source(UPSTREAM, new_entry))
         mode = (new_entry or our_entry or base_entry)["mode"]
         if path not in destinations and (mode == "160000" or
                 (identity(our_entry) == identity(base_entry) and not path.endswith("/NagramLocalizable.strings"))):
@@ -601,6 +681,13 @@ def plan_changes(pin, latest, head, reviewer):
             continue
         base = source(UPSTREAM, base_entry)
         ours = source(REPO, our_entry)
+        if "/PeerInfo/" in path and base is not None and ours is not None:
+            clean_base = without_profile_badges(path, base)
+            if clean_base != base:
+                def profile_content(data):
+                    return [line.strip() for line in data.splitlines()
+                            if line.strip() and b"MARK: NEXTGRAM" not in line]
+                base = ours if profile_content(clean_base) == profile_content(ours) else clean_base
         try:
             for data in (base, theirs, ours):
                 if data is not None:

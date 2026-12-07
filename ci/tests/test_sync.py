@@ -46,6 +46,38 @@ class SyncTests(unittest.TestCase):
             merged = sync.merge("Nagram/test.swift", b"start\na\nend\n", b"start\nb\nend\n", b"start\nc\nend\n", reviewer)
         self.assertEqual(merged, b"start\noverlay + upstream\nend\n")
 
+    def test_model_batches_overlaps_in_the_same_file(self):
+        base = b"one\ncontext\ncontext two\ncontext three\ntwo\n"
+        ours = base.replace(b"one\n", b"our first\n").replace(b"\ntwo\n", b"\nour second\n")
+        theirs = base.replace(b"one\n", b"their first\n").replace(b"\ntwo\n", b"\ntheir second\n")
+        reviewer = sync.Reviewer()
+        with patch.object(reviewer, "ask", return_value={"decision": "merge", "hunks": ["first", "second"]}) as ask:
+            merged = sync.merge("Nagram/Example.swift", base, ours, theirs, reviewer)
+        self.assertEqual(merged, b"first\ncontext\ncontext two\ncontext three\nsecond\n")
+        self.assertEqual(ask.call_count, 1)
+
+    def test_moved_profile_role_badge_is_removed_without_affecting_telegram_badge(self):
+        swift = b"""final class ProfileHeaderView {
+    private let badge = ComponentView<Empty>()
+    private let nagramBadge = NagramProfileBadgeView()
+    var onNagramBadgeTap: ((UIView) -> Void)?
+    @objc private func nagramBadgeTapped() {
+        self.onNagramBadgeTap?(self.nagramBadge)
+    }
+    func update(title: String, nagramBadgeTitle: String? = nil) {
+        let roleSize = self.nagramBadge.update(title: nagramBadgeTitle)
+        if roleSize.width > 0.0 {
+            self.nagramBadge.alpha = 1.0
+        }
+        self.badge.update(title: title)
+    }
+}
+"""
+        source = sync.without_profile_badges("submodules/TelegramUI/Components/PeerInfo/ProfileHeaderView.swift", swift)
+        self.assertIn(b"self.badge.update(title: title)", source)
+        self.assertIsNone(sync.ROLE_BADGE.search(source.decode()))
+        self.assertFalse(sync.allowed(sync.PROFILE_BADGE_SOURCE))
+
     def test_settings_reorganization_gets_complete_file_context(self):
         reviewer = sync.Reviewer()
         with patch.object(reviewer, "ask", return_value={"decision": "merge", "content": "", "edits": [{"startLine": 1, "endLine": 1, "replacement": "resolved\n"}]}) as ask:
