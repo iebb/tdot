@@ -1,0 +1,808 @@
+{
+  "Telegram/BUILD": {
+    "inputs": [
+      "f57a9f65900a2a3e6914fa33dd8fb9e140cc4701e39e803cbf4b9022470fd465",
+      "3c7544bd4f954a7357e9ecae99df286aec19c6d96d2f4ac4ff23a6ffbe9153d3",
+      "cb433ab205042b77f56eff9f74fd0d25d3ab5fa54bfa0f1015bcbddf73278580"
+    ],
+    "edits": [
+      {
+        "startLine": 355,
+        "endLine": 357,
+        "replacement": "# MARK: NAGRAM\n# MARK: NEXTGRAM — t. ships one branded app icon.\nalternate_icon_folders = []\n\ncomposer_build_icon_folders = [\n    \"TDot\",\n"
+      },
+      {
+        "startLine": 359,
+        "endLine": 403,
+        "replacement": ""
+      },
+      {
+        "startLine": 420,
+        "endLine": 420,
+        "replacement": "    ) for name in composer_build_icon_folders\n"
+      },
+      {
+        "startLine": 644,
+        "endLine": 646,
+        "replacement": "nextgram_communication_notifications_bundle_ids = []\n"
+      },
+      {
+        "startLine": 648,
+        "endLine": 648,
+        "replacement": "communication_notifications_fragment = official_communication_notifications_fragment if telegram_bundle_id in official_bundle_ids or telegram_bundle_id in nextgram_communication_notifications_bundle_ids else \"\"\n"
+      },
+      {
+        "startLine": 655,
+        "endLine": 658,
+        "replacement": "# Only add t. bundle ids after Apple grants com.apple.developer.usernotifications.filtering.\nnextgram_notification_filtering_bundle_ids = []\n"
+      },
+      {
+        "startLine": 660,
+        "endLine": 660,
+        "replacement": "notification_filtering_bundle_ids = [\"ph.telegra.Telegraph\"] + nextgram_notification_filtering_bundle_ids\n"
+      },
+      {
+        "startLine": 731,
+        "endLine": 730,
+        "replacement": "# MARK: NEXTGRAM — Keep the system version three-part and expose the downstream revision separately.\n"
+      },
+      {
+        "startLine": 737,
+        "endLine": 736,
+        "replacement": "        tdot_version=$$(python3 -c \"import json; v=json.load(open('$(location //:versions.json)')); print(v['app'] + '.' + str(v['tdot_revision']))\")\n"
+      },
+      {
+        "startLine": 744,
+        "endLine": 743,
+        "replacement": "    <key>TDotVersion</key>\n    <string>$$tdot_version</string>\n"
+      },
+      {
+        "startLine": 1140,
+        "endLine": 1190,
+        "replacement": ""
+      },
+      {
+        "startLine": 1967,
+        "endLine": 1967,
+        "replacement": "    <string>t.</string>\n"
+      },
+      {
+        "startLine": 1971,
+        "endLine": 1971,
+        "replacement": "    <string>t.</string>\n"
+      },
+      {
+        "startLine": 2030,
+        "endLine": 2030,
+        "replacement": "    <string>t. can sync your contacts so you can find people you know across your devices.</string>\n"
+      },
+      {
+        "startLine": 2034,
+        "endLine": 2034,
+        "replacement": "    <string>When you share your live location, t. uses background location access to keep it updated for the duration of sharing.</string>\n"
+      },
+      {
+        "startLine": 2036,
+        "endLine": 2036,
+        "replacement": "    <string>When you share your live location, t. uses background location access to keep it updated for the duration of sharing.</string>\n"
+      },
+      {
+        "startLine": 2038,
+        "endLine": 2038,
+        "replacement": "    <string>When you choose to send your location, t. needs access to show and share it on a map.</string>\n"
+      },
+      {
+        "startLine": 2042,
+        "endLine": 2042,
+        "replacement": "    <string>t. uses motion access only when needed to improve location sharing.</string>\n"
+      },
+      {
+        "startLine": 2060,
+        "endLine": 2064,
+        "replacement": "    <!-- MARK: NEXTGRAM: Camera UI uses system fonts. -->\n"
+      },
+      {
+        "startLine": 2138,
+        "endLine": 2142,
+        "replacement": "            <!-- MARK: NEXTGRAM — No separate theme document icon. -->\n"
+      },
+      {
+        "startLine": 2226,
+        "endLine": 2227,
+        "replacement": "    # MARK: NEXTGRAM — Preserve the downstream primary icon across upstream icon changes.\n    primary_app_icon = \"TDot\",\n"
+      },
+      {
+        "startLine": 2234,
+        "endLine": 2234,
+        "replacement": "        # MARK: NEXTGRAM — Keep the classifier without alternate icon previews.\n"
+      },
+      {
+        "startLine": 2238,
+        "endLine": 2238,
+        "replacement": ""
+      }
+    ]
+  },
+  "Telegram/Telegram-iOS/Info.plist": {
+    "inputs": [
+      "856196fae00cab72b2481828dcd9dac58cc8262c81f060d42ad1061f6b720748",
+      "97c909cec1ea52bfb77d9441cfb6f975be78930e64c169ae501ba8adb84cfa67",
+      "88c399d9e9092d99b2af7835f58c9f9afafc3c0a8fa20a65c65b75a7d2425e44"
+    ],
+    "edits": [
+      {
+        "startLine": 31,
+        "endLine": 30,
+        "replacement": "\t<!-- MARK: NAGRAM -->\n\t<!-- MARK: NEXTGRAM: keep the system media / Dynamic Island application label branded in non-Bazel builds. -->\n"
+      },
+      {
+        "startLine": 32,
+        "endLine": 32,
+        "replacement": "\t<string>t.</string>\n"
+      },
+      {
+        "startLine": 206,
+        "endLine": 206,
+        "replacement": "\t<string>t.</string>\n"
+      },
+      {
+        "startLine": 302,
+        "endLine": 302,
+        "replacement": "\t<string>t. can sync your contacts so you can find people you know across your devices.</string>\n"
+      },
+      {
+        "startLine": 306,
+        "endLine": 306,
+        "replacement": "\t<string>When you share your live location, t. uses background location access to keep it updated for the duration of sharing.</string>\n"
+      },
+      {
+        "startLine": 308,
+        "endLine": 308,
+        "replacement": "\t<string>When you share your live location, t. uses background location access to keep it updated for the duration of sharing.</string>\n"
+      },
+      {
+        "startLine": 310,
+        "endLine": 310,
+        "replacement": "\t<string>When you choose to send your location, t. needs access to show and share it on a map.</string>\n"
+      },
+      {
+        "startLine": 314,
+        "endLine": 314,
+        "replacement": "\t<string>t. uses motion access only when needed to improve location sharing.</string>\n"
+      }
+    ]
+  },
+  "Telegram/Telegram-iOS/InfoBazel.plist": {
+    "inputs": [
+      "61902280f601ba680b11412a8228f9d693fb839ae1c2e65325db24e416d287fe",
+      "e9108510ea7bc5502e9d1e056f16b76e42a941ba941128d6e37a1b0b469a6819",
+      "6e9940ccd47db4cebb4b33b92bdbb6ce8717f963a332d6c60960b0386309fc19"
+    ],
+    "edits": [
+      {
+        "startLine": 31,
+        "endLine": 30,
+        "replacement": "\t<!-- MARK: NAGRAM -->\n\t<!-- MARK: NEXTGRAM: keep the system media / Dynamic Island application label branded. -->\n"
+      },
+      {
+        "startLine": 32,
+        "endLine": 32,
+        "replacement": "\t<string>t.</string>\n"
+      },
+      {
+        "startLine": 40,
+        "endLine": 40,
+        "replacement": "\t<string>t.</string>\n"
+      },
+      {
+        "startLine": 138,
+        "endLine": 137,
+        "replacement": "\t<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>\n\t<string>When you share your live location, t. uses background location access to keep it updated for the duration of sharing.</string>\n"
+      },
+      {
+        "startLine": 139,
+        "endLine": 139,
+        "replacement": "\t<string>When you share your live location, t. uses background location access to keep it updated for the duration of sharing.</string>\n"
+      }
+    ]
+  },
+  "Telegram/Telegram-iOS/ar.lproj/InfoPlist.strings": {
+    "inputs": [
+      "e179ccc816d56f6a37769947b697bf145558e2248aef291d0430d2150147996c",
+      "b8d5992a6b39f19667b82835815bbd76a97e3590c97bd11861ecac8fa942b69a",
+      "d935911beddec881f38ef0a00fb26ec79366f990d2e92ab2f3e5437819fa6a53"
+    ],
+    "edits": [
+      {
+        "startLine": 1,
+        "endLine": 0,
+        "replacement": "/* MARK: NEXTGRAM — Use the downstream app name. */\n"
+      },
+      {
+        "startLine": 2,
+        "endLine": 8,
+        "replacement": "\"CFBundleDisplayName\" = \"t.\";\n\"NSContactsUsageDescription\" = \"سيقوم t. برفع جهات الاتصال الخاصة بك باستمرار إلى خوادم التخزين السحابية ذات التشفير العالي لتتمكن من التواصل مع أصدقائك من خلال جميع أجهزتك.\";\n\"NSLocationWhenInUseUsageDescription\" = \"عندما ترغب في مشاركة مكانك مع أصدقائك، t. يحتاج لصلاحيات لعرض الخريطة لهم.\";\n\"NSLocationAlwaysAndWhenInUseUsageDescription\" = \"عندما تختار أن تشارك مكانك بشكل حي مع أصدقائك في المحادثة، يحتاج t. إلى الوصول لموقعك في الخلفية حتى بعد إغلاق t. خلال فترة المشاركة.\";\n\"NSLocationAlwaysUsageDescription\" = \"عندما تقوم بمشاركة موقعك مع أصدقائك، t. يحتاج إلى الصلاحية ليعرض لهم الخريطة. كما تحتاج لإعطاء t. الصلاحية لتتمكن من إرسال موقعك من ساعة آبل.\";\n"
+      }
+    ]
+  },
+  "Telegram/Telegram-iOS/en.lproj/InfoPlist.strings": {
+    "inputs": [
+      "096a748cdec4803a080ca9731636a51362dd27c7540f0e073a7283bb3c7469bf",
+      "0c19fc7d77205d974d1f2dd3fa4e4b7284077170cc7e60e085f56b09fbe8bf5a",
+      "2347074ba5bd7bf7e5b3adccaab76b36d5d82653f241d1fae5ce2baeee3c577f"
+    ],
+    "edits": [
+      {
+        "startLine": 1,
+        "endLine": 0,
+        "replacement": "/* MARK: NEXTGRAM — Use the downstream app name. */\n"
+      },
+      {
+        "startLine": 2,
+        "endLine": 2,
+        "replacement": ""
+      },
+      {
+        "startLine": 4,
+        "endLine": 7,
+        "replacement": "\"NSContactsUsageDescription\" = \"t. will continuously upload your contacts to its heavily encrypted cloud servers to let you connect with your friends across all your devices.\";\n\"NSLocationWhenInUseUsageDescription\" = \"When you send your location to your friends, t. needs access to show them a map.\";\n\"NSLocationAlwaysAndWhenInUseUsageDescription\" = \"When you choose to share your Live Location with friends in a chat, t. needs background access to your location to keep them updated for the duration of the live sharing.\";\n\"NSLocationAlwaysUsageDescription\" = \"When you choose to share your live location with friends in a chat, t. needs background access to your location to keep them updated for the duration of the live sharing. You also need this to send locations from an Apple Watch.\";\n"
+      },
+      {
+        "startLine": 14,
+        "endLine": 14,
+        "replacement": "\"NSSpeechRecognitionUsageDescription\" = \"t. uses speech recognition only when you ask it to transcribe a voice or video message on this device.\";\n"
+      }
+    ]
+  },
+  "Telegram/Telegram-iOS/ko.lproj/InfoPlist.strings": {
+    "inputs": [
+      "57d1941798f5f099d289e46d9e3217dcde100b9ca3c425bfd3bfc7135b477d31",
+      "b70b0f61100dda1e75c16e5b54379a1b7154ceed53df2231eeef08ca1033c678",
+      "a89ea6a8a86cf189bbaf846aeace900a0e4beb53831845389b00627b2150bda3"
+    ],
+    "edits": [
+      {
+        "startLine": 1,
+        "endLine": 0,
+        "replacement": "/* MARK: NEXTGRAM — Use the downstream app name. */\n"
+      },
+      {
+        "startLine": 2,
+        "endLine": 8,
+        "replacement": "\"CFBundleDisplayName\" = \"t.\";\n\"NSContactsUsageDescription\" = \"t. will continuously upload your contacts to its heavily encrypted cloud servers to let you connect with your friends across all your devices.\";\n\"NSLocationWhenInUseUsageDescription\" = \"친구에게 회원님의 위치를 전송할 경우 위치를 지도에 표시하기 위해 t.이 위치 정보에 접근할 수 있어야 합니다.\";\n\"NSLocationAlwaysUsageDescription\" = \"친구에게 회원님의 위치를 전송할 경우 위치를 지도에 표시하기 위해 t.이 위치 정보에 접근할 수 있어야 합니다. 애플워치에 위치 전송을 위해서도 필요합니다.\";\n\"NSLocationAlwaysAndWhenInUseUsageDescription\" = \"When you choose to share your Live Location with friends in a chat, t. needs background access to your location to keep them updated for the duration of the live sharing.\";\n"
+      }
+    ]
+  },
+  "submodules/SettingsUI/Sources/Data and Storage/WebBrowserItem.swift": {
+    "inputs": [
+      "9f1780ca8a987be16ad0a8f654851fd6e3491fa6943a3518d7636d88b6a31dbe",
+      "fe59477f695173a1a45b3e604da749674d07fa232a3917a7723a3bfde405fbee",
+      "4a690498b3ce354b13a0eec0175963ced5c088792d5d8fc69f61dbc7f963337d"
+    ],
+    "edits": [
+      {
+        "startLine": 14,
+        "endLine": 14,
+        "replacement": ""
+      },
+      {
+        "startLine": 16,
+        "endLine": 25,
+        "replacement": ""
+      },
+      {
+        "startLine": 174,
+        "endLine": 175,
+        "replacement": "                        // MARK: NAGRAM — nil means the branded primary icon is active.\n                        let currentIcon = icons.first(where: { $0.name == current })?.imageName ?? icons.first(where: { $0.isDefault })?.imageName ?? \"TDotPreview\" // MARK: NEXTGRAM\n"
+      }
+    ]
+  },
+  "submodules/TelegramCore/Sources/Account/AccountManager.swift": {
+    "inputs": [
+      "0bff96b166e668834bc82f5001d83189913749633dad626f20dab13c154a1f7d",
+      "6eda774eff2768ed935ba3313631326a81c08e15b11b969972053d4c6f44cab5",
+      "b894dc157bcea97ffcd781604530a450d773a500620292b039e8de4fd8039a6b"
+    ],
+    "edits": [
+      {
+        "startLine": 2,
+        "endLine": 1,
+        "replacement": "import NagramMessageHistory // MARK: NEXTGRAM\n"
+      },
+      {
+        "startLine": 5,
+        "endLine": 4,
+        "replacement": "\n"
+      },
+      {
+        "startLine": 143,
+        "endLine": 142,
+        "replacement": "    // MARK: NAGRAM\n    // MARK: NEXTGRAM\n    declareEncodable(NagramMessageHistoryAttribute.self, f: { NagramMessageHistoryAttribute(decoder: $0) })\n    declareEncodable(NagramDeletedMessageAttribute.self, f: { NagramDeletedMessageAttribute(decoder: $0) })\n"
+      }
+    ]
+  },
+  "submodules/TelegramCore/Sources/PendingMessages/EnqueueMessage.swift": {
+    "inputs": [
+      "06b68a873785be5ff84d38e524e186313150d5d6cf8456b5f95efe38ffb6c33c",
+      "f284f4145fccc1fad040eadb013fde9d6d7bf90a2cc1840dcbb46577867467b0",
+      "ef5d3c388b99a08ba7d9363eff0aaa10da7c8fd29da5c3151cfa2f1ac1de2f4a"
+    ],
+    "edits": [
+      {
+        "startLine": 2,
+        "endLine": 1,
+        "replacement": "import NagramSettings // MARK: NEXTGRAM\n"
+      },
+      {
+        "startLine": 918,
+        "endLine": 917,
+        "replacement": "    // MARK: NEXTGRAM — Scheduled delivery avoids the online signal created by a normal cloud send.\n    var messages = messages\n    let isBot = (transaction.getPeer(peerId) as? TelegramUser)?.botInfo != nil\n    if NagramSettings.shared.suppressOnlineStatus && NagramSettings.shared.ghostScheduledSending && peerId.namespace != Namespaces.Peer.SecretChat && !isBot {\n        let timestamp = Int32(clamping: Int64(Date().timeIntervalSince1970 + account.network.globalTimeDifference) + Int64(NagramSettings.ghostSendDelay))\n        messages = messages.map { entry in\n            let (transformedMedia, message) = entry\n            if case let .message(_, _, _, media, _, _, replyToStoryId, _, _, _) = message {\n                if replyToStoryId != nil || (media?.media as? TelegramMediaMap)?.liveBroadcastingTimeout != nil {\n                    return (transformedMedia, message)\n                }\n            }\n            return (transformedMedia, message.withUpdatedAttributes { attributes in\n                if attributes.contains(where: { $0 is OutgoingScheduleInfoMessageAttribute || $0 is OutgoingQuickReplyMessageAttribute }) {\n                    return attributes\n                }\n                return attributes + [OutgoingScheduleInfoMessageAttribute(scheduleTime: timestamp, repeatPeriod: nil, isGhostMode: true)]\n            })\n        }\n    }\n\n"
+      }
+    ]
+  },
+  "submodules/TelegramCore/Sources/State/ManagedConsumePersonalMessagesActions.swift": {
+    "inputs": [
+      "ced60be5947e62f265e9a064f0e4dc6a56c274b6f4a5088be86efa8cc51c8fd5",
+      "a2801c953588519f2c072e622774d5c8b62b3c4623c198e0ab503ac7e3e7d0dd",
+      "04849cd09af5ce58b1ba2b555180e67aba6bc1507cfdab5ca53d6af45572d67f"
+    ],
+    "edits": [
+      {
+        "startLine": 2,
+        "endLine": 1,
+        "replacement": "import NagramSettings // MARK: NEXTGRAM\n"
+      },
+      {
+        "startLine": 226,
+        "endLine": 225,
+        "replacement": "    // MARK: NEXTGRAM — Resolve a local mention action without disclosing viewing.\n    if NagramSettings.shared.suppressReadReceipts {\n        return postbox.transaction { transaction -> Void in\n            transaction.setPendingMessageAction(type: .consumeUnseenPersonalMessage, id: id, action: nil)\n            transaction.updateMessage(id, update: { message in\n                var tags = message.tags\n                tags.remove(.unseenPersonalMessage)\n                let attributes: [MessageAttribute] = message.attributes.map { attribute in\n                    if attribute is ConsumablePersonalMentionMessageAttribute {\n                        return ConsumablePersonalMentionMessageAttribute(consumed: true, pending: false)\n                    }\n                    return attribute\n                }\n                return .update(StoreMessage(id: message.id, customStableId: nil, globallyUniqueId: message.globallyUniqueId, groupingKey: message.groupingKey, threadId: message.threadId, timestamp: message.timestamp, flags: StoreMessageFlags(message.flags), tags: tags, globalTags: message.globalTags, localTags: message.localTags, forwardInfo: message.forwardInfo.flatMap(StoreMessageForwardInfo.init), authorId: message.author?.id, text: message.text, attributes: attributes, media: message.media))\n            })\n        }\n    }\n\n"
+      },
+      {
+        "startLine": 295,
+        "endLine": 294,
+        "replacement": "    // MARK: NEXTGRAM — The caller has already applied the local seen state.\n    if NagramSettings.shared.suppressReadReceipts {\n        return .complete()\n    }\n"
+      }
+    ]
+  },
+  "submodules/TelegramCore/Sources/State/ManagedSynchronizeConsumeMessageContentsOperations.swift": {
+    "inputs": [
+      "dfa83199710cdc8fd8ca4e725c98c73eb20bf8ae172f0b72362596690f4934c1",
+      "3f878ae7dc2fda147cc06e8d74e95ccef1b433f5987d799e9efddc87c7db4274",
+      "a5f06c15f07c800c121ecd4d6ac617a59f9df85462f2776b2c7dceb9951ac833"
+    ],
+    "edits": [
+      {
+        "startLine": 2,
+        "endLine": 1,
+        "replacement": "import NagramSettings // MARK: NEXTGRAM\n"
+      },
+      {
+        "startLine": 133,
+        "endLine": 132,
+        "replacement": "    // MARK: NEXTGRAM — Discard queued receipts while Ghost Mode is active.\n    if NagramSettings.shared.suppressReadReceipts {\n        return .complete()\n    }\n\n"
+      }
+    ]
+  },
+  "submodules/TelegramCore/Sources/State/ManagedSynchronizeViewStoriesOperations.swift": {
+    "inputs": [
+      "850a30d76ab0891d948e78a9d2bb217cc82bb49c5514da04a066904e12ae4817",
+      "c71b1fe37b4a4ed4801d0b290bac0a6edec47a411afed83e560ce49fdcab304d",
+      "decb11cfc50b31c9f5dc1e3aff5a827a781ac56a39b2109dbdfad0a2d60e1d8c"
+    ],
+    "edits": [
+      {
+        "startLine": 2,
+        "endLine": 1,
+        "replacement": "import NagramSettings // MARK: NEXTGRAM\n"
+      },
+      {
+        "startLine": 136,
+        "endLine": 135,
+        "replacement": "    // MARK: NEXTGRAM — Discard queued receipts while Ghost Mode is active.\n    if NagramSettings.shared.suppressReadReceipts {\n        return .complete()\n    }\n\n"
+      }
+    ]
+  },
+  "submodules/TelegramCore/Sources/State/PendingMessageManager.swift": {
+    "inputs": [
+      "a5b86d7dbcffefdf867d79371b9985a375d459137c4f2f1c6288d425578a8234",
+      "efa46ccc861d66fc80371df986f4a7a4de52cd6e13334e4dddda3f875e5a578e",
+      "929900526b1f4e6d4d1e7d70b7ecc6f2c8b3aa100bb7082c9d4e0dcdb9a044cc"
+    ],
+    "edits": [
+      {
+        "startLine": 2,
+        "endLine": 1,
+        "replacement": "import NagramSettings // MARK: NEXTGRAM\n"
+      },
+      {
+        "startLine": 6,
+        "endLine": 5,
+        "replacement": "\n// MARK: NEXTGRAM — Refresh the deadline after media upload, while preserving manual schedules.\nprivate func nagramRefreshingGhostSchedule(_ message: Message, timestamp: Int32) -> Message {\n    guard message.attributes.contains(where: { ($0 as? OutgoingScheduleInfoMessageAttribute)?.isGhostMode == true }) else {\n        return message\n    }\n    let attributes: [MessageAttribute] = message.attributes.map { attribute in\n        if let schedule = attribute as? OutgoingScheduleInfoMessageAttribute, schedule.isGhostMode {\n            return OutgoingScheduleInfoMessageAttribute(scheduleTime: timestamp, repeatPeriod: schedule.repeatPeriod, isGhostMode: true)\n        }\n        return attribute\n    }\n    return message.withUpdatedAttributes(attributes)\n}\n"
+      },
+      {
+        "startLine": 1225,
+        "endLine": 1224,
+        "replacement": "            // MARK: NEXTGRAM — An album uses one refreshed server deadline for every item.\n            let ghostTimestamp = Int32(clamping: Int64(Date().timeIntervalSince1970 + network.globalTimeDifference) + Int64(NagramSettings.ghostSendDelay))\n"
+      },
+      {
+        "startLine": 1228,
+        "endLine": 1228,
+        "replacement": "                    messages.append((nagramRefreshingGhostSchedule(message, timestamp: ghostTimestamp), content)) // MARK: NEXTGRAM\n"
+      },
+      {
+        "startLine": 1721,
+        "endLine": 1721,
+        "replacement": "            guard let storedMessage = transaction.getMessage(messageId) else {\n"
+      },
+      {
+        "startLine": 1724,
+        "endLine": 1723,
+        "replacement": "            // MARK: NEXTGRAM — The refreshed copy is used by both the request and ID reconciliation.\n            let ghostTimestamp = Int32(clamping: Int64(Date().timeIntervalSince1970 + network.globalTimeDifference) + Int64(NagramSettings.ghostSendDelay))\n            let message = nagramRefreshingGhostSchedule(storedMessage, timestamp: ghostTimestamp)\n\n"
+      }
+    ]
+  },
+  "submodules/TelegramCore/Sources/State/SynchronizePeerReadState.swift": {
+    "inputs": [
+      "fc3af6f0ed5d63bd0ccca127e9895c087c643fc4a22c7ddd627dff6f8825e7b2",
+      "0116e248de0966ee18077132da3fb9726f30175c808845eadb4fb000ee5a6caa",
+      "a06dc932ae124d03f42efe93da42c4973acbd25124fbab8834bdd908d1b53ebb"
+    ],
+    "edits": [
+      {
+        "startLine": 2,
+        "endLine": 1,
+        "replacement": "import NagramSettings\n"
+      },
+      {
+        "startLine": 293,
+        "endLine": 292,
+        "replacement": "    // MARK: NAGRAM\n    // MARK: NEXTGRAM\n    if NagramSettings.shared.suppressReadReceipts {\n        return .single(readState)\n    }\n\n"
+      }
+    ]
+  },
+  "submodules/TelegramCore/Sources/TelegramEngine/Messages/ApplyMaxReadIndexInteractively.swift": {
+    "inputs": [
+      "63889717a7e369f6d508305c886cc81dec934962f6286ae172b67569a42131fb",
+      "28d6ef0517e77d99bdee76a1b4cba4a7f325b9e6a8c5167aa55a859ec184e1e2",
+      "1059a674d53f88c0bbb886184e935cfeac0fb55d239ef286c2c0f29c9215b7fb"
+    ],
+    "edits": [
+      {
+        "startLine": 2,
+        "endLine": 1,
+        "replacement": "import NagramSettings\n"
+      },
+      {
+        "startLine": 48,
+        "endLine": 47,
+        "replacement": "    // MARK: NAGRAM\n    // MARK: NEXTGRAM — Ghost mode must still clear local unread state and save the reading position.\n    let suppressReadReceipts = NagramSettings.shared.suppressReadReceipts\n    if suppressReadReceipts && index.id.peerId.namespace == Namespaces.Peer.SecretChat {\n        return\n    }\n\n"
+      },
+      {
+        "startLine": 140,
+        "endLine": 140,
+        "replacement": "    } else if !suppressReadReceipts && (index.id.peerId.namespace == Namespaces.Peer.CloudUser || index.id.peerId.namespace == Namespaces.Peer.CloudGroup || index.id.peerId.namespace == Namespaces.Peer.CloudChannel) {\n"
+      },
+      {
+        "startLine": 254,
+        "endLine": 253,
+        "replacement": "\n            // MARK: NAGRAM\n            // MARK: NEXTGRAM — Keep an explicit local unread toggle local while read receipts are disabled.\n            guard !NagramSettings.shared.suppressReadReceipts else {\n                return\n            }\n"
+      },
+      {
+        "startLine": 284,
+        "endLine": 283,
+        "replacement": "        }\n\n        // MARK: NAGRAM\n        // MARK: NEXTGRAM\n        guard !NagramSettings.shared.suppressReadReceipts else {\n            return\n"
+      },
+      {
+        "startLine": 321,
+        "endLine": 320,
+        "replacement": "                }\n\n                // MARK: NAGRAM\n                // MARK: NEXTGRAM\n                if NagramSettings.shared.suppressReadReceipts {\n                    continue\n"
+      }
+    ]
+  },
+  "submodules/TelegramCore/Sources/TelegramEngine/Messages/MarkAllChatsAsRead.swift": {
+    "inputs": [
+      "eac50ae3297c82f677bfeec2d92f4d632dde57745449d216b160ca497833c677",
+      "362f8672200737aea0624ca291c3591ad06e1ec24f9bdeda00ae5a45bac1eaa8",
+      "e5550271c93b847c143fb79f7542c0ec38550b8e105f63f6fe80a73d27309c1e"
+    ],
+    "edits": [
+      {
+        "startLine": 2,
+        "endLine": 1,
+        "replacement": "import NagramSettings\n"
+      },
+      {
+        "startLine": 9,
+        "endLine": 8,
+        "replacement": "    // MARK: NAGRAM\n    // MARK: NEXTGRAM\n    guard !NagramSettings.shared.suppressReadReceipts else {\n        return .complete()\n    }\n\n"
+      }
+    ]
+  },
+  "submodules/TelegramCore/Sources/TelegramEngine/Messages/ReplyThreadHistory.swift": {
+    "inputs": [
+      "9903a84a748e8a89d9972df0ebc4d29a2662374224f7de214787ee230518cab6",
+      "029f309474d0465fc6f59e9c0920a7eb014357c8e35d442600a43057c54dbb5f",
+      "975f1b8eefd16b836bcfc4edb2d0165764f98d1545581f051f2824b6ac26b008"
+    ],
+    "edits": [
+      {
+        "startLine": 2,
+        "endLine": 1,
+        "replacement": "import NagramSettings // MARK: NEXTGRAM\n"
+      },
+      {
+        "startLine": 183,
+        "endLine": 182,
+        "replacement": "        // MARK: NEXTGRAM — Update local state without queuing a receipt in Ghost Mode.\n        let suppressReadReceipts = NagramSettings.shared.suppressReadReceipts\n"
+      },
+      {
+        "startLine": 299,
+        "endLine": 299,
+        "replacement": "            if inputPeer != nil && !suppressReadReceipts { // MARK: NEXTGRAM\n"
+      },
+      {
+        "startLine": 349,
+        "endLine": 349,
+        "replacement": "            if !suppressReadReceipts && subPeerId == nil && revalidate { // MARK: NEXTGRAM\n"
+      }
+    ]
+  },
+  "submodules/TelegramCore/Sources/UpdatePeers.swift": {
+    "inputs": [
+      "7bda45860f768339ceabffbf707c9ad0b69153301af9c503610b5a725d234ee0",
+      "6f5653429e88d8ab7f77dbdae0d44d531b655d65c15f8d30631be8292e1087ff",
+      "b3002852c78ca48dc3cbc71a0179909668b46a194e8401a02d76a73041737bd5"
+    ],
+    "edits": [
+      {
+        "startLine": 19,
+        "endLine": 18,
+        "replacement": "// MARK: NEXTGRAM — Retain only history already present on this device after leaving or being kicked.\nfunc nagramShouldKeepLocalChatHistory(transaction: Transaction, peerId: PeerId, peer: Peer? = nil) -> Bool {\n    guard NagramSettings.shared.keepKickedChats,\n          transaction.getTopPeerMessageIndex(peerId: peerId) != nil,\n          let peer = peer ?? transaction.getPeer(peerId) else {\n        return false\n    }\n    if let group = peer as? TelegramGroup {\n        return group.membership != .Member\n    } else if let channel = peer as? TelegramChannel {\n        return channel.participationStatus != .member\n    }\n    return false\n}\n\n"
+      },
+      {
+        "startLine": 30,
+        "endLine": 30,
+        "replacement": ""
+      },
+      {
+        "startLine": 36,
+        "endLine": 35,
+        "replacement": "    // MARK: NEXTGRAM\n    if nagramShouldKeepLocalChatHistory(transaction: transaction, peerId: peerId, peer: peer) {\n        return false\n    }\n"
+      }
+    ]
+  },
+  "submodules/TelegramUI/Components/Chat/ChatMessageDateAndStatusNode/Sources/StringForMessageTimestampStatus.swift": {
+    "inputs": [
+      "8379747f48800cd35efde3a08ed81433e821a2dd8fead4be365bdf04fcfe28e8",
+      "74e137345940e29dd2d15f68429d6d485eea4bdcd252ca3a5380cfcb5893c2c8",
+      "11b2fab5a95818aa4237e6ae7ce68289a40d63844748f07e0d8d8d12fde10755"
+    ],
+    "edits": [
+      {
+        "startLine": 9,
+        "endLine": 10,
+        "replacement": "import NagramMessageHistory // MARK: NAGRAM\nimport NagramSettings // MARK: NAGRAM\nimport NagramStrings // MARK: NAGRAM\n\nlet nagramDeletedMessageMarkerPrefix = \"\\u{2063}\"\nlet nagramDeletedMessageIconPlaceholder = \"\\u{fffc}\"\n"
+      },
+      {
+        "startLine": 263,
+        "endLine": 263,
+        "replacement": "    // MARK: NEXTGRAM — Nagram message IDs also apply to retained messages.\n"
+      },
+      {
+        "startLine": 280,
+        "endLine": 279,
+        "replacement": "    // MARK: NEXTGRAM — Make locally retained deletions visible without altering message content.\n    // MARK: NAGRAM\n    if message.attributes.contains(where: { $0 is NagramDeletedMessageAttribute }) {\n        let deletedText = ngI18n(\"Nagram.MessageDeletedRetained\", strings.baseLanguageCode)\n        let marker: String\n        switch NagramSettings.shared.deletedMessageIndicatorStyleValue {\n        case .text:\n            marker = deletedText\n        case .trash:\n            marker = nagramDeletedMessageIconPlaceholder\n        case .trashAndText:\n            marker = \"\\(nagramDeletedMessageIconPlaceholder) \\(deletedText)\"\n        }\n        return \"\\(nagramDeletedMessageMarkerPrefix)\\(marker) · \\(dateText)\"\n    }\n"
+      }
+    ]
+  },
+  "submodules/TelegramUI/Components/Chat/ChatMessageItemView/BUILD": {
+    "inputs": [
+      "a9da5be5468c9c82e485f02a839f377f3a06f13465b9c7b0d17926fd13e170fe",
+      "494cc86ff4f429058e4baf05a6ace3c06ef7944062e4f1ef2b2bd1e806b22fde",
+      "e085e0e50553d41f0e0c6de1c126c018a114ffda72076b0c5cdf9ecbdae861eb"
+    ],
+    "edits": [
+      {
+        "startLine": 29,
+        "endLine": 28,
+        "replacement": "        \"//Nagram/MessageHistory:NagramMessageHistory\",  # MARK: NEXTGRAM\n        \"//Nagram/Settings:NagramSettings\",  # MARK: NEXTGRAM\n"
+      }
+    ]
+  },
+  "submodules/TelegramUI/Components/Chat/ChatMessageItemView/Sources/ChatMessageItemView.swift": {
+    "inputs": [
+      "697db4ca62805210a5ace5ca6e12ce343191823aa3f89218f51a0f0a8010d730",
+      "ac193e6f3ff7b9fcff27c80e9af1925236fca14b9d849a8f778d7fcced5a72e6",
+      "e893721fe4ac622ce24b07673f421bfc9b7765a7b6af14c723cd7b727e05bd6c"
+    ],
+    "edits": [
+      {
+        "startLine": 19,
+        "endLine": 18,
+        "replacement": "import NagramMessageHistory // MARK: NEXTGRAM\nimport NagramSettings // MARK: NEXTGRAM\n"
+      },
+      {
+        "startLine": 754,
+        "endLine": 753,
+        "replacement": "\n        // MARK: NEXTGRAM — Preserve the original bubble unless transparency is explicitly enabled.\n        let isRetainedDeletion = item.content.contains(where: { content in\n            content.0.attributes.contains(where: { $0 is NagramDeletedMessageAttribute })\n        })\n        self.alpha = isRetainedDeletion && NagramSettings.shared.deletedMessageSemiTransparent ? 0.5 : 1.0\n"
+      }
+    ]
+  },
+  "submodules/TelegramUI/Components/Chat/ChatTextInputPanelNode/Sources/ChatTextInputPanelNode.swift": {
+    "inputs": [
+      "4b5c3219c15d4407f62f8adde82dd8d14b2ea3ecd358597cc277ad829aef944d",
+      "f3b5e10afda01df46e0c6c4e62db7e27478f07d23a51e2ea824970958d0f154c",
+      "5ecf9678e758a84bdbb0319181f97e8f9e6d5975eb74bbd34350cea74282432c"
+    ],
+    "edits": []
+  },
+  "submodules/TelegramUI/Sources/AccountContext.swift": {
+    "inputs": [
+      "2fae15aff7b4c383ad6b2a3132ffa279c253dbe5ae54baa428ccc3ed7e4bee55",
+      "bbc8ed353d9d8e06fffdf934825a2fc0b87e25bb73dd947930501cfba13a19f0",
+      "0c339cc690fa45f6a48e1b66c690a0ad4504eb13a33b05a01954dd91ec4bbd6d"
+    ],
+    "edits": [
+      {
+        "startLine": 25,
+        "endLine": 24,
+        "replacement": "import NagramSettingsSignal // MARK: NEXTGRAM\n"
+      },
+      {
+        "startLine": 620,
+        "endLine": 622,
+        "replacement": "        // MARK: NEXTGRAM — Local Premium affects client-side gates and limits only; server authorization is unchanged.\n        self.userLimitsConfigurationDisposable = (combineLatest(\n            self.engine.data.subscribe(TelegramEngine.EngineData.Item.Peer.Peer(id: account.peerId))\n            |> map { peer in\n                return peer?.isPremium ?? false\n            },\n            nagramBoolSignal(\"nagram.localPremiumEnabled\", defaultValue: false)\n        )\n        |> map { isPremium, localPremiumEnabled in\n            return isPremium || localPremiumEnabled\n        }\n        |> distinctUntilChanged\n        |> mapToSignal { isPremium -> Signal<(Bool, EngineConfiguration.UserLimits), NoError> in\n"
+      }
+    ]
+  },
+  "submodules/TelegramUI/Sources/AppDelegate.swift": {
+    "inputs": [
+      "6127de4752cf142183b9fee1edc4bdf091f63b2c3f101b4e9e488567975a6334",
+      "2f4c62d7c49608bce18fd7f61f19cc0a2f5bb6b29cb7053a26f60abca8cd513b",
+      "dd07d4940ca023a43559ae08bd9f0f401a4f16e8190c4fd1da6c0938d3dafbd3"
+    ],
+    "edits": [
+      {
+        "startLine": 764,
+        "endLine": 764,
+        "replacement": "        let appGroupUrl: URL\n        if let maybeAppGroupUrl {\n            appGroupUrl = maybeAppGroupUrl\n        } else {\n            // MARK: NEXTGRAM — Simulator build configuration has no signed App Group.\n            #if targetEnvironment(simulator)\n            let fallbackAppGroupUrl = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]\n                .appendingPathComponent(\"t.\", isDirectory: true)\n            do {\n                try FileManager.default.createDirectory(at: fallbackAppGroupUrl, withIntermediateDirectories: true, attributes: nil)\n                appGroupUrl = fallbackAppGroupUrl\n            } catch {\n                // MARK: NAGRAM — defer launch alert until the scene window connects.\n                self.presentLaunchAlert(UIAlertController(title: nil, message: \"Unable to initialize the application data directory.\", preferredStyle: .alert))\n                return true\n            }\n            #else\n"
+      },
+      {
+        "startLine": 768,
+        "endLine": 767,
+        "replacement": "            #endif\n"
+      },
+      {
+        "startLine": 1092,
+        "endLine": 1104,
+        "replacement": "                // MARK: NAGRAM\n                // MARK: NEXTGRAM — t. ships one branded app icon.\n                return [PresentationAppIcon(name: \"t.\", imageName: \"TDotPreview\", isDefault: true)]\n"
+      }
+    ]
+  },
+  "submodules/TelegramUI/Sources/ChatHistoryListNode.swift": {
+    "inputs": [
+      "a2f3791a8154d284fdd798251c27ab7674ca24b0925bd0e20509ed61b16acc58",
+      "491d520facb5c55aaec3af8c377fb5cf5b6759ec4e977ee7a86dd6af5b133469",
+      "1abeecaacf2507ba2a5b09663a684da30dff6ce407037b70ddc0378a64d95189"
+    ],
+    "edits": [
+      {
+        "startLine": 46,
+        "endLine": 45,
+        "replacement": "import NagramMessageHistory // MARK: NEXTGRAM\n"
+      },
+      {
+        "startLine": 1327,
+        "endLine": 1327,
+        "replacement": "            if strongSelf.canReadHistoryValue && !strongSelf.suspendReadingReactions && !strongSelf.context.sharedContext.immediateExperimentalUISettings.skipReadHistory && !NagramSettings.shared.suppressReadReceipts { // MARK: NAGRAM // MARK: NEXTGRAM\n"
+      },
+      {
+        "startLine": 2239,
+        "endLine": 2239,
+        "replacement": "        // MARK: NEXTGRAM — Recompute retained-message opacity with normal Nagram filter/transcription changes.\n"
+      },
+      {
+        "startLine": 2244,
+        "endLine": 2246,
+        "replacement": "        historyViewUpdate = combineLatest(queue: .mainQueue(), historyViewUpdate, nagramRegexFiltersSignal(), nagramBoolSignal(\"nagram.deletedMessageSemiTransparent\", defaultValue: false), customTranscriptionEnabled, nagramChineseScriptModeSignal(), nagramAutoShowMaskedContentSignal())\n        |> map { update, _, _, _, _, _ in\n"
+      },
+      {
+        "startLine": 2942,
+        "endLine": 2942,
+        "replacement": "                    if !strongSelf.context.sharedContext.immediateExperimentalUISettings.skipReadHistory && !strongSelf.context.account.isSupportUser { // MARK: NAGRAM // MARK: NEXTGRAM — Core keeps this local in ghost mode.\n"
+      },
+      {
+        "startLine": 3029,
+        "endLine": 3029,
+        "replacement": "        if self.canReadHistoryValue && !self.suspendReadingReactions && !self.context.sharedContext.immediateExperimentalUISettings.skipReadHistory && !NagramSettings.shared.suppressReadReceipts && !self.messageIdsWithReactionsScheduledForMarkAsSeen.isEmpty { // MARK: NAGRAM // MARK: NEXTGRAM\n"
+      },
+      {
+        "startLine": 3893,
+        "endLine": 3893,
+        "replacement": "                if self.canReadHistoryValue && !self.suspendReadingReactions && !self.context.sharedContext.immediateExperimentalUISettings.skipReadHistory && !NagramSettings.shared.suppressReadReceipts { // MARK: NAGRAM // MARK: NEXTGRAM\n"
+      },
+      {
+        "startLine": 4681,
+        "endLine": 4680,
+        "replacement": "        var retainedDeletionStableIds = Set<UInt32>()\n        if let previousHistoryView = self.historyView {\n            // MARK: NEXTGRAM — Retained deletions stay in the history, so detect the new marker explicitly.\n            var previousDeletionState: [UInt32: Bool] = [:]\n            for entry in previousHistoryView.filteredEntries {\n                switch entry {\n                case let .MessageEntry(message, _, _, _, _, _):\n                    previousDeletionState[message.stableId] = message.attributes.contains(where: { $0 is NagramDeletedMessageAttribute })\n                case let .MessageGroupEntry(_, messages, _):\n                    for message in messages {\n                        previousDeletionState[message.0.stableId] = message.0.attributes.contains(where: { $0 is NagramDeletedMessageAttribute })\n                    }\n                default:\n                    break\n                }\n            }\n            for entry in transition.historyView.filteredEntries {\n                switch entry {\n                case let .MessageEntry(message, _, _, _, _, _):\n                    if previousDeletionState[message.stableId] == false && message.attributes.contains(where: { $0 is NagramDeletedMessageAttribute }) {\n                        retainedDeletionStableIds.insert(message.stableId)\n                    }\n                case let .MessageGroupEntry(_, messages, _):\n                    for message in messages {\n                        if previousDeletionState[message.0.stableId] == false && message.0.attributes.contains(where: { $0 is NagramDeletedMessageAttribute }) {\n                            retainedDeletionStableIds.insert(message.0.stableId)\n                        }\n                    }\n                default:\n                    break\n                }\n            }\n        }\n"
+      },
+      {
+        "startLine": 4759,
+        "endLine": 4758,
+        "replacement": "        self.currentDeleteAnimationCorrelationIds.formUnion(retainedDeletionStableIds)\n"
+      },
+      {
+        "startLine": 4807,
+        "endLine": 4807,
+        "replacement": "                        let isRetainedDeletion = itemNode.item?.content.contains(where: { retainedDeletionStableIds.contains($0.0.stableId) }) ?? false\n                        if !isRetainedDeletion {\n                            itemNode.isHidden = true\n                        }\n"
+      },
+      {
+        "startLine": 5541,
+        "endLine": 5541,
+        "replacement": "                if !self.context.sharedContext.immediateExperimentalUISettings.skipReadHistory && !NagramSettings.shared.suppressReadReceipts && !self.context.account.isSupportUser { // MARK: NAGRAM // MARK: NEXTGRAM\n"
+      },
+      {
+        "startLine": 5559,
+        "endLine": 5559,
+        "replacement": "                    if !self.context.sharedContext.immediateExperimentalUISettings.skipReadHistory && !NagramSettings.shared.suppressReadReceipts { // MARK: NAGRAM // MARK: NEXTGRAM\n"
+      }
+    ]
+  },
+  "submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift": {
+    "inputs": [
+      "782a91a684fc3ac37876fbd4d33138829cc0c2c58bda85a857327b123f5d8f4b",
+      "37c89d3378cb2b41839abf18b7572f442f4e804d21ebd4f442ca7e2c7e85505b",
+      "99d663c8d336c17e626a0296394a75d16a08018db912281bf42011b577f2e778"
+    ],
+    "edits": [
+      {
+        "startLine": 29,
+        "endLine": 28,
+        "replacement": "import NagramMessageHistory // MARK: NAGRAM\n"
+      },
+      {
+        "startLine": 1871,
+        "endLine": 1870,
+        "replacement": "        // MARK: NAGRAM\n        // MARK: NEXTGRAM — Expose locally retained text versions from the message menu.\n        if let editHistory = message.attributes.first(where: { $0 is NagramMessageHistoryAttribute }) as? NagramMessageHistoryAttribute, !editHistory.versions.isEmpty {\n            actions.append(.viewEditHistory, .action(ContextMenuActionItem(text: ngI18n(\"Nagram.MessageMenu.Item.viewEditHistory\", context.sharedContext.currentPresentationData.with { $0 }.strings.baseLanguageCode), icon: { theme in\n                return generateTintedImage(image: UIImage(bundleImageName: \"Chat/Context Menu/Edit\"), color: theme.actionSheet.primaryTextColor)\n            }, action: { controller, _ in\n                controller?.dismiss(completion: {\n                    let presentationData = context.sharedContext.currentPresentationData.with { $0 }\n                    let languageCode = presentationData.strings.baseLanguageCode\n                    let formatter = DateFormatter()\n                    formatter.dateStyle = .medium\n                    formatter.timeStyle = .medium\n                    var versions = editHistory.versions.enumerated().map { index, version -> String in\n                        let date = formatter.string(from: Date(timeIntervalSince1970: TimeInterval(version.timestamp)))\n                        let text = version.text.isEmpty ? \"∅\" : version.text\n                        return \"\\(index + 1). \\(date)\\n\\(text)\"\n                    }\n                    let currentDate = formatter.string(from: Date(timeIntervalSince1970: TimeInterval(message.editedTime ?? message.timestamp)))\n                    let currentTitle = ngI18n(\"Nagram.MessageEditHistory.Current\", languageCode)\n                    let currentText = message.text.isEmpty ? \"∅\" : message.text\n                    versions.append(\"\\(currentTitle) · \\(currentDate)\\n\\(currentText)\")\n                    controllerInteraction.presentController(textAlertController(\n                        context: context,\n                        title: ngI18n(\"Nagram.MessageEditHistory.Title\", languageCode),\n                        text: versions.joined(separator: \"\\n\\n\"),\n                        actions: [TextAlertAction(type: .defaultAction, title: presentationData.strings.Common_OK, action: {})]\n                    ), nil)\n                })\n            })))\n        }\n\n"
+      }
+    ]
+  },
+  "submodules/TelegramCore/Sources/State/PendingThreadReads.swift": {
+    "inputs": [
+      null,
+      null,
+      "b13e624e46605b29530e68c0a69a90e6e037cd1fe7ddc79be940239a59a2a0d6"
+    ],
+    "edits": [
+      {
+        "startLine": 2,
+        "endLine": 1,
+        "replacement": "import NagramSettings // MARK: NEXTGRAM\n"
+      },
+      {
+        "startLine": 86,
+        "endLine": 85,
+        "replacement": "    // MARK: NEXTGRAM — Settle queued thread reads locally in Ghost Mode.\n    if NagramSettings.shared.suppressReadReceipts {\n        return postbox.transaction { transaction -> Void in\n            removePendingThreadRead(transaction: transaction, item: item)\n        }\n        |> ignoreValues\n    }\n\n"
+      }
+    ]
+  },
+  "submodules/TelegramCore/Sources/State/Core/SyncCoreReadStateExecutors.swift": {
+    "inputs": [
+      null,
+      null,
+      "4e40f41ff578af74105c9f1c336dfce8d27d21a35be219a6a4eebd6724ead831"
+    ],
+    "edits": [
+      {
+        "startLine": 2,
+        "endLine": 1,
+        "replacement": "import NagramSettings // MARK: NEXTGRAM\n"
+      },
+      {
+        "startLine": 341,
+        "endLine": 341,
+        "replacement": "        // MARK: NEXTGRAM — Settle pushes locally, including retries. Keep validation active.\n        if case .push = request, NagramSettings.shared.suppressReadReceipts {\n            signal = .single(.pushed(content: SyncCoreReadStateAnswerBox(.nothing)))\n        } else if let threadId = slot.threadId {\n"
+      }
+    ]
+  }
+}

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Daily snapshot sync. Model output is data, never a command or a patch to CI."""
 import argparse
+import ast
 import base64
 import difflib
 from functools import lru_cache
@@ -431,7 +432,22 @@ class Reviewer:
         return answer
 
 
+@lru_cache(maxsize=1)
+def overlay_resolutions():
+    return json.loads(Path(__file__).with_name("sync-overlay-resolutions.json").read_text())
+
+
 def merge(path, base, ours, theirs, reviewer):
+    # Replay only the reviewed three-way inputs. This also covers new upstream
+    # executors that now send receipts previously handled by patched files.
+    resolution = overlay_resolutions().get(path)
+    if resolution and theirs is not None:
+        inputs = [hashlib.sha256(data).hexdigest() if data is not None else None
+                  for data in (base, ours, theirs)]
+        if inputs == resolution["inputs"]:
+            resolved = numbered_edits(theirs.decode(), resolution["edits"]).encode()
+            scan(resolved)
+            return resolved
     if ours == base:
         return theirs
     if theirs == base or ours == theirs:
@@ -588,6 +604,11 @@ def validate_changes(changes, modes=None, renames=None):
         if value is not None:
             total += len(value)
             scan(value)
+            if path == "Telegram/BUILD":
+                try:
+                    ast.parse(value, filename=path)
+                except SyntaxError as error:
+                    raise RuntimeError(f"Invalid {path} syntax at line {error.lineno}") from None
             if len(value) > MAX_FILE_BYTES:
                 raise RuntimeError("Changed file exceeds sync budget")
         mode = modes.get(path, "100644")
@@ -727,7 +748,8 @@ def plan_changes(pin, latest, head, reviewer):
         theirs = without_profile_badges(path, archive[path] if path in archive else source(UPSTREAM, new_entry))
         mode = (new_entry or our_entry or base_entry)["mode"]
         if path not in destinations and (mode == "160000" or
-                (identity(our_entry) == identity(base_entry) and not path.endswith("/NagramLocalizable.strings"))):
+                (identity(our_entry) == identity(base_entry) and path not in overlay_resolutions()
+                 and not path.endswith("/NagramLocalizable.strings"))):
             # Dependency commits follow canonical Nagram. They are hydrated from
             # the exact upstream checkout for the candidate's native build.
             changes[path], modes[path] = theirs, mode

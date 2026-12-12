@@ -209,6 +209,26 @@ searchKey = "ChatListCompact"'''
         self.assertEqual(archive.call_count, 1)
         sync.validate_changes(changes)
 
+    def test_overlay_for_new_executor_matches_only_exact_inputs(self):
+        path = "Nagram/New.swift"
+        upstream = b"send()\n"
+        resolution = {"inputs": [None, None, hashlib.sha256(upstream).hexdigest()],
+                      "edits": [{"startLine": 1, "endLine": 1, "replacement": "guardedSend()"}]}
+        with patch.object(sync, "overlay_resolutions", return_value={path: resolution}):
+            changes, _, _, _ = self.plan({}, {}, {path: upstream})
+            self.assertEqual(changes[path], b"guardedSend()\n")
+            changes, _, _, _ = self.plan({}, {}, {path: b"newSend()\n"})
+            self.assertEqual(changes[path], b"newSend()\n")
+            self.assertEqual(sync.merge(path, upstream, upstream, upstream, sync.Reviewer()), upstream)
+            resolution["edits"][0]["replacement"] = "<<<<<<< ours"
+            with self.assertRaisesRegex(RuntimeError, "Unresolved merge markers"):
+                self.plan({}, {}, {path: upstream})
+
+    def test_invalid_bazel_quotes_are_rejected_before_signing(self):
+        sync.validate_changes({"Telegram/BUILD": b'resources = [":WidgetRuntimeExtension_ExtensionPoint"]'})
+        with self.assertRaisesRegex(RuntimeError, "Invalid Telegram/BUILD syntax"):
+            sync.validate_changes({"Telegram/BUILD": br'resources = [\":WidgetRuntimeExtension_ExtensionPoint\"]'})
+
     def test_new_clean_source_is_checked_for_credentials(self):
         changes, _, _, _ = self.plan({}, {}, {"Nagram/New.swift": b'APP_HASH = "' + b'a' * 32 + b'"'})
         with self.assertRaisesRegex(RuntimeError, "Potential credential"):
