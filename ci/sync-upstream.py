@@ -222,6 +222,13 @@ def validate_settings_ui(path, old, new):
     rows = r'^\s*\.(?:toggle|toggleWithEnabled|choice|input|slider|navigation|startupFolder)\(titleKey:\s*("[^"\n]+"|nil)'
     old_rows = set(re.findall(rows, old, re.M))
     new_rows = set(re.findall(rows, new, re.M))
+    # Row Size replaces Compact. Both the old search result ID and legacy URLs
+    # must still open that control.
+    if (path == SETTINGS_CONTROLLER and '"Nagram.ChatListRowSize"' in new_rows and
+            '.choice(titleKey: "Nagram.ChatListRowSize"' in new and
+            'searchKey = "ChatListCompact"' in new and
+            re.search(r'case "Nagram.ChatListRowSize":\s*return \["ChatListCompact", "Nagram.ChatListCompact", "CompactChatList", "CompactChatListLayout"\]', new)):
+        old_rows.discard('"Nagram.ChatListCompact"')
     if missing := old_rows - new_rows:
         raise RuntimeError(f"An existing settings row ({sorted(missing)[0]}) was removed")
     actions = r'\.navigation\(titleKey:\s*"([^"\n]+)",\s*action:\s*(\w+)'
@@ -234,15 +241,43 @@ def validate_settings_ui(path, old, new):
 
 
 def recorded_settings_merge(base, ours, theirs):
-    """Replay the reconciled menu for the exact three catch-up inputs."""
+    """Reconcile the known overhaul first, leaving only newer changes for diff3."""
     resolution = json.loads(Path(__file__).with_name("sync-settings-resolution.json").read_text())
-    if [hashlib.sha256(source).hexdigest() for source in (base, ours, theirs)] != resolution["inputs"]:
+    if [hashlib.sha256(source).hexdigest() for source in (base, ours)] != resolution["inputs"][:2]:
         return None
+    checkpoint = theirs
+    if hashlib.sha256(theirs).hexdigest() != resolution["inputs"][2]:
+        checkpoint = source_blob(UPSTREAM, resolution["upstreamBlob"])
+        if hashlib.sha256(checkpoint).hexdigest() != resolution["inputs"][2]:
+            raise RuntimeError("Unexpected settings checkpoint")
+        scan(checkpoint)
     old = ours.decode()
     merged = numbered_edits(old, resolution["edits"])
     validate_settings_ui(SETTINGS_CONTROLLER, old, merged)
     scan(merged.encode())
-    return merged.encode()
+    return checkpoint, merged.encode()
+
+
+def reapply_settings_additions(base, ours, theirs):
+    """Keep additive settings overlays across upstream declaration moves."""
+    before, local, incoming = (data.splitlines(keepends=True) for data in (base, ours, theirs))
+    edits = difflib.SequenceMatcher(None, before, local, autojunk=False).get_opcodes()
+    for tag, start, _, left, right in reversed(edits):
+        if tag == "equal":
+            continue
+        if tag != "insert":
+            return None
+        addition = local[left:right]
+        if any(incoming[n:n+len(addition)] == addition for n, line in enumerate(incoming) if line == addition[0]):
+            continue
+        if start and before[start - 1].strip() and incoming.count(before[start - 1]) == 1:
+            index = incoming.index(before[start - 1]) + 1
+        elif start < len(before) and before[start].strip() and incoming.count(before[start]) == 1:
+            index = incoming.index(before[start])
+        else:
+            return None
+        incoming[index:index] = addition
+    return b"".join(incoming)
 
 
 def without_profile_badges(path, data):
@@ -409,7 +444,15 @@ def merge(path, base, ours, theirs, reviewer):
     if path == SETTINGS_CONTROLLER:
         reconciled = recorded_settings_merge(base, ours, theirs)
         if reconciled is not None:
-            return reconciled
+            base, ours = reconciled
+            if base == theirs:
+                return ours
+    if path in {"Nagram/Settings/NagramSettings.swift", "Nagram/Settings/NagramSettingsCloudSync.swift",
+                "Nagram/SettingsUI/BUILD"}:
+        combined = reapply_settings_additions(base, ours, theirs)
+        if combined is not None:
+            scan(combined)
+            return combined
     if path.endswith("/PeerInfoHeaderNode.swift") and not ROLE_BADGE_VIEW.search(ours):
         # The upstream view can move independently of its callers. Strip the
         # removed class on both comparison sides so a move can't restore it.
@@ -456,6 +499,8 @@ def merge(path, base, ours, theirs, reviewer):
         ours, base, upstream = match.groups()
         if ours == base:
             return upstream
+        if ours.replace("MARK: NEXTGRAM", "MARK: NAGRAM") == base:
+            return upstream.replace("MARK: NAGRAM", "MARK: NEXTGRAM")
         if upstream == base or ours == upstream:
             return ours
         rows = [text.splitlines(keepends=True) for text in (ours, base, upstream)]
@@ -577,6 +622,9 @@ def validate_changes(changes, modes=None, renames=None):
             if 'autoShowMaskedContentKey = "nagram.skipSensitiveContentWarning"' in new:
                 new = new.replace("@NagramDefault(NagramSettings.autoShowMaskedContentKey,",
                                   '@NagramDefault("nagram.skipSensitiveContentWarning",')
+            if 'chatListMessagePreviewStyleKey = "nagram.chatListMessagePreviewStyle"' in new:
+                new = new.replace("@NagramDefault(NagramSettings.chatListMessagePreviewStyleKey,",
+                                  '@NagramDefault("nagram.chatListMessagePreviewStyle",')
             share_path = "Nagram/Settings/NagramShareFolderPreference.swift"
             share = changes.get(share_path)
             if share is None and share_path not in changes and Path(share_path).is_file() and not Path(share_path).is_symlink():
@@ -585,6 +633,11 @@ def validate_changes(changes, modes=None, renames=None):
                 new = new.replace("@NagramDefault(NagramShareFolderPreference.key,",
                                   '@NagramDefault("nagram.showFoldersInShareSheet",')
             keys = re.findall(r'@NagramDefault\([^\n]*', old)
+            if ('legacyChatListCompactKey = "nagram.chatListCompact"' in new and
+                    'chatListRowSizeKey = "nagram.chatListRowSize"' in new and
+                    'return defaults.bool(forKey: Self.legacyChatListCompactKey) ? .compact : .standard' in new and
+                    'NagramSettingsCloudSync.shared.set(newValue.rawValue, forKey: Self.chatListRowSizeKey)' in new):
+                keys = [key for key in keys if key != '@NagramDefault("nagram.chatListCompact", false)']
             if any(key not in new for key in keys):
                 raise RuntimeError("An existing preference declaration changed; retry automatic resolution")
         if path.startswith("Nagram/SettingsUI/"):

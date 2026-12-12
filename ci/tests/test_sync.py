@@ -87,6 +87,54 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(ask.call_args.args[1]["ours"], "ours\n")
         self.assertIn("categoryHub", ask.call_args.args[1])
 
+    def test_new_changes_merge_on_top_of_verified_settings_checkpoint(self):
+        base = b"base\ncontext\nunchanged\n"
+        ours = b"hub\ncontext\nunchanged\n"
+        checkpoint = b"tabs\ncontext\nunchanged\n"
+        latest = b"tabs\ncontext\nnew\n"
+        resolution = {"inputs": [hashlib.sha256(v).hexdigest() for v in (base, ours, checkpoint)],
+                      "upstreamBlob": "pinned", "edits": [{"startLine": 1, "endLine": 1, "replacement": "hub with new rows"}]}
+        with patch.object(Path, "read_text", return_value=json.dumps(resolution)), \
+                patch.object(sync, "source_blob", return_value=checkpoint) as source:
+            reviewer = sync.Reviewer()
+            self.assertEqual(sync.merge(sync.SETTINGS_CONTROLLER, base, ours, checkpoint, reviewer),
+                             b"hub with new rows\ncontext\nunchanged\n")
+            source.assert_not_called()
+            self.assertIsNone(sync.recorded_settings_merge(base, ours + b"local", latest))
+            self.assertEqual(sync.merge(sync.SETTINGS_CONTROLLER, base, ours, latest, reviewer),
+                             b"hub with new rows\ncontext\nnew\n")
+            self.assertEqual(reviewer.calls, 0)
+            source.return_value = b"wrong file"
+            with self.assertRaisesRegex(RuntimeError, "checkpoint"):
+                sync.recorded_settings_merge(base, ours, latest)
+
+    def test_settings_insertions_follow_moved_declarations_without_duplicates(self):
+        merge = sync.reapply_settings_additions
+        self.assertEqual(merge(b"a\nb\n", b"a\nlocal\nb\n", b"b\na\nnew\n"), b"b\na\nlocal\nnew\n")
+        self.assertEqual(merge(b"a\nb\n", b"a\nlocal\nb\n", b"b\nlocal\na\n"), b"b\nlocal\na\n")
+        self.assertIsNone(merge(b"a\nb\n", b"a\nlocal\nb\n", b"a\na\n"))
+        self.assertIsNone(merge(b"a\nb\n", b"a\nlocal\n", b"a\nnew\n"))
+
+    def test_compact_migration_requires_legacy_links_and_search_id(self):
+        old = '.toggle(titleKey: "Nagram.ChatListCompact", get: get, set: set)'
+        new = '''.choice(titleKey: "Nagram.ChatListRowSize", options: sizes)
+case "Nagram.ChatListRowSize":
+    return ["ChatListCompact", "Nagram.ChatListCompact", "CompactChatList", "CompactChatListLayout"]
+searchKey = "ChatListCompact"'''
+        sync.validate_settings_ui(sync.SETTINGS_CONTROLLER, old, new)
+        for key in ("CompactChatListLayout", "searchKey", ".choice"):
+            with self.assertRaisesRegex(RuntimeError, "settings row"):
+                sync.validate_settings_ui(sync.SETTINGS_CONTROLLER, old, new.replace(key, "missing"))
+
+    def test_only_marker_changed_locally(self):
+        reviewer = sync.Reviewer()
+        base = b'import A // MARK: NAGRAM\n'
+        ours = b'import A // MARK: NEXTGRAM\n'
+        upstream = b'import B // MARK: NAGRAM\nimport C\n'
+        self.assertEqual(sync.merge("test.swift", base, ours, upstream, reviewer),
+                         b'import B // MARK: NEXTGRAM\nimport C\n')
+        self.assertEqual(reviewer.calls, 0)
+
     def test_overlapping_settings_edits_fail_closed(self):
         reviewer = sync.Reviewer()
         edits = [{"startLine": 1, "endLine": 2, "replacement": "resolved"},

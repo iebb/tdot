@@ -2,7 +2,7 @@
   "inputs": [
     "0292f02082cc21448b299f099d0467494ec125ee8594baf669efd0cc0df82e94",
     "2448f722e60bf17b5ca8b73e488ad745afb174f06b10dc4b981b98af3061667a",
-    "c67da20a99d5cf9dc817cb1b482cbb4ee97fd6d1a9412f57b647d277d74302df"
+    "0121f3eeb5b65fe0693913f20b305689a58a036bd01cd53748b957c8c9c23984"
   ],
   "edits": [
     {
@@ -26,6 +26,16 @@
       "replacement": "    case \"Nagram.RegexFilters.AutoReadHidden\":\n        return [\"RegexFiltersAutoRead\", \"AutoReadFiltered\", \"MarkFilteredAsRead\"]\n    case \"Nagram.HighRefreshRateScrolling\":\n        return [\"HighRefreshRateScrolling\", \"HighFrameRateScrolling\", \"ProMotion\", \"120Hz\"]\n    case \"Nagram.IgnoreChatThemesAndWallpapers\":\n        return [\"IgnoreChatThemes\", \"IgnoreChatWallpapers\", \"ChatTheme\", \"ChatWallpaper\", \"CustomChatTheme\", \"CustomChatWallpaper\"]\n    case \"Nagram.HideContactsLimitedAccessBanner\":\n        return [\"ContactsLimitedAccess\", \"LimitedContactsAccess\", \"ContactsPermissionBanner\", \"ContactsAccess\"]\n    case \"Nagram.MemberAdminActionsOnAvatar\":\n        return [\"AdminActions\", \"ShowAdminActions\", \"ChangePermissions\", \"BanUser\", \"KickUser\", \"AvatarLongPress\"]\n    case \"Nagram.MemberAdminActionsOnUsername\":\n        return [\"AdminActions\", \"ShowAdminActions\", \"ChangePermissions\", \"BanUser\", \"KickUser\", \"MentionLongPress\", \"UsernameLongPress\"]\n    case \"Nagram.MemberAdminActionsOnMemberList\":\n        return [\"AdminActions\", \"KickUser\", \"RemoveMember\", \"DeleteAllMessages\", \"KickAndDelete\"]\n    case \"Nagram.HideTabBar\":\n        return [\"MainTabsStyle\", \"TabStyle\"]\n    case \"Nagram.BottomBarLayout\":\n        return [\"ChatListTitle\", \"EditButton\", \"ComposeButton\", \"SettingsButton\", \"MainTabsStyle\", \"TabStyle\", \"HideTabBar\", \"HideCallsTab\", \"HideCallTab\", \"HideContactsTab\", \"HideContactTab\", \"HideChatsTab\", \"HideChatListTab\", \"HideSettingsTab\", \"ShowSearchTab\", \"SearchTab\", \"WideTabBar\"]\n"
     },
     {
+      "startLine": 167,
+      "endLine": 168,
+      "replacement": "    case \"Nagram.ChatListRowSize\":\n        return [\"ChatListCompact\", \"Nagram.ChatListCompact\", \"CompactChatList\", \"CompactChatListLayout\"]\n"
+    },
+    {
+      "startLine": 225,
+      "endLine": 224,
+      "replacement": "    case \"Nagram.ShowAppBadge\":\n        return [\"App Badge\", \"Dynamic Island\", \"灵动岛\", \"動態島\", \"ダイナミックアイランド\"]\n"
+    },
+    {
       "startLine": 241,
       "endLine": 242,
       "replacement": "    case \"Nagram.MaskSensitiveMedia\":\n        return [\"NSFW\", \"SensitiveContentAnalysis\"]\n    case \"Nagram.MaskSensitiveMedia.Backend\":\n        return [\"Core ML\", \"SensitiveContentAnalysis\"]\n    case \"Nagram.SkipSensitiveContentWarning\":\n        return [\"AutoShowMaskedContent\", \"Spoiler\", \"剧透\", \"自動顯示受限媒體\", \"自动显示受限媒体\", \"AutoShowRestrictedMedia\", \"Skip18PlusConfirmation\", \"SkipAgeRestrictionAlert\"]\n"
@@ -46,9 +56,14 @@
       "replacement": "        case \"Nagram.Section.GhostMode\", \"Nagram.Section.Privacy\", \"Nagram.MaskSensitiveMedia\", \"Nagram.Section.Calls\", \"TDot.Settings.Section.SecretChats\":\n"
     },
     {
-      "startLine": 410,
-      "endLine": 409,
-      "replacement": "}\n\nprivate func nagramSensitiveMediaFooterKey() -> String {\n    guard NagramSettings.shared.maskSensitiveMedia else { return \"Nagram.MaskSensitiveMedia.Footer\" }\n    switch NagramSettings.shared.sensitiveMediaBackend {\n    case .apple:\n        guard #available(iOS 17.0, *) else { return \"Nagram.MaskSensitiveMedia.Backend.RequiresIOS17\" }\n        guard Bundle.main.object(forInfoDictionaryKey: \"NagramSensitiveContentAnalysisEnabled\") as? Bool == true else {\n            return \"Nagram.MaskSensitiveMedia.MissingCapability\"\n        }\n        if !nagramSensitiveMediaAnalysisAvailable { return \"Nagram.MaskSensitiveMedia.Unavailable\" }\n    case .coreML:\n        if nagramCoreMLModelLoadFailed { return \"Nagram.MaskSensitiveMedia.Model.LoadFailed\" }\n        if !nagramCoreMLSensitiveMediaModelAvailable { return \"Nagram.MaskSensitiveMedia.Backend.ModelUnavailable\" }\n        if !nagramCoreMLHasMaskingCategories { return \"Nagram.MaskSensitiveMedia.Model.NoCategories\" }\n    }\n    return \"Nagram.MaskSensitiveMedia.Footer\"\n"
+      "startLine": 412,
+      "endLine": 411,
+      "replacement": "private func nagramSensitiveMediaFooterKey() -> String {\n    guard NagramSettings.shared.maskSensitiveMedia else { return \"Nagram.MaskSensitiveMedia.Footer\" }\n    switch NagramSettings.shared.sensitiveMediaBackend {\n    case .apple:\n        guard #available(iOS 17.0, *) else { return \"Nagram.MaskSensitiveMedia.Backend.RequiresIOS17\" }\n        guard Bundle.main.object(forInfoDictionaryKey: \"NagramSensitiveContentAnalysisEnabled\") as? Bool == true else {\n            return \"Nagram.MaskSensitiveMedia.MissingCapability\"\n        }\n        if !nagramSensitiveMediaAnalysisAvailable { return \"Nagram.MaskSensitiveMedia.Unavailable\" }\n    case .coreML:\n        if nagramCoreMLModelLoadFailed { return \"Nagram.MaskSensitiveMedia.Model.LoadFailed\" }\n        if !nagramCoreMLSensitiveMediaModelAvailable { return \"Nagram.MaskSensitiveMedia.Backend.ModelUnavailable\" }\n        if !nagramCoreMLHasMaskingCategories { return \"Nagram.MaskSensitiveMedia.Model.NoCategories\" }\n    }\n    return \"Nagram.MaskSensitiveMedia.Footer\"\n}\n\n"
+    },
+    {
+      "startLine": 418,
+      "endLine": 417,
+      "replacement": "    chatSwipeButtonsAction: @escaping () -> Void,\n"
     },
     {
       "startLine": 428,
@@ -56,19 +71,14 @@
       "replacement": "    settingsPageItemsAction: @escaping () -> Void,\n    chatToolsAction: @escaping () -> Void,\n    profileTabsAction: @escaping () -> Void,\n    textStyleToolbarAction: @escaping () -> Void,\n    setMaskSensitiveMedia: @escaping (Bool) -> Void,\n    sensitiveMediaScopeAction: @escaping () -> Void,\n    contactOriginalNameAction: @escaping () -> Void,\n"
     },
     {
-      "startLine": 442,
-      "endLine": 441,
-      "replacement": "            // MARK: NEXTGRAM — Keep these Nagram controls in the native category.\n            .navigation(titleKey: \"Nagram.SettingsPageItems\", action: settingsPageItemsAction),\n            .toggle(titleKey: \"Nagram.HideContactsLimitedAccessBanner\", get: { NagramSettings.shared.hideContactsLimitedAccessBanner }, set: { NagramSettings.shared.hideContactsLimitedAccessBanner = $0 }),\n            .toggle(titleKey: \"Nagram.HighRefreshRateScrolling\", get: { NagramSettings.shared.highRefreshRateScrolling }, set: { NagramSettings.shared.highRefreshRateScrolling = $0 }),\n            .toggle(titleKey: \"Nagram.IgnoreChatThemesAndWallpapers\", get: { NagramSettings.shared.ignoreChatThemesAndWallpapers }, set: { NagramSettings.shared.ignoreChatThemesAndWallpapers = $0 }),\n"
-    },
-    {
-      "startLine": 446,
+      "startLine": 436,
       "endLine": 445,
-      "replacement": "            // MARK: NEXTGRAM — Keep these Nagram controls in the native category.\n            .toggle(titleKey: \"Nagram.ChatListFolderTabsAtBottom\", get: { NagramSettings.shared.chatListFolderTabsAtBottom }, set: { NagramSettings.shared.chatListFolderTabsAtBottom = $0 }),\n            .toggle(titleKey: \"Nagram.ChatListFolderSwipeWraps\", get: { NagramSettings.shared.chatListFolderSwipeWraps }, set: { NagramSettings.shared.chatListFolderSwipeWraps = $0 }),\n"
+      "replacement": "    return [\n        // 通用\n        NagramGroup(tab: .general, headerKey: \"Nagram.Section.Interface\", footerKey: nil, rows: [\n            // MARK: NEXTGRAM — Keep these Nagram controls in the native category.\n            .navigation(titleKey: \"Nagram.SettingsPageItems\", action: settingsPageItemsAction),\n            .toggle(titleKey: \"Nagram.ShowAppBadge\", get: { NagramSettings.shared.showAppBadge }, set: { NagramSettings.shared.showAppBadge = $0 }),\n            .toggle(titleKey: \"Nagram.HideContactsLimitedAccessBanner\", get: { NagramSettings.shared.hideContactsLimitedAccessBanner }, set: { NagramSettings.shared.hideContactsLimitedAccessBanner = $0 }),\n            .toggle(titleKey: \"Nagram.HighRefreshRateScrolling\", get: { NagramSettings.shared.highRefreshRateScrolling }, set: { NagramSettings.shared.highRefreshRateScrolling = $0 }),\n            .toggle(titleKey: \"Nagram.IgnoreChatThemesAndWallpapers\", get: { NagramSettings.shared.ignoreChatThemesAndWallpapers }, set: { NagramSettings.shared.ignoreChatThemesAndWallpapers = $0 }),\n            .navigation(titleKey: \"Nagram.BottomBarLayout\", action: bottomBarLayoutAction),\n            .toggle(titleKey: \"Nagram.HideTabBarPermissionWarnings\", get: { NagramSettings.shared.hideTabBarPermissionWarnings }, set: { NagramSettings.shared.hideTabBarPermissionWarnings = $0 }),\n        ]),\n        NagramGroup(tab: .general, headerKey: \"TDot.Settings.Section.Folders\", footerKey: nil, rows: [\n            // MARK: NEXTGRAM — Keep these Nagram controls in the native category.\n            .toggle(titleKey: \"Nagram.ChatListFolderTabsAtBottom\", get: { NagramSettings.shared.chatListFolderTabsAtBottom }, set: { NagramSettings.shared.chatListFolderTabsAtBottom = $0 }),\n            .toggle(titleKey: \"Nagram.ChatListFolderSwipeWraps\", get: { NagramSettings.shared.chatListFolderSwipeWraps }, set: { NagramSettings.shared.chatListFolderSwipeWraps = $0 }),\n"
     },
     {
       "startLine": 455,
-      "endLine": 454,
-      "replacement": "            // MARK: NEXTGRAM — Keep these Nagram controls in the native category.\n            .toggle(titleKey: \"Nagram.LocalPinnedChatsEnabled\", get: { NagramSettings.shared.localPinnedChatsEnabled }, set: { NagramSettings.shared.localPinnedChatsEnabled = $0 }),\n            .navigation(titleKey: \"Nagram.ChatTools.Settings\", action: chatToolsAction),\n"
+      "endLine": 469,
+      "replacement": "            // MARK: NEXTGRAM — Keep these Nagram controls in the native category.\n            .toggle(titleKey: \"Nagram.LocalPinnedChatsEnabled\", get: { NagramSettings.shared.localPinnedChatsEnabled }, set: { NagramSettings.shared.localPinnedChatsEnabled = $0 }),\n            .navigation(titleKey: \"Nagram.ChatTools.Settings\", action: chatToolsAction),\n            .toggle(titleKey: \"Nagram.HideSavedAndArchivedMessagesInList\", get: { NagramSettings.shared.hideSavedAndArchivedMessagesInList }, set: { NagramSettings.shared.hideSavedAndArchivedMessagesInList = $0 }),\n            .toggle(titleKey: \"Nagram.KeepNewChatsVisibleAtTop\", get: { NagramSettings.shared.keepNewChatsVisibleAtTop }, set: { NagramSettings.shared.keepNewChatsVisibleAtTop = $0 }),\n            .toggle(titleKey: \"Nagram.DisableCommunityChatGrouping\", get: { NagramSettings.shared.disableCommunityChatGrouping }, set: { NagramSettings.shared.disableCommunityChatGrouping = $0 }),\n            .choice(titleKey: \"Nagram.CommunityAvatarTapAction\", prefix: \"Nagram.CommunityAvatarTapAction\", options: NagramCommunityAvatarTapAction.allCases.map { $0.rawValue }, current: { NagramSettings.shared.communityAvatarTapActionValue.rawValue }, set: { NagramSettings.shared.communityAvatarTapAction = $0 }),\n            .choice(titleKey: \"Nagram.ChatListMessagePreviewStyle\", prefix: \"Nagram.ChatListMessagePreviewStyle\", options: [\"three\", \"two\"], current: { NagramSettings.shared.chatListMessagePreviewStyleMode.rawValue }, set: { value in\n                guard NagramSettings.shared.chatListRowSize.allowsThreeLinePreview else { return }\n                NagramSettings.shared.chatListMessagePreviewStyle = value\n            }),\n            .choice(titleKey: \"Nagram.ChatListRowSize\", prefix: \"Nagram.ChatListRowSize\", options: NagramChatListRowSize.allCases.map(\\.rawValue), current: { NagramSettings.shared.chatListRowSize.rawValue }, set: { value in\n                guard let size = NagramChatListRowSize(rawValue: value) else { return }\n                NagramSettings.shared.chatListRowSize = size\n"
     },
     {
       "startLine": 499,
@@ -87,13 +97,8 @@
     },
     {
       "startLine": 553,
-      "endLine": 552,
-      "replacement": "            // MARK: NEXTGRAM — Keep these Nagram controls in the native category.\n            .toggle(titleKey: \"Nagram.SkipOpenLinkConfirmation\", get: { NagramSettings.shared.skipOpenLinkConfirmation }, set: { NagramSettings.shared.skipOpenLinkConfirmation = $0 }),\n            .toggle(titleKey: \"Nagram.MemberAdminActionsOnAvatar\", get: { NagramSettings.shared.memberAdminActionsOnAvatar }, set: { NagramSettings.shared.memberAdminActionsOnAvatar = $0 }),\n            .toggle(titleKey: \"Nagram.MemberAdminActionsOnUsername\", get: { NagramSettings.shared.memberAdminActionsOnUsername }, set: { NagramSettings.shared.memberAdminActionsOnUsername = $0 }),\n            .toggle(titleKey: \"Nagram.MemberAdminActionsOnMemberList\", get: { NagramSettings.shared.memberAdminActionsOnMemberList }, set: { NagramSettings.shared.memberAdminActionsOnMemberList = $0 }),\n"
-    },
-    {
-      "startLine": 557,
       "endLine": 556,
-      "replacement": "            // MARK: NEXTGRAM — Keep these Nagram controls in the native category.\n            .toggle(titleKey: \"Nagram.RegexFilters.AutoReadHidden\", get: { NagramSettings.shared.regexFiltersAutoReadHidden }, set: { NagramSettings.shared.regexFiltersAutoReadHidden = $0 }),\n"
+      "replacement": "            // MARK: NEXTGRAM — Keep these Nagram controls in the native category.\n            .toggle(titleKey: \"Nagram.SkipOpenLinkConfirmation\", get: { NagramSettings.shared.skipOpenLinkConfirmation }, set: { NagramSettings.shared.skipOpenLinkConfirmation = $0 }),\n            .toggle(titleKey: \"Nagram.MemberAdminActionsOnAvatar\", get: { NagramSettings.shared.memberAdminActionsOnAvatar }, set: { NagramSettings.shared.memberAdminActionsOnAvatar = $0 }),\n            .toggle(titleKey: \"Nagram.MemberAdminActionsOnUsername\", get: { NagramSettings.shared.memberAdminActionsOnUsername }, set: { NagramSettings.shared.memberAdminActionsOnUsername = $0 }),\n            .toggle(titleKey: \"Nagram.MemberAdminActionsOnMemberList\", get: { NagramSettings.shared.memberAdminActionsOnMemberList }, set: { NagramSettings.shared.memberAdminActionsOnMemberList = $0 }),\n            .navigation(titleKey: \"Nagram.MessageMenu\", action: messageMenuAction),\n            .toggle(titleKey: \"Nagram.ConfirmUnpin\", get: { NagramSettings.shared.confirmUnpin }, set: { NagramSettings.shared.confirmUnpin = $0 }),\n        ]),\n        NagramGroup(tab: .chat, headerKey: \"Nagram.Section.Filtering\", footerKey: \"Nagram.RegexFilters.Main.Footer\", rows: [\n            // MARK: NEXTGRAM — Keep these Nagram controls in the native category.\n            .toggle(titleKey: \"Nagram.RegexFilters.AutoReadHidden\", get: { NagramSettings.shared.regexFiltersAutoReadHidden }, set: { NagramSettings.shared.regexFiltersAutoReadHidden = $0 }),\n"
     },
     {
       "startLine": 574,
@@ -102,8 +107,8 @@
     },
     {
       "startLine": 590,
-      "endLine": 589,
-      "replacement": "            // MARK: NEXTGRAM — Keep these Nagram controls in the native category.\n            .toggle(titleKey: \"Nagram.VideoControlsInFooter\", get: { NagramSettings.shared.videoControlsInFooter }, set: { NagramSettings.shared.videoControlsInFooter = $0 }),\n            .choice(titleKey: \"Nagram.VideoSeekInterval\", prefix: \"Nagram.VideoSeekInterval\", options: NagramSettings.videoSeekIntervalOptions.map { String($0) }, current: { String(NagramSettings.shared.videoSeekIntervalValue) }, set: { value in\n                if let interval = Int32(value) {\n                    NagramSettings.shared.videoSeekInterval = interval\n                }\n            }),\n"
+      "endLine": 591,
+      "replacement": "            // MARK: NEXTGRAM — Keep these Nagram controls in the native category.\n            .toggle(titleKey: \"Nagram.VideoControlsInFooter\", get: { NagramSettings.shared.videoControlsInFooter }, set: { NagramSettings.shared.videoControlsInFooter = $0 }),\n            .choice(titleKey: \"Nagram.VideoSeekInterval\", prefix: \"Nagram.VideoSeekInterval\", options: NagramSettings.videoSeekIntervalOptions.map { String($0) }, current: { String(NagramSettings.shared.videoSeekIntervalValue) }, set: { value in\n                if let interval = Int32(value) {\n                    NagramSettings.shared.videoSeekInterval = interval\n                }\n            }),\n            .toggle(titleKey: \"Nagram.RecentChats\", get: { NagramSettings.shared.recentChatsEnabled }, set: { NagramSettings.shared.recentChatsEnabled = $0 }),\n            .choice(titleKey: \"Nagram.ChatListSwipeAction\", prefix: \"Nagram.ChatListSwipeAction\", options: [\"both\", \"switch\", \"quick\", \"none\"], current: { NagramSettings.shared.chatListSwipeActionMode.rawValue }, set: { NagramSettings.shared.chatListSwipeAction = $0 }),\n            .navigation(titleKey: \"Nagram.ChatSwipeButtons\", action: chatSwipeButtonsAction),\n"
     },
     {
       "startLine": 604,
@@ -122,8 +127,8 @@
     },
     {
       "startLine": 672,
-      "endLine": 673,
-      "replacement": "    case \"Nagram.MaskSensitiveMedia.Scope\":\n        let keys = NagramSensitiveMediaScope.allCases.map(\\.rawValue) + NagramSensitiveMediaContentType.allCases.map(\\.rawValue)\n        return NagramSubpageSearchRows(rows: keys.map { (key: $0, titleKey: \"Nagram.MaskSensitiveMedia.Scope.\\($0)\") }, makeController: { context, key in\n            return nagramSensitiveMediaScopeController(context: context, focusOnRow: key)\n        })\n    case \"Nagram.BottomBarLayout\":\n        return NagramSubpageSearchRows(rows: [\"ChatListTitle\", \"TopSearch\", \"EditButton\", \"ComposeButton\", \"ProxyButton\", \"SettingsButton\", \"Visibility\", \"SearchStyle\", \"ShowLabels\", \"ButtonWidth\", \"Alignment\"].map { (key: $0, titleKey: \"Nagram.BottomBarLayout.\\($0)\") }, makeController: { context, key in\n"
+      "endLine": 678,
+      "replacement": "    case \"Nagram.MaskSensitiveMedia.Scope\":\n        let keys = NagramSensitiveMediaScope.allCases.map(\\.rawValue) + NagramSensitiveMediaContentType.allCases.map(\\.rawValue)\n        return NagramSubpageSearchRows(rows: keys.map { (key: $0, titleKey: \"Nagram.MaskSensitiveMedia.Scope.\\($0)\") }, makeController: { context, key in\n            return nagramSensitiveMediaScopeController(context: context, focusOnRow: key)\n        })\n    case \"Nagram.BottomBarLayout\":\n        return NagramSubpageSearchRows(rows: [\"ChatListTitle\", \"TopSearch\", \"EditButton\", \"ComposeButton\", \"ProxyButton\", \"SettingsButton\", \"Visibility\", \"SearchStyle\", \"ShowLabels\", \"ButtonWidth\", \"Alignment\"].map { (key: $0, titleKey: \"Nagram.BottomBarLayout.\\($0)\") }, makeController: { context, key in\n            return nagramBottomBarSettingsController(context: context, focusOnRow: key)\n        })\n    case \"Nagram.MessageMenu\":\n        return NagramSubpageSearchRows(rows: NagramSettings.shared.messageMenuItemOrder.map { (key: $0.rawValue, titleKey: \"Nagram.MessageMenu.Item.\\($0.rawValue)\") }, makeController: { context, key in\n            return nagramMessageMenuSettingsController(context: context, focusOnRow: key)\n        })\n    case \"Nagram.ChatSwipeButtons\":\n        return NagramSubpageSearchRows(rows: NagramChatSwipeButton.allCases.map { (key: $0.rawValue, titleKey: \"Nagram.ChatSwipeButtons.\\($0.rawValue)\") }, makeController: { context, key in\n            return nagramChatSwipeButtonsController(context: context, focusOnRow: key)\n"
     },
     {
       "startLine": 720,
@@ -131,14 +136,29 @@
       "replacement": "    case .coreMLModel:\n        return NagramSettings.shared.sensitiveMediaBackend == .coreML\n    case .coreMLCategories:\n        return NagramSettings.shared.sensitiveMediaBackend == .coreML && nagramCoreMLSensitiveMediaModelAvailable && !nagramCoreMLModelLoadFailed\n    case let .toggle(_, _, _, isVisible):\n        return isVisible()\n    case let .input(_, _, _, _, _, isVisible):\n        return isVisible()\n    case let .slider(_, _, _, _, _, isVisible):\n        return isVisible()\n"
     },
     {
+      "startLine": 732,
+      "endLine": 731,
+      "replacement": "        chatSwipeButtonsAction: {},\n"
+    },
+    {
       "startLine": 742,
       "endLine": 741,
       "replacement": "        settingsPageItemsAction: {},\n        chatToolsAction: {},\n        profileTabsAction: {},\n        textStyleToolbarAction: {},\n        setMaskSensitiveMedia: { _ in },\n        sensitiveMediaScopeAction: {},\n        contactOriginalNameAction: {},\n"
     },
     {
+      "startLine": 770,
+      "endLine": 774,
+      "replacement": "            var alternate = nagramSearchAlternates(titleKey: titleKey, title: title, key: key) + nagramRowDeepLinkAliases(titleKey: titleKey)\n            var searchKey = key\n            if titleKey == \"Nagram.ChatListRowSize\" {\n                // Keep the ID stored in recent settings searches before row sizes were added.\n                searchKey = \"ChatListCompact\"\n                alternate.append(ngI18n(\"Nagram.ChatListCompact\", lang))\n                if lang != nagramFallbackLocale {\n                    alternate.append(ngI18n(\"Nagram.ChatListCompact\", nagramFallbackLocale))\n                }\n            }\n            let deepLinkPath = \"\\(group.tab.deepLinkSection)?r=\\(key)\"\n\n            entries.append(NagramSettingsSearchEntry(\n                id: \"nagram/\\(group.tab.deepLinkSection)/\\(searchKey)\",\n"
+    },
+    {
       "startLine": 954,
       "endLine": 953,
       "replacement": "    func presentAppleSensitiveMediaWarningIfNeeded() {\n        guard NagramSettings.shared.maskSensitiveMedia, NagramSettings.shared.sensitiveMediaBackend == .apple,\n              #available(iOS 17.0, *),\n              Bundle.main.object(forInfoDictionaryKey: \"NagramSensitiveContentAnalysisEnabled\") as? Bool == true,\n              !nagramSensitiveMediaAnalysisAvailable else { return }\n\n        let strings = context.sharedContext.currentPresentationData.with { $0.strings }\n        let lang = strings.baseLanguageCode\n        let alert = textAlertController(context: context, title: ngI18n(\"Nagram.MaskSensitiveMedia.EnableWarningTitle\", lang), text: ngI18n(\"Nagram.MaskSensitiveMedia.EnableWarningText\", lang), actions: [\n            TextAlertAction(type: .genericAction, title: strings.Common_NotNow, action: {}),\n            TextAlertAction(type: .defaultAction, title: strings.AccessDenied_Settings, action: { context.sharedContext.applicationBindings.openSettings() })\n        ])\n        presentControllerImpl?(alert, nil)\n    }\n"
+    },
+    {
+      "startLine": 1046,
+      "endLine": 1045,
+      "replacement": "    }, chatSwipeButtonsAction: {\n        pushControllerImpl?(nagramChatSwipeButtonsController(context: context))\n"
     },
     {
       "startLine": 1066,
@@ -152,8 +172,8 @@
     },
     {
       "startLine": 1117,
-      "endLine": 1116,
-      "replacement": "            if titleKey == \"Nagram.MaskSensitiveMedia.Backend\", NagramSettings.shared.sensitiveMediaBackend != .apple {\n                actionSheet.dismissed = { _ in\n                    DispatchQueue.main.async { presentAppleSensitiveMediaWarningIfNeeded() }\n                }\n            }\n"
+      "endLine": 1121,
+      "replacement": "            if titleKey == \"Nagram.MaskSensitiveMedia.Backend\", NagramSettings.shared.sensitiveMediaBackend != .apple {\n                actionSheet.dismissed = { _ in\n                    DispatchQueue.main.async { presentAppleSensitiveMediaWarningIfNeeded() }\n                }\n            }\n            let dismissAction: () -> Void = { [weak actionSheet] in\n                actionSheet?.dismissAnimated()\n            }\n            var items: [ActionSheetItem] = [ActionSheetTextItem(title: ngI18n(titleKey, lang))]\n            let effectiveOptions = titleKey == \"Nagram.ChatListMessagePreviewStyle\" && !NagramSettings.shared.chatListRowSize.allowsThreeLinePreview ? [\"two\"] : options\n"
     },
     {
       "startLine": 1134,
@@ -162,13 +182,13 @@
     },
     {
       "startLine": 1209,
-      "endLine": 1211,
-      "replacement": "    let modelHealthDisposable = MetaDisposable()\n    let detectionSettings = Promise(initializeOnFirstAccess: combineLatest(queue: .mainQueue(),\n        context.sharedContext.applicationBindings.applicationInForeground |> distinctUntilChanged,\n        nagramMaskSensitiveMediaSignal(),\n        nagramSensitiveMediaBackendSignal()\n    ))\n    let signal = combineLatest(queue: .mainQueue(),\n        context.sharedContext.presentationData,\n        combineLatest(updatePromise.get(), nagramCoreMLModelChanges(), detectionSettings.get()),\n"
+      "endLine": 1219,
+      "replacement": "    let modelHealthDisposable = MetaDisposable()\n    let detectionSettings = Promise(initializeOnFirstAccess: combineLatest(queue: .mainQueue(),\n        context.sharedContext.applicationBindings.applicationInForeground |> distinctUntilChanged,\n        nagramMaskSensitiveMediaSignal(),\n        nagramSensitiveMediaBackendSignal()\n    ))\n    let signal = combineLatest(queue: .mainQueue(),\n        context.sharedContext.presentationData,\n        combineLatest(updatePromise.get(), nagramCoreMLModelChanges(), detectionSettings.get(), nagramChatListRowLayoutSignal()),\n        contentSettingsConfigurationPromise.get(),\n        context.sharedContext.accountManager.sharedData(keys: [ApplicationSpecificSharedDataKeys.callListSettings])\n        |> map { sharedData -> Bool in\n            return sharedData.entries[ApplicationSpecificSharedDataKeys.callListSettings]?.get(CallListSettings.self)?.showTab ?? CallListSettings.defaultSettings.showTab\n        },\n        context.engine.peers.updatedChatListFilters()\n        |> map { filters -> [Int32: String] in\n            var titles: [Int32: String] = [:]\n            for case let .filter(id, title, _, _) in filters {\n                titles[id] = title.text\n            }\n            return titles\n        }\n    )\n    |> deliverOnMainQueue\n    |> map { presentationData, _, contentSettingsConfiguration, showCallsTab, folderTitles -> (ItemListControllerState, (ItemListNodeState, Any)) in\n"
     },
     {
-      "startLine": 1216,
-      "endLine": 1219,
-      "replacement": "        },\n        context.engine.peers.updatedChatListFilters()\n        |> map { filters -> [Int32: String] in\n            var titles: [Int32: String] = [:]\n            for case let .filter(id, title, _, _) in filters {\n                titles[id] = title.text\n            }\n            return titles\n        }\n    )\n    |> deliverOnMainQueue\n    |> map { presentationData, _, contentSettingsConfiguration, showCallsTab, folderTitles -> (ItemListControllerState, (ItemListNodeState, Any)) in\n"
+      "startLine": 1256,
+      "endLine": 1257,
+      "replacement": "                        entries.append(.disclosure(stableId: rowStableId, section: sectionId, title: ngI18n(titleKey, lang), label: ngI18n(\"\\(prefix).\\(current())\", lang), index: rowIndex))\n"
     },
     {
       "startLine": 1263,
@@ -185,5 +205,6 @@
       "endLine": 1292,
       "replacement": "    // MARK: NEXTGRAM — Refresh Core ML model health while the Privacy page is visible.\n    controller.didAppear = { _ in\n        let shouldCheck = detectionSettings.get()\n        |> map { foreground, enabled, backend in\n            selectedCategory == .privacy && foreground && enabled && backend == .coreML\n        }\n        |> distinctUntilChanged\n        modelHealthDisposable.set(shouldCheck.start(next: { active in\n            if active { nagramRefreshCoreMLModelHealth() }\n        }))\n    }\n    controller.didDisappear = { _ in modelHealthDisposable.set(nil) }\n    settingsController = controller\n"
     }
-  ]
+  ],
+  "upstreamBlob": "12c929bb36c75f8a54834e6ab59980a2e0e2a241"
 }
