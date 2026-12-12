@@ -126,6 +126,23 @@ searchKey = "ChatListCompact"'''
             with self.assertRaisesRegex(RuntimeError, "settings row"):
                 sync.validate_settings_ui(sync.SETTINGS_CONTROLLER, old, new.replace(key, "missing"))
 
+    def test_ayu_rows_stay_in_debug_settings_and_out_of_standard_search(self):
+        path = sync.SETTINGS_CONTROLLER
+        old = (Path(__file__).parents[2] / path).read_text()
+        self.assertIn("isAyu: true", old)
+        self.assertIn("guard case let .standard(category) = group.page else { continue }", old)
+        for changed in (old.replace("isAyu: true, ", "", 1),
+                        old.replace("tab: .general, headerKey:", "tab: .general, isAyu: true, headerKey:", 1),
+                        old.replace("guard case let .standard(category) = group.page else { continue }", "")):
+            with self.assertRaises(RuntimeError):
+                sync.validate_settings_ui(path, old, changed)
+        new_row = '.toggle(titleKey: "Nagram.NewFeature", get: get, set: set),'
+        anchor = '.toggle(titleKey: "Nagram.ShowAppBadge"'
+        added = old.replace(anchor, new_row + "\n" + anchor)
+        with self.assertRaisesRegex(RuntimeError, "Ayu"):
+            sync.validate_settings_ui(path, old, added.replace("Nagram.NewFeature", "Nagram.GhostMode"))
+        sync.validate_settings_ui(path, old, added)
+
     def test_only_marker_changed_locally(self):
         reviewer = sync.Reviewer()
         base = b'import A // MARK: NAGRAM\n'

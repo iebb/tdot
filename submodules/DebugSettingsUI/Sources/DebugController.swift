@@ -8,6 +8,7 @@ import TelegramCore
 import MessageWidget
 import MtProtoKit
 import MessageUI
+import NagramSettingsUI // MARK: NEXTGRAM
 import TelegramPresentationData
 import TelegramUIPreferences
 import ItemListUI
@@ -695,6 +696,7 @@ private enum DebugLogAction {
 
 private enum DebugControllerSection: Int32 {
     case appInfo
+    case ayu // MARK: NEXTGRAM
     case logs
     case simBinding
     case accounts
@@ -708,6 +710,7 @@ private enum DebugControllerSection: Int32 {
 }
 
 private enum DebugControllerEntry: ItemListNodeEntry {
+    case ayuSettings // MARK: NEXTGRAM
     case testStickerImport(PresentationTheme)
     case logsHeader(PresentationTheme)
     case logsInfo(PresentationTheme)
@@ -822,6 +825,8 @@ private enum DebugControllerEntry: ItemListNodeEntry {
 
     var section: ItemListSectionId {
         switch self {
+        case .ayuSettings: // MARK: NEXTGRAM
+            return DebugControllerSection.ayu.rawValue
         case .testStickerImport:
             return DebugControllerSection.sticker.rawValue
         case .logsHeader, .logsInfo, .sendLogs:
@@ -857,6 +862,8 @@ private enum DebugControllerEntry: ItemListNodeEntry {
 
     var stableId: Int {
         switch self {
+        case .ayuSettings: // MARK: NEXTGRAM
+            return -5
         case .testStickerImport:
             return 0
         case .logsHeader:
@@ -1144,6 +1151,11 @@ private enum DebugControllerEntry: ItemListNodeEntry {
     func item(presentationData: ItemListPresentationData, arguments: Any) -> ListViewItem {
         let arguments = arguments as! DebugControllerArguments
         switch self {
+        case .ayuSettings: // MARK: NEXTGRAM
+            return ItemListDisclosureItem(presentationData: presentationData, systemStyle: .glass, title: "Ayu", label: "", sectionId: self.section, style: .blocks, action: {
+                guard let context = arguments.context else { return }
+                arguments.pushController(ayuSettingsController(context: context))
+            })
         case .testStickerImport:
             return ItemListActionItem(presentationData: presentationData, systemStyle: .glass, title: "Simulate Stickers Import", kind: .generic, alignment: .natural, sectionId: self.section, style: .blocks, action: {
                 guard let context = arguments.context else {
@@ -2534,6 +2546,11 @@ private func debugControllerEntries(context: AccountContext?, sharedContext: Sha
     var entries: [DebugControllerEntry] = [.versionInfo(presentationData.theme)]
 
     let isMainApp = sharedContext.applicationBindings.isMainApp
+
+    // MARK: NEXTGRAM — Account settings are unavailable during login and in extensions.
+    if isMainApp, context != nil {
+        entries.append(.ayuSettings)
+    }
     
     entries.append(.logsHeader(presentationData.theme))
     entries.append(.sendLogs(presentationData.theme))

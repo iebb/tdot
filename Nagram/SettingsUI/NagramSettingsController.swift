@@ -81,8 +81,21 @@ private struct NagramDeepLinkRequest {
     let row: String?
 }
 
+// MARK: NEXTGRAM — Only standard pages participate in the category hub and Settings search.
+enum TDotSettingsPage: Equatable {
+    case standard(TDotSettingsCategory)
+    case ayu
+
+    func title(lang: String) -> String {
+        switch self {
+        case let .standard(category): return ngI18n(category.titleKey, lang)
+        case .ayu: return "Ayu"
+        }
+    }
+}
+
 private struct NagramDeepLinkTarget {
-    let tab: NagramTab
+    let page: TDotSettingsPage
     let rowIndex: Int?
 }
 
@@ -382,8 +395,6 @@ private func parseNagramDeepLinkRequest(_ deepLinkPath: String?) -> NagramDeepLi
 
 private func nagramDeepLinkTarget(deepLinkPath: String?, groups: [NagramGroup]) -> NagramDeepLinkTarget {
     let request = parseNagramDeepLinkRequest(deepLinkPath)
-    var selectedTab = nagramTabForDeepLinkSection(request?.section) ?? .general
-    var rowIndex: Int?
 
     let rowCandidates = [request?.row, request?.section].compactMap { value -> String? in
         guard let value, nagramTabForDeepLinkSection(value) == nil else {
@@ -394,47 +405,54 @@ private func nagramDeepLinkTarget(deepLinkPath: String?, groups: [NagramGroup]) 
 
     if !rowCandidates.isEmpty {
         var globalRowIndex = 0
-        scan: for group in groups {
+        for group in groups {
             for row in group.rows {
                 let tokens = nagramRowDeepLinkTokens(row)
                 if rowCandidates.contains(where: { tokens.contains($0) }) {
-                    selectedTab = group.tab
-                    rowIndex = globalRowIndex
-                    break scan
+                    // MARK: NEXTGRAM — Keep saved row links working across menu moves.
+                    return NagramDeepLinkTarget(page: group.page, rowIndex: globalRowIndex)
                 }
                 globalRowIndex += 1
             }
         }
     }
 
-    return NagramDeepLinkTarget(tab: selectedTab, rowIndex: rowIndex)
+    let category: TDotSettingsCategory
+    switch nagramTabForDeepLinkSection(request?.section) ?? .general {
+    case .general: category = .appearance
+    case .chat: category = .messages
+    case .other: category = request?.section.map(normalizedNagramDeepLinkToken) == "profile" ? .profile : .privacy
+    }
+    return NagramDeepLinkTarget(page: .standard(category), rowIndex: nil)
 }
 
 private struct NagramGroup {
     let tab: NagramTab
+    var isAyu = false // MARK: NEXTGRAM — Explicit opt-in, independent of translated headers and legacy tabs.
     let headerKey: String?
     let footerKey: String?
     let rows: [NagramRow]
 
     // MARK: NEXTGRAM — Organize the shared row table without changing preference keys.
-    var category: TDotSettingsCategory {
+    var page: TDotSettingsPage {
+        if self.isAyu { return .ayu }
         switch self.headerKey {
         case "Nagram.Section.Interface", "TDot.Settings.Section.Glass", "Nagram.Section.Stories", "Nagram.Section.Camera", "Nagram.StickerSize", "Nagram.Section.Stickers":
-            return .appearance
+            return .standard(.appearance)
         case "TDot.Settings.Section.ChatList", "TDot.Settings.Section.Folders", "Nagram.Section.Gesture", "Nagram.Section.OneHanded":
-            return .chats
+            return .standard(.chats)
         case "Nagram.Section.MessageDisplay", "Nagram.Section.MessageList", "Nagram.Section.Channels", "Nagram.Section.Pangu", "Nagram.Section.MessageMenu", "Nagram.Section.Filtering", "Nagram.Section.Sending", "TDot.Settings.Section.MessageGestures":
-            return .messages
+            return .standard(.messages)
         case "Nagram.Section.Translation", "Nagram.Section.STT":
-            return .translation
-        case "Nagram.Section.GhostMode", "Nagram.Section.Privacy", "Nagram.MaskSensitiveMedia", "Nagram.Section.Calls", "TDot.Settings.Section.SecretChats":
-            return .privacy
-        case "Nagram.Section.MessagePreservation", "TDot.Settings.Section.DeletedMarkers", "TDot.Settings.Section.EditedMarkers", "TDot.Settings.Section.Archive":
-            return .history
+            return .standard(.translation)
+        case "Nagram.Section.Privacy", "Nagram.MaskSensitiveMedia", "Nagram.Section.Calls", "TDot.Settings.Section.Copying":
+            return .standard(.privacy)
+        case "Nagram.Section.Profile":
+            return .standard(.profile)
         case "Nagram.Section.AutoInlineBot", "Nagram.Section.SessionBackup", "Nagram.Section.Sync":
-            return .automation
+            return .standard(.automation)
         default:
-            return .advanced
+            return .standard(.advanced)
         }
     }
 }
@@ -569,28 +587,6 @@ private func nagramGroups(
             .toggle(titleKey: "Nagram.HideSponsoredMessages", get: { NagramSettings.shared.hideSponsoredMessages }, set: { NagramSettings.shared.hideSponsoredMessages = $0 }),
             .toggle(titleKey: "Nagram.HidePrivateChatActivities", get: { NagramSettings.shared.hidePrivateChatActivities }, set: { NagramSettings.shared.hidePrivateChatActivities = $0 }),
         ]),
-        // MARK: NEXTGRAM — Separate preservation, markers and archive actions.
-        NagramGroup(tab: .chat, headerKey: "Nagram.Section.MessagePreservation", footerKey: "Nagram.Section.MessagePreservation.Footer", rows: [
-            .toggle(titleKey: "Nagram.AntiRecall", get: { NagramSettings.shared.antiRecallEnabled }, set: { NagramSettings.shared.antiRecallEnabled = $0 }),
-            .navigation(titleKey: "Nagram.AntiRecallRules", action: antiRecallRulesAction),
-            .toggle(titleKey: "Nagram.PreserveBotMessages", get: { NagramSettings.shared.preserveBotMessages }, set: { NagramSettings.shared.preserveBotMessages = $0 }),
-            .toggle(titleKey: "Nagram.KeepKickedChats", get: { NagramSettings.shared.keepKickedChats }, set: { NagramSettings.shared.keepKickedChats = $0 }),
-            .toggle(titleKey: "Nagram.SaveMessageEditHistory", get: { NagramSettings.shared.saveMessageEditHistory }, set: { NagramSettings.shared.saveMessageEditHistory = $0 }),
-        ]),
-        NagramGroup(tab: .chat, headerKey: "TDot.Settings.Section.DeletedMarkers", footerKey: "TDot.Settings.Markers.Footer", rows: [
-            .choice(titleKey: "Nagram.DeletedMessageIndicatorStyle", prefix: "Nagram.DeletedMessageIndicatorStyle", options: ["text", "trash", "both"], current: { NagramSettings.shared.deletedMessageIndicatorStyleValue.rawValue }, set: { NagramSettings.shared.deletedMessageIndicatorStyle = $0 }),
-            .input(titleKey: "Nagram.DeletedMessageIndicatorColor", placeholderKey: "Nagram.DeletedMessageIndicatorColor.Placeholder", get: { NagramSettings.shared.deletedMessageIndicatorColor }, set: { NagramSettings.shared.deletedMessageIndicatorColor = $0 }, isSecret: false, isVisible: { true }),
-            .toggle(titleKey: "Nagram.DeletedMessageSemiTransparent", get: { NagramSettings.shared.deletedMessageSemiTransparent }, set: { NagramSettings.shared.deletedMessageSemiTransparent = $0 }),
-        ]),
-        NagramGroup(tab: .chat, headerKey: "TDot.Settings.Section.EditedMarkers", footerKey: "TDot.Settings.Markers.Footer", rows: [
-            .choice(titleKey: "Nagram.EditedMessageIndicatorStyle", prefix: "Nagram.EditedMessageIndicatorStyle", options: ["text", "pencil", "both"], current: { NagramSettings.shared.editedMessageIndicatorStyle }, set: { NagramSettings.shared.editedMessageIndicatorStyle = $0 }),
-            .input(titleKey: "Nagram.EditedMessageIndicatorText", placeholderKey: "Nagram.EditedMessageIndicatorText.Placeholder", get: { NagramSettings.shared.editedMessageIndicatorText }, set: { NagramSettings.shared.editedMessageIndicatorText = $0 }, isSecret: false, isVisible: { true }),
-            .input(titleKey: "Nagram.EditedMessageIndicatorColor", placeholderKey: "Nagram.DeletedMessageIndicatorColor.Placeholder", get: { NagramSettings.shared.editedMessageIndicatorColor }, set: { NagramSettings.shared.editedMessageIndicatorColor = $0 }, isSecret: false, isVisible: { true }),
-        ]),
-        NagramGroup(tab: .chat, headerKey: "TDot.Settings.Section.Archive", footerKey: "TDot.Settings.Archive.Footer", rows: [
-            .navigation(titleKey: "Nagram.DeletedMessages.Export", action: exportDeletedMessagesAction),
-            .navigation(titleKey: "Nagram.DeletedMessages.Import", action: importDeletedMessagesAction),
-        ]),
         NagramGroup(tab: .chat, headerKey: "Nagram.Section.MessageList", footerKey: "Nagram.StayAtLatestMessageAfterRefresh.Footer", rows: [
             .toggle(titleKey: "Nagram.StayAtLatestMessageAfterRefresh", get: { NagramSettings.shared.stayAtLatestMessageAfterRefresh }, set: { NagramSettings.shared.stayAtLatestMessageAfterRefresh = $0 }),
         ]),
@@ -691,10 +687,6 @@ private func nagramGroups(
             .toggle(titleKey: "Nagram.VideoPIPSwipeUp", get: { NagramSettings.shared.videoPIPSwipeDirection == "up" }, set: { NagramSettings.shared.videoPIPSwipeDirection = $0 ? "up" : "none" }),
         ]),
         // 其他
-        // MARK: NEXTGRAM — Ayu feature controls in the native Nagram settings layout.
-        NagramGroup(tab: .other, headerKey: nil, footerKey: "Nagram.LocalPremium.Footer", rows: [
-            .toggle(titleKey: "Nagram.LocalPremium", get: { NagramSettings.shared.localPremiumEnabled }, set: { NagramSettings.shared.localPremiumEnabled = $0 }),
-        ]),
         NagramGroup(tab: .other, headerKey: "Nagram.Section.Experimental", footerKey: "Nagram.MediaMetadata.Footer", rows: [
             // MARK: NEXTGRAM — Keep these Nagram controls in the native category.
             .toggle(titleKey: "Nagram.RegisterTelegramLinks", get: { NagramSettings.shared.registerTelegramLinks }, set: { NagramSettings.shared.registerTelegramLinks = $0 }),
@@ -713,14 +705,6 @@ private func nagramGroups(
             .toggle(titleKey: "Nagram.ShowDC", get: { NagramSettings.shared.showDC }, set: { NagramSettings.shared.showDC = $0 }),
             .toggle(titleKey: "Nagram.ShowRegDate", get: { NagramSettings.shared.showRegDate }, set: { NagramSettings.shared.showRegDate = $0 }),
             .navigation(titleKey: "Nagram.GroupProfileSettings", action: groupProfileSettingsAction),
-        ]),
-        // MARK: NEXTGRAM — Put activity controls first on the privacy page.
-        NagramGroup(tab: .other, headerKey: "Nagram.Section.GhostMode", footerKey: "Nagram.GhostMode.Footer", rows: [
-            .toggle(titleKey: "Nagram.GhostMode", get: { NagramSettings.shared.ghostModeEnabled }, set: { NagramSettings.shared.ghostModeEnabled = $0 }),
-            .toggle(titleKey: "Nagram.DisableReadReceipts", get: { NagramSettings.shared.disableReadReceipts }, set: { NagramSettings.shared.disableReadReceipts = $0 }),
-            .toggle(titleKey: "Nagram.DisableTypingStatus", get: { NagramSettings.shared.disableTypingStatus }, set: { NagramSettings.shared.disableTypingStatus = $0 }),
-            .toggle(titleKey: "Nagram.DisableOnlineStatus", get: { NagramSettings.shared.disableOnlineStatus }, set: { NagramSettings.shared.disableOnlineStatus = $0 }),
-            .toggle(titleKey: "Nagram.GhostScheduledSending", get: { NagramSettings.shared.ghostScheduledSending }, set: { NagramSettings.shared.ghostScheduledSending = $0 }),
         ]),
         NagramGroup(tab: .other, headerKey: "Nagram.Section.Calls", footerKey: nil, rows: [
             .toggle(titleKey: "Nagram.ConfirmCalls", get: { NagramSettings.shared.confirmCalls }, set: { NagramSettings.shared.confirmCalls = $0 }),
@@ -747,9 +731,8 @@ private func nagramGroups(
             .toggleWithEnabled(titleKey: "Nagram.DisableFiltering", get: sensitiveContentEnabled, set: setSensitiveContentEnabled, enabled: sensitiveContentCanAdjust, enableInteractiveChanges: false),
             .toggle(titleKey: "Nagram.SkipSensitiveContentWarning", get: { NagramSettings.shared.autoShowMaskedContent }, set: { NagramSettings.shared.autoShowMaskedContent = $0 }),
         ]),
-        // MARK: NEXTGRAM — Ayu feature controls in the native Nagram settings layout.
-        NagramGroup(tab: .other, headerKey: "TDot.Settings.Section.SecretChats", footerKey: "Nagram.ForceCopy.Footer", rows: [
-            .toggle(titleKey: "Nagram.AllowSecretChatScreenshots", get: { NagramSettings.shared.allowSecretChatScreenshots }, set: { NagramSettings.shared.allowSecretChatScreenshots = $0 }),
+        // MARK: NEXTGRAM — Force Copy is a standard Nagram privacy control.
+        NagramGroup(tab: .other, headerKey: "TDot.Settings.Section.Copying", footerKey: "Nagram.ForceCopy.Footer", rows: [
             .toggle(titleKey: "Nagram.ForceCopy", get: { NagramSettings.shared.forceCopyEnabled }, set: { NagramSettings.shared.forceCopyEnabled = $0 }),
         ]),
         NagramGroup(tab: .other, headerKey: "Nagram.Section.AutoInlineBot", footerKey: "Nagram.AutoInlineBot.Footer", rows: [
@@ -759,6 +742,41 @@ private func nagramGroups(
         NagramGroup(tab: .other, headerKey: "Nagram.Section.SessionBackup", footerKey: "Nagram.SessionBackup.Footer", rows: [
             .navigation(titleKey: "Nagram.SessionBackup", action: sessionBackupAction),
             .toggle(titleKey: "Nagram.SessionBackup.ICloud", get: { NagramSettings.shared.sessionBackupICloudSync }, set: { NagramSettings.shared.sessionBackupICloudSync = $0 }),
+        ]),
+        // MARK: NEXTGRAM — Telegram Debug Settings → Ayu. Preserve the original link namespaces.
+        NagramGroup(tab: .other, isAyu: true, headerKey: "Nagram.Section.GhostMode", footerKey: "Nagram.GhostMode.Footer", rows: [
+            .toggle(titleKey: "Nagram.GhostMode", get: { NagramSettings.shared.ghostModeEnabled }, set: { NagramSettings.shared.ghostModeEnabled = $0 }),
+            .toggle(titleKey: "Nagram.DisableReadReceipts", get: { NagramSettings.shared.disableReadReceipts }, set: { NagramSettings.shared.disableReadReceipts = $0 }),
+            .toggle(titleKey: "Nagram.DisableTypingStatus", get: { NagramSettings.shared.disableTypingStatus }, set: { NagramSettings.shared.disableTypingStatus = $0 }),
+            .toggle(titleKey: "Nagram.DisableOnlineStatus", get: { NagramSettings.shared.disableOnlineStatus }, set: { NagramSettings.shared.disableOnlineStatus = $0 }),
+            .toggle(titleKey: "Nagram.GhostScheduledSending", get: { NagramSettings.shared.ghostScheduledSending }, set: { NagramSettings.shared.ghostScheduledSending = $0 }),
+        ]),
+        NagramGroup(tab: .chat, isAyu: true, headerKey: "Nagram.Section.MessagePreservation", footerKey: "Nagram.Section.MessagePreservation.Footer", rows: [
+            .toggle(titleKey: "Nagram.AntiRecall", get: { NagramSettings.shared.antiRecallEnabled }, set: { NagramSettings.shared.antiRecallEnabled = $0 }),
+            .navigation(titleKey: "Nagram.AntiRecallRules", action: antiRecallRulesAction),
+            .toggle(titleKey: "Nagram.PreserveBotMessages", get: { NagramSettings.shared.preserveBotMessages }, set: { NagramSettings.shared.preserveBotMessages = $0 }),
+            .toggle(titleKey: "Nagram.KeepKickedChats", get: { NagramSettings.shared.keepKickedChats }, set: { NagramSettings.shared.keepKickedChats = $0 }),
+            .toggle(titleKey: "Nagram.SaveMessageEditHistory", get: { NagramSettings.shared.saveMessageEditHistory }, set: { NagramSettings.shared.saveMessageEditHistory = $0 }),
+        ]),
+        NagramGroup(tab: .chat, isAyu: true, headerKey: "TDot.Settings.Section.DeletedMarkers", footerKey: "TDot.Settings.Markers.Footer", rows: [
+            .choice(titleKey: "Nagram.DeletedMessageIndicatorStyle", prefix: "Nagram.DeletedMessageIndicatorStyle", options: ["text", "trash", "both"], current: { NagramSettings.shared.deletedMessageIndicatorStyleValue.rawValue }, set: { NagramSettings.shared.deletedMessageIndicatorStyle = $0 }),
+            .input(titleKey: "Nagram.DeletedMessageIndicatorColor", placeholderKey: "Nagram.DeletedMessageIndicatorColor.Placeholder", get: { NagramSettings.shared.deletedMessageIndicatorColor }, set: { NagramSettings.shared.deletedMessageIndicatorColor = $0 }, isSecret: false, isVisible: { true }),
+            .toggle(titleKey: "Nagram.DeletedMessageSemiTransparent", get: { NagramSettings.shared.deletedMessageSemiTransparent }, set: { NagramSettings.shared.deletedMessageSemiTransparent = $0 }),
+        ]),
+        NagramGroup(tab: .chat, isAyu: true, headerKey: "TDot.Settings.Section.EditedMarkers", footerKey: "TDot.Settings.Markers.Footer", rows: [
+            .choice(titleKey: "Nagram.EditedMessageIndicatorStyle", prefix: "Nagram.EditedMessageIndicatorStyle", options: ["text", "pencil", "both"], current: { NagramSettings.shared.editedMessageIndicatorStyle }, set: { NagramSettings.shared.editedMessageIndicatorStyle = $0 }),
+            .input(titleKey: "Nagram.EditedMessageIndicatorText", placeholderKey: "Nagram.EditedMessageIndicatorText.Placeholder", get: { NagramSettings.shared.editedMessageIndicatorText }, set: { NagramSettings.shared.editedMessageIndicatorText = $0 }, isSecret: false, isVisible: { true }),
+            .input(titleKey: "Nagram.EditedMessageIndicatorColor", placeholderKey: "Nagram.DeletedMessageIndicatorColor.Placeholder", get: { NagramSettings.shared.editedMessageIndicatorColor }, set: { NagramSettings.shared.editedMessageIndicatorColor = $0 }, isSecret: false, isVisible: { true }),
+        ]),
+        NagramGroup(tab: .chat, isAyu: true, headerKey: "TDot.Settings.Section.Archive", footerKey: "TDot.Settings.Archive.Footer", rows: [
+            .navigation(titleKey: "Nagram.DeletedMessages.Export", action: exportDeletedMessagesAction),
+            .navigation(titleKey: "Nagram.DeletedMessages.Import", action: importDeletedMessagesAction),
+        ]),
+        NagramGroup(tab: .other, isAyu: true, headerKey: "TDot.Settings.Section.SecretChats", footerKey: nil, rows: [
+            .toggle(titleKey: "Nagram.AllowSecretChatScreenshots", get: { NagramSettings.shared.allowSecretChatScreenshots }, set: { NagramSettings.shared.allowSecretChatScreenshots = $0 }),
+        ]),
+        NagramGroup(tab: .other, isAyu: true, headerKey: nil, footerKey: "Nagram.LocalPremium.Footer", rows: [
+            .toggle(titleKey: "Nagram.LocalPremium", get: { NagramSettings.shared.localPremiumEnabled }, set: { NagramSettings.shared.localPremiumEnabled = $0 }),
         ]),
     ].filter { group in
         // 没有 iCloud KVS entitlement 的构建里同步不可用，不显示该分组。
@@ -836,12 +854,6 @@ private func nagramSearchAlternates(titleKey: String, title: String, key: String
 
 private func nagramRowIsVisible(_ row: NagramRow) -> Bool {
     switch row {
-    case let .toggle(_, _, _, isVisible):
-        return isVisible()
-    case let .input(_, _, _, _, _, isVisible):
-        return isVisible()
-    case let .slider(_, _, _, _, _, isVisible):
-        return isVisible()
     case .coreMLModel:
         return NagramSettings.shared.sensitiveMediaBackend == .coreML
     case .coreMLCategories:
@@ -893,11 +905,13 @@ public func nagramSettingsSearchEntries(lang: String) -> [NagramSettingsSearchEn
     ]
     for category in TDotSettingsCategory.allCases {
         entries.append(NagramSettingsSearchEntry(id: "nagram/category/\(category.key)", title: ngI18n(category.titleKey, lang), alternate: [ngI18n(category.summaryKey, lang)], breadcrumbs: [rootTitle], makeController: { context in
-            return nagramSettingsPageController(context: context, category: category)
+            return nagramSettingsPageController(context: context, page: .standard(category))
         }))
     }
     for group in groups {
-        let tabTitle = ngI18n(group.category.titleKey, lang)
+        // MARK: NEXTGRAM — Do not index debug controls or their subpages.
+        guard case let .standard(category) = group.page else { continue }
+        let tabTitle = ngI18n(category.titleKey, lang)
         let headerTitle = group.headerKey.map { ngI18n($0, lang) }
         for row in group.rows where nagramRowIsVisible(row) {
             let titleKey = nagramRowTitleKey(row)
@@ -1084,7 +1098,12 @@ public func nagramSettingsController(context: AccountContext, deepLinkPath: Stri
     return tdotSettingsCategoriesController(context: context)
 }
 
-func nagramSettingsPageController(context: AccountContext, deepLinkPath: String? = nil, category: TDotSettingsCategory? = nil) -> ViewController {
+// MARK: NEXTGRAM — Share Nagram's controls, preference bindings and archive callbacks.
+public func ayuSettingsController(context: AccountContext) -> ViewController {
+    return nagramSettingsPageController(context: context, page: .ayu)
+}
+
+func nagramSettingsPageController(context: AccountContext, deepLinkPath: String? = nil, page: TDotSettingsPage? = nil) -> ViewController {
     var currentShowCallsTab = CallListSettings.defaultSettings.showTab
     var currentContentSettingsConfiguration: ContentSettingsConfiguration?
     let contentSettingsConfigurationPromise = Promise<ContentSettingsConfiguration?>()
@@ -1262,18 +1281,7 @@ func nagramSettingsPageController(context: AccountContext, deepLinkPath: String?
         return action
     }
 
-    let selectedCategory: TDotSettingsCategory
-    if let category {
-        selectedCategory = category
-    } else if let rowIndex = deepLinkTarget.rowIndex {
-        selectedCategory = groups.flatMap { group in group.rows.map { _ in group.category } }[rowIndex]
-    } else {
-        switch deepLinkTarget.tab {
-        case .general: selectedCategory = .appearance
-        case .chat: selectedCategory = .messages
-        case .other: selectedCategory = .privacy
-        }
-    }
+    let selectedPage = page ?? deepLinkTarget.page
 
     // 本地刷新计数:toggle/choice 改值后 bump() 触发重建。slider 不 bump(节点自显示)。
     let updatePromise = ValuePromise<Int32>(0, ignoreRepeated: false)
@@ -1524,7 +1532,7 @@ func nagramSettingsPageController(context: AccountContext, deepLinkPath: String?
         var stableId: Int32 = 0
         var globalRowIndex = 0
         for (groupIndex, group) in groups.enumerated() {
-            let isCurrent = group.category == selectedCategory
+            let isCurrent = group.page == selectedPage
             let sectionId = Int32(groupIndex)
 
             let headerStableId = stableId
@@ -1574,10 +1582,6 @@ func nagramSettingsPageController(context: AccountContext, deepLinkPath: String?
                     case .coreMLCategories:
                         guard nagramRowIsVisible(row) else { continue }
                         entries.append(.disclosure(stableId: rowStableId, section: sectionId, title: ngI18n(nagramRowTitleKey(row), lang), label: "", index: rowIndex))
-                    case let .slider(titleKey, minValue, maxValue, get, _, isVisible):
-                        if isVisible() {
-                            entries.append(.slider(stableId: rowStableId, section: sectionId, title: titleKey.map { ngI18n($0, lang) }, minValue: minValue, maxValue: maxValue, value: get(), index: rowIndex))
-                        }
                     case let .navigation(titleKey, _):
                         entries.append(.disclosure(stableId: rowStableId, section: sectionId, title: ngI18n(titleKey, lang), label: "", index: rowIndex))
                     }
@@ -1599,7 +1603,7 @@ func nagramSettingsPageController(context: AccountContext, deepLinkPath: String?
             }
         }
 
-        let controllerState = ItemListControllerState(presentationData: ItemListPresentationData(presentationData), title: .text(ngI18n(selectedCategory.titleKey, lang)), leftNavigationButton: nil, rightNavigationButton: nil, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back))
+        let controllerState = ItemListControllerState(presentationData: ItemListPresentationData(presentationData), title: .text(selectedPage.title(lang: lang)), leftNavigationButton: nil, rightNavigationButton: nil, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back))
         let listState = ItemListNodeState(presentationData: ItemListPresentationData(presentationData), entries: entries, style: .blocks, ensureVisibleItemTag: deepLinkTarget.rowIndex.map { NagramSettingsRowTag(index: $0) }, initialScrollToItem: initialScrollToItem, animateChanges: false)
 
         return (controllerState, (listState, arguments))
@@ -1615,7 +1619,7 @@ func nagramSettingsPageController(context: AccountContext, deepLinkPath: String?
     controller.didAppear = { _ in
         let shouldCheck = detectionSettings.get()
         |> map { foreground, enabled, backend in
-            selectedCategory == .privacy && foreground && enabled && backend == .coreML
+            selectedPage == .standard(.privacy) && foreground && enabled && backend == .coreML
         }
         |> distinctUntilChanged
         modelHealthDisposable.set(shouldCheck.start(next: { active in

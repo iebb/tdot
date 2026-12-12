@@ -43,6 +43,8 @@ into one text conflict. An unchanged BASE value is not a competing new request.
 Preserve t. branding, environment-only identities, existing preference keys, all
 settings callbacks and links, and the native eight-category extra-settings hub.
 The eight-category hub is an explicit user override of upstream tab/group layout.
+Keep Nagram controls in the standard menu and search. Keep Ayu-only groups
+under Telegram Debug Settings > Ayu, preserving their original row links.
 For layout-only conflicts, keep our layout and integrate upstream semantic changes
 and new link aliases into it. Keeping our layout is correct, not a missed sync.
 Preserve Ghost Mode, local edited/deleted history, retained loaded chats, optional
@@ -232,11 +234,20 @@ def validate_settings_ui(path, old, new):
         old_rows.discard('"Nagram.ChatListCompact"')
     if missing := old_rows - new_rows:
         raise RuntimeError(f"An existing settings row ({sorted(missing)[0]}) was removed")
+    if path == SETTINGS_CONTROLLER and "isAyu: true" in old:
+        def group_rows(source, debug):
+            return {key for group in source.split("NagramGroup(")[1:]
+                    if ("isAyu: true" in group.partition("rows:")[0]) == debug
+                    for key in re.findall(rows, group, re.M)}
+        ayu = group_rows(old, True)
+        if group_rows(new, True) != ayu or group_rows(new, False) & ayu:
+            raise RuntimeError("The set of Ayu controls in Debug Settings changed")
     actions = r'\.navigation\(titleKey:\s*"([^"\n]+)",\s*action:\s*(\w+)'
     if set(re.findall(actions, old)) - set(re.findall(actions, new)):
         raise RuntimeError("An existing settings navigation callback was removed")
     for integration in ("return tdotSettingsCategoriesController(context: context)",
-                        "TDotSettingsCategory.allCases", "group.category == selectedCategory"):
+                        "TDotSettingsCategory.allCases", "group.page == selectedPage", "if self.isAyu { return .ayu }",
+                        "guard case let .standard(category) = group.page else { continue }"):
         if integration in old and re.sub(r'\s+', '', integration) not in normalized:
             raise RuntimeError(f"The category hub, search or focused-page routing was removed in {path}")
 
@@ -670,7 +681,7 @@ def validate_changes(changes, modes=None, renames=None):
                 raise RuntimeError("An existing preference declaration changed; retry automatic resolution")
         if path.startswith("Nagram/SettingsUI/"):
             validate_settings_ui(path, old, new)
-        for token in ("allowSecretChatScreenshots", "TDotSettingsCategory", "AyuSync"):
+        for token in ("allowSecretChatScreenshots", "TDotSettingsCategory", "ayuSettingsController", "AyuSync"):
             if token in old and token not in new:
                 raise RuntimeError("A protected downstream integration was removed")
         if ROLE_BADGE.search(new):

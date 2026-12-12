@@ -14,7 +14,7 @@ enum TDotSettingsCategory: Int32, CaseIterable {
     case messages
     case translation
     case privacy
-    case history
+    case profile
     case automation
     case advanced
 
@@ -25,7 +25,7 @@ enum TDotSettingsCategory: Int32, CaseIterable {
         case .messages: return "Messages"
         case .translation: return "Translation"
         case .privacy: return "Privacy"
-        case .history: return "History"
+        case .profile: return "Profile"
         case .automation: return "Automation"
         case .advanced: return "Advanced"
         }
@@ -37,7 +37,7 @@ enum TDotSettingsCategory: Int32, CaseIterable {
     var section: Int32 {
         switch self {
         case .appearance, .chats, .messages, .translation: return 0
-        case .privacy, .history: return 1
+        case .privacy, .profile: return 1
         case .automation, .advanced: return 2
         }
     }
@@ -49,7 +49,7 @@ enum TDotSettingsCategory: Int32, CaseIterable {
         case .messages: return "bubble.left.and.bubble.right.fill"
         case .translation: return "globe"
         case .privacy: return "hand.raised.fill"
-        case .history: return "clock.arrow.circlepath"
+        case .profile: return "person.crop.circle.fill"
         case .automation: return "arrow.triangle.2.circlepath"
         case .advanced: return "slider.horizontal.3"
         }
@@ -62,7 +62,7 @@ enum TDotSettingsCategory: Int32, CaseIterable {
         case .messages: return UIColor(rgb: 0x34A759)
         case .translation: return UIColor(rgb: 0x00A6B5)
         case .privacy: return UIColor(rgb: 0x007AFF)
-        case .history: return UIColor(rgb: 0xFF9500)
+        case .profile: return UIColor(rgb: 0xFF9500)
         case .automation: return UIColor(rgb: 0x5856D6)
         case .advanced: return UIColor(rgb: 0x8E8E93)
         }
@@ -129,7 +129,7 @@ func tdotSettingsCategoriesController(context: AccountContext) -> ViewController
     |> deliverOnMainQueue
     |> map { presentationData -> (ItemListControllerState, (ItemListNodeState, Any)) in
         let lang = presentationData.strings.baseLanguageCode
-        let headers = ["Personalize", "PrivacyAndHistory", "Tools"]
+        let headers = ["Personalize", "PrivacyAndProfile", "Tools"]
         var entries: [TDotSettingsCategoryEntry] = []
         for section in 0 ... 2 {
             entries.append(.header(Int32(section), ngI18n("TDot.Settings.Section.\(headers[section])", lang)))
@@ -146,7 +146,7 @@ func tdotSettingsCategoriesController(context: AccountContext) -> ViewController
     let controller = ItemListController(context: context, state: signal)
     controller.navigationPresentation = .default
     openCategory = { [weak controller] category in
-        (controller?.navigationController as? NavigationController)?.pushViewController(nagramSettingsPageController(context: context, category: category), animated: true)
+        (controller?.navigationController as? NavigationController)?.pushViewController(nagramSettingsPageController(context: context, page: .standard(category)), animated: true)
     }
     return controller
 }
