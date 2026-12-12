@@ -15,7 +15,13 @@ build --copt=-Wno-error
 build --cxxopt=-Wno-error
 build --objccopt=-Wno-error
 build --@build_bazel_rules_swift//swift:copt=-no-warnings-as-errors
+# TelegramCore diagnostics exceed Bazel's default 1 MiB output limit.
+build --experimental_ui_max_stdouterr_bytes=16777216
 RC
+if [[ "${GITHUB_JOB:-}" == validate ]]; then
+  # Collect independent compiler failures in one run. Bazel still exits nonzero.
+  echo 'build --keep_going' >> local.bazelrc
+fi
 mkdir -p build-input build/artifacts
 python3 - <<'PY'
 import json,os
