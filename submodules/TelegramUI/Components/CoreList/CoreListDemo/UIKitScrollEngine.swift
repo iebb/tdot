@@ -21,7 +21,11 @@ final class UIKitScrollEngine: NSObject, ScrollEngine, UIScrollViewDelegate {
     var onFlightChanged: ((ScrollFlight?) -> Void)?
     var onWillBeginDragging: (() -> Void)?
     var onDidEndDragging: (() -> Void)?
+    var onDidEndDecelerating: (() -> Void)?
+    var isDecelerating: Bool { scrollView.isDecelerating }
     var shouldStopScrollingOnRelease: ((CGFloat) -> Bool)?
+    /// Never consulted: the pan is `UIScrollView`'s, whose delegate is the scroll view itself.
+    var panShouldBegin: ((UIPanGestureRecognizer) -> Bool)?
 
     /// Raised around programmatic writes so the re-entrant `scrollViewDidScroll` is suppressed.
     /// This is the old `CoreVirtualListView.isUpdating`, now encapsulated.
@@ -164,6 +168,10 @@ final class UIKitScrollEngine: NSObject, ScrollEngine, UIScrollViewDelegate {
                                       uikitOpeningSamples,
                                       (CACurrentMediaTime() - uikitLaunchWall) * 1000,
                                       scrollView.contentOffset.y - uikitShiftAccum - uikitLaunchOffset))
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        onDidEndDecelerating?()
     }
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {

@@ -50,6 +50,8 @@ public enum DeviceMetrics: CaseIterable, Equatable {
     case iPadPro
     case iPadPro3rdGen
     case iPadMini6thGen
+    // MARK: NAGRAM — iPad mini (8th generation, A20 Pro), iPad19,1 / iPad19,2.
+    case iPadMini8thGen
     case unknown(screenSize: CGSize, statusBarHeight: CGFloat, onScreenNavigationHeight: CGFloat?, screenCornerRadius: CGFloat)
     
     public static let performance = Performance()
@@ -107,6 +109,7 @@ public enum DeviceMetrics: CaseIterable, Equatable {
             .iPadPro,
             .iPadPro3rdGen,
             .iPadMini6thGen,
+            .iPadMini8thGen,
             .iPhone18Pro,
             .iPhone18ProMax
         ]
@@ -216,7 +219,7 @@ public enum DeviceMetrics: CaseIterable, Equatable {
     
     public var type: DeviceType {
         switch self {
-            case .iPad, .iPad102Inch, .iPadPro10Inch, .iPadPro11Inch, .iPadPro, .iPadPro3rdGen:
+            case .iPad, .iPad102Inch, .iPadPro10Inch, .iPadPro11Inch, .iPadPro, .iPadPro3rdGen, .iPadMini8thGen:
                 return .tablet
             case let .unknown(screenSize, _, _, _) where screenSize.width >= 744.0 && screenSize.height >= 1024.0:
                 return .tablet
@@ -284,6 +287,8 @@ public enum DeviceMetrics: CaseIterable, Equatable {
             return CGSize(width: 1024.0, height: 1366.0)
         case .iPadMini6thGen:
             return CGSize(width: 744.0, height: 1133.0)
+        case .iPadMini8thGen:
+            return CGSize(width: 756.0, height: 1158.0)
         case .iPhoneDuo:
             return CGSize(width: 466.0, height: 678.0)
         case let .unknown(screenSize, _, _, _):
@@ -309,6 +314,10 @@ public enum DeviceMetrics: CaseIterable, Equatable {
                 return 62.0
             case .iPhoneAir:
                 return 62.0
+            case .iPhoneDuo:
+                // Measured from the simulator's screen masks: the unfolded screen's corners (the folded
+                // screen's outer corners are about 58pt, its hinge side about 6pt).
+                return 55.0
             case let .unknown(_, _, _, screenCornerRadius):
                 return screenCornerRadius
             default:
@@ -343,7 +352,7 @@ public enum DeviceMetrics: CaseIterable, Equatable {
             return inLandscape ? 21.0 : 28.0
         case .iPhone14ProMaxZoomed:
             return inLandscape ? 21.0 : 31.0
-        case .iPadPro3rdGen, .iPadPro11Inch:
+        case .iPadPro3rdGen, .iPadPro11Inch, .iPadMini8thGen:
             return 21.0
         case .iPad, .iPadPro, .iPadPro10Inch, .iPadMini, .iPadMini6thGen:
             if let systemOnScreenNavigationHeight = systemOnScreenNavigationHeight, !systemOnScreenNavigationHeight.isZero {
@@ -383,9 +392,16 @@ public enum DeviceMetrics: CaseIterable, Equatable {
                 return 59.0
             case .iPhoneX, .iPhoneXSMax, .iPhoneXr, .iPhone12Mini, .iPhone12, .iPhone12ProMax, .iPhone13Mini, .iPhone13, .iPhone13Pro, .iPhone13ProMax:
                 return 44.0
-            case .iPadPro11Inch, .iPadPro3rdGen, .iPadMini, .iPadMini6thGen:
+            case .iPadPro11Inch, .iPadPro3rdGen, .iPadMini, .iPadMini6thGen, .iPadMini8thGen:
                 return 24.0
             case let .unknown(_, statusBarHeight, _, _):
+                // MARK: NAGRAM — an iPad newer than this table is recognized before its scene reports a status
+                // bar, so the captured height is 0 and the first layout drew under the status bar until a rotation
+                // re-read it (seen on the iPad mini (A20 Pro) before it had a profile). Every iPad's full-screen
+                // status bar is 24pt.
+                if statusBarHeight.isZero && self.type == .tablet {
+                    return 24.0
+                }
                 return statusBarHeight
             default:
                 return 20.0
@@ -415,7 +431,7 @@ public enum DeviceMetrics: CaseIterable, Equatable {
                 return 172.0
             case .iPad, .iPad102Inch, .iPadPro10Inch:
                 return 348.0
-            case .iPadPro11Inch, .iPadMini, .iPadMini6thGen:
+            case .iPadPro11Inch, .iPadMini, .iPadMini6thGen, .iPadMini8thGen:
                 return 368.0
             case .iPadPro:
                 return 421.0
@@ -442,7 +458,7 @@ public enum DeviceMetrics: CaseIterable, Equatable {
                     return 263.0
                 case .iPadPro11Inch:
                     return 283.0
-                case .iPadPro, .iPadMini, .iPadMini6thGen:
+                case .iPadPro, .iPadMini, .iPadMini6thGen, .iPadMini8thGen:
                     return 328.0
                 case .iPadPro3rdGen:
                     return 348.0
@@ -459,7 +475,7 @@ public enum DeviceMetrics: CaseIterable, Equatable {
             switch self {
                 case .iPhone4, .iPhone5, .iPhone6, .iPhone6Plus, .iPhoneX, .iPhoneXSMax, .iPhoneXr, .iPhone12Mini, .iPhone12, .iPhone12ProMax, .iPhone13Mini, .iPhone13, .iPhone13Pro, .iPhone13ProMax, .iPhone14Pro, .iPhone14ProZoomed, .iPhone14ProMax, .iPhone14ProMaxZoomed, .iPhone16Pro, .iPhone16ProMax, .iPhoneAir, .iPhoneDuo, .iPhone18Pro, .iPhone18ProMax:
                     return 37.0
-                case .iPad, .iPad102Inch, .iPadPro10Inch, .iPadPro11Inch, .iPadPro, .iPadPro3rdGen, .iPadMini, .iPadMini6thGen:
+                case .iPad, .iPad102Inch, .iPadPro10Inch, .iPadPro11Inch, .iPadPro, .iPadPro3rdGen, .iPadMini, .iPadMini6thGen, .iPadMini8thGen:
                     return 50.0
                 case .unknown:
                     return 37.0
@@ -472,7 +488,7 @@ public enum DeviceMetrics: CaseIterable, Equatable {
                     return 44.0
                 case .iPhone6Plus:
                     return 45.0
-                case .iPad, .iPad102Inch, .iPadPro10Inch, .iPadPro11Inch, .iPadPro, .iPadPro3rdGen, .iPadMini, .iPadMini6thGen:
+                case .iPad, .iPad102Inch, .iPadPro10Inch, .iPadPro11Inch, .iPadPro, .iPadPro3rdGen, .iPadMini, .iPadMini6thGen, .iPadMini8thGen:
                     return 50.0
                 case .unknown:
                     return 44.0
@@ -484,27 +500,101 @@ public enum DeviceMetrics: CaseIterable, Equatable {
         return self.keyboardHeight(inLandscape: inLandscape) + predictiveInputHeight(inLandscape: inLandscape)
     }
     
+    /// A screen's top cutout: its frame in the screen's points and the radius of its bottom corners.
+    public struct Cutout: Equatable {
+        public let frame: CGRect
+        /// Half the height for a Dynamic Island (a capsule). A notch's bottom corners are larger than that: its sides run
+        /// straight up into the screen's edge.
+        public let bottomCornerRadius: CGFloat
+
+        public init(frame: CGRect, bottomCornerRadius: CGFloat) {
+            self.frame = frame
+            self.bottomCornerRadius = bottomCornerRadius
+        }
+    }
+
+    /// The top cutout of the phone this runs on (`cutout(modelIdentifier:)` for the running model).
+    public var cutout: Cutout? {
+        return self.cutout(modelIdentifier: DeviceMetrics.currentModelIdentifier)
+    }
+
+    /// The top cutout of the model `modelIdentifier` on a screen of this profile's size. Display Zoom shrinks a phone's
+    /// screen to another model's, and the profile matched by size can have another kind of cutout: a zoomed iPhone 16e
+    /// (320 × 693) matches the zoomed iPhone 14 Pro, whose Dynamic Island would be drawn below the 16e's notch. So a model
+    /// whose own profiles do not include this one has its own cutout, scaled to this screen's width; a model not known
+    /// here has this profile's.
+    func cutout(modelIdentifier: String?) -> Cutout? {
+        let modelProfiles = modelIdentifier.map { DeviceMetrics.profiles(for: $0) } ?? []
+        if let standardDevice = modelProfiles.first, !modelProfiles.contains(self) {
+            guard let frame = standardDevice.cutoutFrame, let radius = standardDevice.cutoutBottomCornerRadius else {
+                return nil
+            }
+            let factor = self.profileScreenSize.width / standardDevice.profileScreenSize.width
+            return Cutout(frame: CGRect(x: frame.minX * factor, y: frame.minY * factor, width: frame.width * factor, height: frame.height * factor), bottomCornerRadius: radius * factor)
+        }
+        guard let frame = self.cutoutFrame, let radius = self.cutoutBottomCornerRadius else {
+            return nil
+        }
+        return Cutout(frame: frame, bottomCornerRadius: radius)
+    }
+
+    /// The radius of the cutout's bottom corners (`Cutout.bottomCornerRadius`). A notch's, fitted to the simulators' screen
+    /// masks (iOS 27, 2026-11-26), rounded up: within 0.2 pt RMS of the outline.
+    var cutoutBottomCornerRadius: CGFloat? {
+        switch self {
+        case .iPhoneX, .iPhoneXSMax, .iPhone12, .iPhone12ProMax:
+            return 22.5
+        case .iPhone13, .iPhone13Pro, .iPhone13ProMax:
+            return 23.0
+        case .iPhone12Mini:
+            return 24.0
+        case .iPhone13Mini:
+            return 25.0
+        case .iPhoneXr:
+            return 26.5
+        default:
+            return self.cutoutFrame.map { $0.height / 2.0 }
+        }
+    }
+
+    /// A notch's frame is its body, below the flare where it meets the screen's edge: the simulators' `UIScreen._exclusionArea`
+    /// (iOS 27, 2026-11-26), which matches their screen masks within 0.2 pt, except where noted. The widths before were
+    /// the flare's, about 7 pt wider on each side than the body: the profile's island drawn there stuck out beside the
+    /// notch.
     public var cutoutFrame: CGRect? {
         let size: CGSize
         let top: CGFloat
         switch self {
-        case .iPhoneX, .iPhoneXSMax:
-            size = CGSize(width: 223.0, height: 30.0)
+        case .iPhoneX:
+            // iPhone X, XS, 11 Pro.
+            size = CGSize(width: 209.0, height: 30.0)
+            top = 0.0
+        case .iPhoneXSMax:
+            // iPhone XS Max, 11 Pro Max.
+            size = CGSize(width: 628.0 / 3.0, height: 30.0)
             top = 0.0
         case .iPhoneXr:
-            size = CGSize(width: 246.0, height: 33.0)
+            // iPhone XR, 11. The exclusion area is 2 pt narrower than the mask's notch: the narrower, so it stays inside.
+            size = CGSize(width: 227.0, height: 32.0)
             top = 0.0
         case .iPhone12Mini:
-            size = CGSize(width: 242.0, height: 34.0)
+            // The screen mask's (the exclusion area reads the 13 mini's).
+            size = CGSize(width: 226.0, height: 103.0 / 3.0)
             top = 0.0
-        case .iPhone12, .iPhone12ProMax:
-            size = CGSize(width: 222.0, height: 32.0)
+        case .iPhone12:
+            // iPhone 12, 12 Pro. The screen mask's (the exclusion area reads the 13's).
+            size = CGSize(width: 210.0, height: 32.0)
+            top = 0.0
+        case .iPhone12ProMax:
+            // The screen mask's (the exclusion area reads the 13 Pro Max's).
+            size = CGSize(width: 628.0 / 3.0, height: 32.0)
             top = 0.0
         case .iPhone13Mini:
-            size = CGSize(width: 189.0, height: 38.0)
+            size = CGSize(width: 174.0, height: 112.0 / 3.0)
             top = 0.0
         case .iPhone13, .iPhone13Pro, .iPhone13ProMax:
-            size = CGSize(width: 176.0, height: 34.0)
+            // iPhone 13, 13 Pro, 13 Pro Max, 14, 14 Plus, 16e, 17e.
+            size = CGSize(width: 484.0 / 3.0, height: 101.0 / 3.0)
             top = 0.0
         case .iPhone14Pro, .iPhone14ProMax:
             size = CGSize(width: 126.0, height: 112.0 / 3.0)
@@ -512,8 +602,12 @@ public enum DeviceMetrics: CaseIterable, Equatable {
         case .iPhone16Pro, .iPhone16ProMax:
             size = CGSize(width: 126.0, height: 112.0 / 3.0)
             top = 41.0 / 3.0
-        case .iPhone18Pro, .iPhone18ProMax:
-            // Temporarily use the iPhone 16 Pro / Pro Max cutout geometry.
+        case .iPhone18Pro:
+            // The simulator's `UIScreen._exclusionArea` (read in lldb, 2026-11-11): {153.667, 14, 94.667, 36.667}.
+            size = CGSize(width: 284.0 / 3.0, height: 110.0 / 3.0)
+            top = 14.0
+        case .iPhone18ProMax:
+            // Temporarily use the iPhone 16 Pro Max cutout geometry (not measured: no simulator).
             size = CGSize(width: 126.0, height: 112.0 / 3.0)
             top = 41.0 / 3.0
         case .iPhoneAir:
@@ -535,13 +629,13 @@ public enum DeviceMetrics: CaseIterable, Equatable {
 
     public var hasTopNotch: Bool {
         switch self {
-            case .iPhoneX, .iPhoneXSMax, .iPhoneXr, .iPhone12Mini, .iPhone12, .iPhone12ProMax:
+            case .iPhoneX, .iPhoneXSMax, .iPhoneXr, .iPhone12Mini, .iPhone12, .iPhone12ProMax, .iPhone13Mini, .iPhone13, .iPhone13Pro, .iPhone13ProMax:
                 return true
             default:
                 return false
         }
     }
-    
+
     public var hasDynamicIsland: Bool {
         switch self {
             case .iPhone14Pro, .iPhone14ProZoomed, .iPhone14ProMax, .iPhone14ProMaxZoomed, .iPhone16Pro, .iPhone16ProMax, .iPhoneAir, .iPhone18Pro, .iPhone18ProMax:
@@ -551,42 +645,48 @@ public enum DeviceMetrics: CaseIterable, Equatable {
         }
     }
     
+    // MARK: NAGRAM - The app badge sits behind the camera housing. Shown on Swiftgram's device list.
     public var showAppBadge: Bool {
-        // MARK: NAGRAM - Match Swiftgram's supported-device list.
-        switch self {
-            case .iPhoneX, .iPhoneXSMax, .iPhoneXr, .iPhone12Mini, .iPhone12, .iPhone12ProMax, .iPhone13Mini, .iPhone13, .iPhone13Pro, .iPhone13ProMax, .iPhone14Pro, .iPhone14ProZoomed, .iPhone14ProMax, .iPhone14ProMaxZoomed, .iPhone16Pro, .iPhone16ProMax, .iPhoneAir, .iPhone18Pro, .iPhone18ProMax:
-                return true
+        return self.appBadgeCenterY != nil
+    }
+
+    // MARK: NAGRAM - The vertical centre of the camera housing the badge is centred on, in the model's own unzoomed
+    // points (multiply by `appBadgeScale`), or nil where no badge is shown.
+    public var appBadgeCenterY: CGFloat? {
+        return DeviceMetrics.appBadgeCenterY(resolved: self, modelIdentifier: DeviceMetrics.currentModelIdentifier)
+    }
+
+    // MARK: NAGRAM - The housing is the hardware's, so it is read from the model's own profile. Display Zoom resolves
+    // the profile by the zoomed screen size, which can land on another phone: a zoomed iPhone 16 Pro Max matched a
+    // notched profile and drew the badge at the screen's top edge, half of it above the island.
+    static func appBadgeCenterY(resolved: DeviceMetrics, modelIdentifier: String?) -> CGFloat? {
+        let profile = modelIdentifier.flatMap { DeviceMetrics.profiles(for: $0).first } ?? resolved
+        switch profile {
+            case .iPhoneX, .iPhone12Mini, .iPhone13Mini:
+                return 13.0
+            case .iPhoneXSMax:
+                return 15.0
+            case .iPhoneXr:
+                return 17.0
+            case .iPhone12, .iPhone13, .iPhone13Pro:
+                return 15.0
+            case .iPhone12ProMax, .iPhone13ProMax:
+                return 17.0
+            case .iPhone14Pro, .iPhone14ProMax, .iPhone16Pro, .iPhone16ProMax, .iPhoneAir, .iPhone18Pro, .iPhone18ProMax:
+                // The island's own geometry; its centre matches the status bar's, which iOS centres on the island
+                // (measured on the iOS 27 simulator, 2026-11-06: 32.2 on the 402- and 440-wide phones, 38.2 on Air).
+                return profile.cutoutFrame?.midY
+            case .iPhone14ProZoomed:
+                return DeviceMetrics.iPhone14Pro.cutoutFrame?.midY
+            case .iPhone14ProMaxZoomed:
+                return DeviceMetrics.iPhone14ProMax.cutoutFrame?.midY
             default:
-                return false
+                return nil
         }
     }
 
-    // MARK: NAGRAM - Match Swiftgram's per-device badge offset and Display Zoom scaling.
-    public var appBadgeOffset: CGFloat {
-        let defaultOffset: CGFloat
-        switch self {
-            case .iPhoneX, .iPhone12Mini, .iPhone13Mini:
-                defaultOffset = 2.0
-            case .iPhoneXSMax:
-                defaultOffset = 4.0
-            case .iPhoneXr:
-                defaultOffset = 6.0
-            case .iPhone12, .iPhone13, .iPhone13Pro:
-                defaultOffset = 4.0
-            case .iPhone12ProMax, .iPhone13ProMax:
-                defaultOffset = 6.0
-            case .iPhone14Pro, .iPhone14ProZoomed:
-                defaultOffset = 18.0
-            case .iPhone14ProMax, .iPhone14ProMaxZoomed:
-                defaultOffset = 19.0
-            case .iPhone16Pro, .iPhone18Pro:
-                defaultOffset = 21.0
-            case .iPhone16ProMax, .iPhoneAir, .iPhone18ProMax:
-                defaultOffset = 22.0
-            default:
-                defaultOffset = 0.0
-        }
-        let scaleFactor = UIScreen.main.scale / UIScreen.main.nativeScale
-        return floorToScreenPixels(defaultOffset * scaleFactor)
+    // MARK: NAGRAM - Display Zoom shrinks the housing in points; the badge's size and placement follow it.
+    public var appBadgeScale: CGFloat {
+        return UIScreen.main.scale / UIScreen.main.nativeScale
     }
 }

@@ -1,5 +1,4 @@
 import Foundation
-import LottieSettings
 import UIKit
 import AsyncDisplayKit
 import Display
@@ -12,6 +11,7 @@ import AppBundle
 import ViewControllerComponent
 import AccountContext
 import MultilineTextComponent
+import NagramSettingsSignal // MARK: NAGRAM
 import AvatarNode
 import Markdown
 import LottieComponent
@@ -213,7 +213,9 @@ private final class QuickShareToastScreenComponent: Component {
                 right: environment.safeInsets.right + 12.0
             )
             
-            let availableContentSize = CGSize(width: availableSize.width - containerInsets.left - containerInsets.right, height: availableSize.height - containerInsets.top - containerInsets.bottom)
+            // Narrower on a regular-width layout, centred.
+            let toastHorizontalFrame = toastFrame(CGRect(x: containerInsets.left, y: 0.0, width: availableSize.width - containerInsets.left - containerInsets.right, height: 0.0), metrics: environment.metrics)
+            let availableContentSize = CGSize(width: toastHorizontalFrame.width, height: availableSize.height - containerInsets.top - containerInsets.bottom)
             
             let spacing: CGFloat = 8.0
             
@@ -227,7 +229,9 @@ private final class QuickShareToastScreenComponent: Component {
                 overrideImage = .savedMessagesIcon
                 animationName = "anim_savedmessages"
             } else {
-                tooltipText = environment.strings.Conversation_ForwardTooltip_Chat_One(component.peer.compactDisplayTitle).string
+                // MARK: NAGRAM
+                let title = component.peer.nagramPeerRemark(accountPeerId: component.context.account.peerId) ?? component.peer.compactDisplayTitle
+                tooltipText = environment.strings.Conversation_ForwardTooltip_Chat_One(title).string
             }
             
             let actionButtonSize = self.actionButton.update(
@@ -285,8 +289,7 @@ private final class QuickShareToastScreenComponent: Component {
                         name: animationName
                     ),
                     size: CGSize(width: 38.0, height: 38.0),
-                    loop: false,
-                    lottieSettings: component.context.lottieRenderingSettings
+                    loop: false
                 )),
                 environment: {},
                 containerSize: iconSize
@@ -314,7 +317,7 @@ private final class QuickShareToastScreenComponent: Component {
             }
             
             let size = CGSize(width: availableContentSize.width, height: contentHeight)
-            let backgroundFrame = CGRect(origin: CGPoint(x: containerInsets.left, y: availableSize.height - containerInsets.bottom - size.height), size: size)
+            let backgroundFrame = CGRect(origin: CGPoint(x: toastHorizontalFrame.minX, y: availableSize.height - containerInsets.bottom - size.height), size: size)
             
             self.backgroundView.updateColor(color: UIColor(white: 0.0, alpha: 0.7), transition: transition.containedViewLayoutTransition)
 

@@ -21,6 +21,8 @@ final class CameraOutput: NSObject {
     let isVideoMessage: Bool
     
     var hasAudio: Bool = false
+    private var captureMode: CameraCaptureMode?
+    private var hasHighResolutionPhoto = false
     
     let photoOutput = AVCapturePhotoOutput()
     let videoOutput = AVCaptureVideoDataOutput()
@@ -70,7 +72,8 @@ final class CameraOutput: NSObject {
         self.audioOutput.setSampleBufferDelegate(nil, queue: nil)
     }
     
-    func configure(for session: CameraSession, device: CameraDevice, input: CameraInput, previewView: LegacyCameraSimplePreviewView?, audio: Bool, photo: Bool, metadata: Bool) {
+    func configure(for session: CameraSession, device: CameraDevice, input: CameraInput, previewView: LegacyCameraSimplePreviewView?, audio: Bool, photo: Bool, metadata: Bool, captureMode: CameraCaptureMode? = nil) {
+        self.captureMode = captureMode
         if session.session.canAddOutput(self.videoOutput) {
             if session.hasMultiCam {
                 session.session.addOutputWithNoConnections(self.videoOutput)
@@ -89,6 +92,11 @@ final class CameraOutput: NSObject {
             } else {
                 Logger.shared.log("Camera", "Can't add audio output")
             }
+            if captureMode != nil {
+                self.hasAudio = input.hasAudioInput(in: session) && session.session.outputs.contains(where: { $0 === self.audioOutput })
+            }
+        } else if captureMode != nil {
+            self.hasAudio = false
         }
         if photo, session.session.canAddOutput(self.photoOutput) {
             if session.hasMultiCam {
@@ -139,6 +147,56 @@ final class CameraOutput: NSObject {
                 Logger.shared.log("Camera", "Can't get video port")
             }
         }
+        // MARK: NAGRAM — batch photo dimensions with the input and output connections.
+        if photo {
+            self.updatePhotoDimensions(videoInput: input.videoInput, preferredDimensions: device.photoDimensions)
+        }
+    }
+    
+    // MARK: NAGRAM — photo dimensions belong to the video source connected to this output.
+    private func updatePhotoDimensions(videoInput: AVCaptureDeviceInput?, preferredDimensions: CMVideoDimensions?) {
+        let highResolution = self.captureMode == .photo
+        guard highResolution || self.hasHighResolutionPhoto else {
+            return
+        }
+        self.hasHighResolutionPhoto = false
+        guard let connection = self.photoOutput.connection(with: .video),
+              let port = connection.inputPorts.first(where: { $0.mediaType == .video }),
+              let input = port.input as? AVCaptureDeviceInput else {
+            Logger.shared.log("Camera", "Skipping photo dimensions: no video input connected to the photo output")
+            return
+        }
+        guard input === videoInput else {
+            Logger.shared.log("Camera", "Skipping photo dimensions: the photo output is connected to a different input")
+            return
+        }
+        if #available(iOS 16.0, *) {
+            let format = input.device.activeFormat
+            let supported = format.supportedMaxPhotoDimensions
+            let dimensions: CMVideoDimensions?
+            if highResolution {
+                guard let preferred = preferredDimensions else {
+                    Logger.shared.log("Camera", "Skipping photo dimensions: no preferred dimensions for the selected format")
+                    return
+                }
+                dimensions = supported.first(where: { $0.width == preferred.width && $0.height == preferred.height })
+            } else {
+                let video = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+                dimensions = supported.first(where: { $0.width == video.width && $0.height == video.height })
+                    ?? supported.min(by: { Int64($0.width) * Int64($0.height) < Int64($1.width) * Int64($1.height) })
+            }
+            guard let dimensions else {
+                Logger.shared.log("Camera", "Skipping photo dimensions: no matching dimensions in the connected camera's active format")
+                return
+            }
+            let current = self.photoOutput.maxPhotoDimensions
+            if dimensions.width != current.width || dimensions.height != current.height {
+                self.photoOutput.maxPhotoDimensions = dimensions
+            }
+        } else if self.photoOutput.isHighResolutionCaptureEnabled != highResolution {
+            self.photoOutput.isHighResolutionCaptureEnabled = highResolution
+        }
+        self.hasHighResolutionPhoto = highResolution
     }
         
     func invalidate(for session: CameraSession, switchAudio: Bool = true) {
@@ -201,8 +259,16 @@ final class CameraOutput: NSObject {
     }
     
     func takePhoto(orientation: AVCaptureVideoOrientation, flashMode: AVCaptureDevice.FlashMode) -> Signal<PhotoCaptureResult, NoError> {
+        // MARK: NAGRAM — a missing camera must not submit a capture request.
+        let connection = self.photoOutput.connection(with: .video)
+#if !targetEnvironment(simulator)
+        guard connection?.isActive == true, connection?.isEnabled == true else {
+            Logger.shared.log("Camera", "Cannot take photo: video connection present=\(connection != nil), active=\(connection?.isActive == true), enabled=\(connection?.isEnabled == true)")
+            return .single(.failed)
+        }
+#endif
         var mirror = false
-        if let connection = self.photoOutput.connection(with: .video) {
+        if let connection {
             connection.videoOrientation = orientation
             
             if #available(iOS 13.0, *) {
@@ -210,7 +276,22 @@ final class CameraOutput: NSObject {
             }
         }
         
-        let settings = AVCapturePhotoSettings(format: [kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)])
+        let isEncodedPhoto = self.captureMode == .photo
+        let settings: AVCapturePhotoSettings
+        if isEncodedPhoto {
+            let codecType: AVVideoCodecType = self.photoOutput.availablePhotoCodecTypes.contains(.hevc) ? .hevc : .jpeg
+            settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: codecType])
+            if #available(iOS 16.0, *) {
+                // MARK: NAGRAM — otherwise keep the default for the connected input.
+                if self.hasHighResolutionPhoto {
+                    settings.maxPhotoDimensions = self.photoOutput.maxPhotoDimensions
+                }
+            } else {
+                settings.isHighResolutionPhotoEnabled = self.photoOutput.isHighResolutionCaptureEnabled
+            }
+        } else {
+            settings = AVCapturePhotoSettings(format: [kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)])
+        }
         settings.flashMode = mirror ? .off : flashMode
         if let previewPhotoPixelFormatType = settings.availablePreviewPhotoPixelFormatTypes.first {
             settings.previewPhotoFormat = [kCVPixelBufferPixelFormatTypeKey as String: previewPhotoPixelFormatType]
@@ -224,7 +305,7 @@ final class CameraOutput: NSObject {
         }
         
 #if targetEnvironment(simulator)
-        let image = generateImage(CGSize(width: 1080, height: 1920), opaque: true, scale: 1.0, rotatedContext: { size, context in
+        let image = generateImage(isEncodedPhoto ? CGSize(width: 1080, height: 1440) : CGSize(width: 1080, height: 1920), opaque: true, scale: 1.0, rotatedContext: { size, context in
             let colors: [UIColor] = [UIColor(rgb: 0xff00ff), UIColor(rgb: 0xff0000), UIColor(rgb: 0x00ffff), UIColor(rgb: 0x00ff00)]
             if let randomColor = colors.randomElement() {
                 context.setFillColor(randomColor.cgColor)
@@ -237,7 +318,7 @@ final class CameraOutput: NSObject {
         )
 #else
         let uniqueId = settings.uniqueID
-        let photoCapture = PhotoCaptureContext(ciContext: self.ciContext, settings: settings, orientation: orientation, mirror: mirror)
+        let photoCapture = PhotoCaptureContext(ciContext: self.ciContext, settings: settings, orientation: orientation, mirror: mirror, isEncoded: isEncodedPhoto)
         let _ = self.photoCaptureRequests.modify { dict in
             var dict = dict
             dict[uniqueId] = photoCapture
@@ -302,18 +383,19 @@ final class CameraOutput: NSObject {
             ]
         } else {
             let codecType: AVVideoCodecType = hasHEVCHardwareEncoder ? .hevc : .h264
-            if orientation == .landscapeLeft || orientation == .landscapeRight {
-                dimensions = CGSize(width: 1920, height: 1080)
-            } else {
-                dimensions = CGSize(width: 1080, height: 1920)
-            }
             guard let settings = self.videoOutput.recommendedVideoSettings(forVideoCodecType: codecType, assetWriterOutputFileType: .mp4) else {
                 return .complete()
             }
             videoSettings = settings
+            dimensions = cameraRecordedDimensions(captureMode: self.captureMode, videoSettings: settings, isLandscape: orientation == .landscapeLeft || orientation == .landscapeRight)
         }
         
-        let audioSettings = self.audioOutput.recommendedAudioSettingsForAssetWriter(writingTo: .mp4) ?? [:]
+        let audioSettings: [String: Any]
+        if self.captureMode != nil && !self.hasAudio {
+            audioSettings = [:]
+        } else {
+            audioSettings = self.audioOutput.recommendedAudioSettingsForAssetWriter(writingTo: .mp4) ?? [:]
+        }
         if self.hasAudio && audioSettings.isEmpty {
             Logger.shared.log("Camera", "Audio settings are empty on recording start")
             return .fail(.audioInitializationError)

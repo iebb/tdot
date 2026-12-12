@@ -146,8 +146,8 @@ private func swirlMap(width: Int, height: Int) -> SwirlMap {
 private func generateGradient(size: CGSize, colors inputColors: [UIColor], positions: [CGPoint], adjustSaturation: CGFloat = 1.0) -> (UIImage, String) {
     let colors: [UIColor] = inputColors.count == 1 ? [inputColors[0], inputColors[0], inputColors[0]] : inputColors
 
-    let width = Int(size.width)
-    let height = Int(size.height)
+    let width = size.width.isFinite ? max(1, Int(size.width)) : 1
+    let height = size.height.isFinite ? max(1, Int(size.height)) : 1
 
     let rgbData = malloc(MemoryLayout<Float>.size * colors.count * 3)!
     defer {
@@ -576,7 +576,8 @@ public final class GradientBackgroundNode: ASDisplayNode {
                     let framesPerAnyStep = maxFrame / stepCount
 
                     for frameIndex in 0 ..< maxFrame {
-                        let t = curve.solve(at: CGFloat(frameIndex) / CGFloat(maxFrame - 1))
+                        // Spring curves overshoot past 1.0; the step/frame bookkeeping below assumes 0.0 ... 1.0.
+                        let t = max(0.0, min(1.0, curve.solve(at: CGFloat(frameIndex) / CGFloat(maxFrame - 1))))
                         let globalStep = Int(t * CGFloat(maxFrame))
                         let stepIndex = min(stepCount - 1, globalStep / framesPerAnyStep)
 

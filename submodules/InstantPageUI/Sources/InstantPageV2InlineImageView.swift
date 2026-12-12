@@ -1,4 +1,5 @@
 import Foundation
+import NagramSensitiveMedia // MARK: NAGRAM
 import UIKit
 import AsyncDisplayKit
 import Display
@@ -21,6 +22,8 @@ import MediaResources
 /// continues to route taps to the URL handler.
 final class InstantPageV2InlineImageView: UIView {
     let fileId: Int64
+    private let sensitiveMedia = NagramSensitiveMediaLayerBinding() // MARK: NAGRAM
+    private let sensitiveVideoPoster = NagramSensitiveMediaVideoPoster() // MARK: NAGRAM
     private let imageNode: TransformImageNode
     private let media: EngineMedia
     private let theme: InstantPageTheme
@@ -42,6 +45,8 @@ final class InstantPageV2InlineImageView: UIView {
          frame: CGRect,
          context: AccountContext,
          userLocation: MediaResourceUserLocation,
+         sensitiveMediaPeerId: EnginePeer.Id?, // MARK: NAGRAM
+         allowsSensitiveMediaDiskCache: Bool, // MARK: NAGRAM
          theme: InstantPageTheme,
          captureProtected: Bool) {
         self.media = media
@@ -57,6 +62,17 @@ final class InstantPageV2InlineImageView: UIView {
         self.isUserInteractionEnabled = false
         self.addSubview(self.imageNode.view)
 
+        // MARK: NAGRAM — Match the still file thumbnail or full photo rendered below.
+        let display: NagramSensitiveMediaDisplay
+        let isThumbnail: Bool
+        if case let .file(file) = media {
+            isThumbnail = !file.mimeType.hasPrefix("image/")
+            display = isThumbnail ? .videoPoster(self.sensitiveVideoPoster) : .photo(width: 1280)
+        } else {
+            isThumbnail = true
+            display = .photo(width: 1280)
+        }
+        self.sensitiveMedia.update(context: context, peerId: sensitiveMediaPeerId, media: media, host: self.imageNode.layer, isThumbnail: isThumbnail, display: display, allowsPersistentCache: allowsSensitiveMediaDiskCache)
         self.bindSignal(webpage: webpage, context: context, userLocation: userLocation)
         self.applyLayout(size: frame.size)
     }
@@ -99,10 +115,14 @@ final class InstantPageV2InlineImageView: UIView {
                                                               fileReference: fileReference,
                                                               fetched: true))
             } else {
-                // Video / animated file: render a single still frame. No play overlay.
-                self.imageNode.setSignal(chatMessageVideo(postbox: context.account.postbox,
-                                                          userLocation: userLocation,
-                                                          videoReference: fileReference))
+                // Video / animated file: render a single still frame. No play overlay. `autoFetchFullSizeThumbnail`
+                // as in InstantPageImageNode: without it a file that has a stripped `immediateThumbnailData` never
+                // fetches its preview representation and stays blurred.
+                self.imageNode.setSignal(mediaGridMessageVideo(postbox: context.account.postbox,
+                                                               userLocation: userLocation,
+                                                               videoReference: fileReference,
+                                                               autoFetchFullSizeThumbnail: true,
+                                                               generatedFrameChanged: self.sensitiveVideoPoster.observe(file))) // MARK: NAGRAM
             }
         default:
             // RichText.image's MediaId resolves to .image or .file in practice; other
@@ -114,6 +134,7 @@ final class InstantPageV2InlineImageView: UIView {
     private func applyLayout(size: CGSize) {
         guard size.width > 0, size.height > 0 else { return }
         self.imageNode.frame = CGRect(origin: .zero, size: size)
+        self.sensitiveMedia.layout(in: self.imageNode.bounds) // MARK: NAGRAM
 
         let intrinsic: CGSize
         switch self.media {

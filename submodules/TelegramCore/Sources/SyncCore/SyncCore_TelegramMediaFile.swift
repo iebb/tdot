@@ -665,7 +665,7 @@ public final class TelegramMediaFile: Media, Equatable, Codable {
         
         public init(_ wrapped: TelegramCore_TelegramMediaFile, _ _wrappedData: Data) {
             self._wrapped = wrapped
-            self._wrappedData = _wrappedData
+            self._wrappedData = wrapped.__buffer.ownedDataView(count: _wrappedData.count) ?? _wrappedData
             self._wrappedFile = nil
         }
         
@@ -1024,6 +1024,26 @@ public final class TelegramMediaFile: Media, Equatable, Codable {
         return false
     }
     
+    public var isDisplayablePass: Bool {
+        guard self.isPass else {
+            return false
+        }
+        if let size = self.size, size > 1 * 1024 * 1024 {
+            return false
+        }
+        return true
+    }
+    
+    public var isPass: Bool {
+        if self.mimeType == "application/vnd.apple.pkpass" {
+            return true
+        }
+        if let fileName = self.fileName, fileName.lowercased().hasSuffix(".pkpass") {
+            return true
+        }
+        return false
+    }
+    
     public var isVideo: Bool {
         for attribute in self.attributes {
             if case .Video = attribute {
@@ -1339,6 +1359,47 @@ public final class TelegramMediaFile: Media, Equatable, Codable {
 
 public func ==(lhs: TelegramMediaFile, rhs: TelegramMediaFile) -> Bool {
     return lhs.isEqual(to: rhs)
+}
+
+private let loggedMalformedSerializedFileSourcesLock = NSLock()
+private var loggedMalformedSerializedFileSources = Set<String>()
+
+public extension TelegramMediaFile.Accessor {
+    /// A file serialized into a stored record. `FlatBuffers_getRoot` does not verify in release builds, so a malformed
+    /// stored file sent every reader into wild reads, on every launch, until the record was replaced (#273: a featured
+    /// emoji pack's item crashed every chat opening). Stored files are verified here instead (about 1 µs for a sticker);
+    /// nil means the bytes are malformed, which is logged once per `source`.
+    init?(verifying byteBuffer: inout ByteBuffer, data: Data, source: @autoclosure () -> String) {
+        let object: TelegramCore_TelegramMediaFile
+        do {
+            object = try getCheckedRoot(byteBuffer: &byteBuffer)
+        } catch let error {
+            let source = source()
+            loggedMalformedSerializedFileSourcesLock.lock()
+            let isFirst = loggedMalformedSerializedFileSources.insert(source).inserted
+            loggedMalformedSerializedFileSourcesLock.unlock()
+            if isFirst {
+                Logger.shared.log("TelegramMediaFile", "malformed serialized file in \(source), \(data.count) bytes: \(error)")
+            }
+            return nil
+        }
+        self.init(object, data)
+    }
+}
+
+extension KeyedDecodingContainer {
+    /// The stored serialized file at `key`, verified by `TelegramMediaFile.Accessor(verifying:)`: malformed bytes fail
+    /// the record's decoding instead of crashing its readers.
+    func decodeSerializedMediaFileIfPresent(forKey key: Key, in owner: String) throws -> TelegramMediaFile.Accessor? {
+        guard let data = try self.decodeIfPresent(Data.self, forKey: key) else {
+            return nil
+        }
+        var byteBuffer = ByteBuffer(data: data)
+        guard let file = TelegramMediaFile.Accessor(verifying: &byteBuffer, data: data, source: "\(owner).\(key.stringValue)") else {
+            throw DecodingError.dataCorruptedError(forKey: key, in: self, debugDescription: "Malformed serialized TelegramMediaFile")
+        }
+        return file
+    }
 }
 
 public extension TelegramMediaFile.Accessor {

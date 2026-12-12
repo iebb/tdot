@@ -1,16 +1,23 @@
 import Foundation
 import UIKit
 import Display
+import NagramSettings // MARK: NAGRAM
 
 public final class GlassHighlightGestureRecognizer: UIGestureRecognizer, UIGestureRecognizerDelegate {
     public weak var highlightContainerView: UIView?
     
     private var touchEffect: TouchEffect?
     private var initialTouchLocation: CGPoint?
+    private var nagramSettingsObserver: NSObjectProtocol? // MARK: NAGRAM
     weak var touchEffectView: UIView?
     var parameters = TouchEffect.Parameters() {
         didSet {
             self.touchEffect?.setParameters(self.parameters, animated: false)
+        }
+    }
+    public var pressedScale: CGFloat? {
+        didSet {
+            self.parameters.pressedScale = self.pressedScale
         }
     }
     
@@ -22,6 +29,24 @@ public final class GlassHighlightGestureRecognizer: UIGestureRecognizer, UIGestu
         self.delaysTouchesBegan = false
         self.delaysTouchesEnded = false
         self.requiresExclusiveTouchType = false
+
+        // MARK: NAGRAM
+        self.nagramSettingsObserver = NotificationCenter.default.addObserver(
+            forName: glassOverlayTransparencySettingsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, !NagramSettings.shared.controlHighlightEnabled else {
+                return
+            }
+            self.reset()
+        }
+    }
+
+    deinit {
+        if let nagramSettingsObserver = self.nagramSettingsObserver {
+            NotificationCenter.default.removeObserver(nagramSettingsObserver)
+        }
     }
     
     override public func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -46,6 +71,10 @@ public final class GlassHighlightGestureRecognizer: UIGestureRecognizer, UIGestu
     }
     
     override public func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        // MARK: NAGRAM
+        guard NagramSettings.shared.controlHighlightEnabled else {
+            return
+        }
         if let view = self.touchEffectView ?? self.view, let touch = touches.first {
             let touchLocation = touch.location(in: view)
             let touchEffect = TouchEffect(view: view, highlightContainerView: self.highlightContainerView)
@@ -123,6 +152,7 @@ final class TouchEffect {
             initialVelocity: 0.0
         )
         var pressedSizeIncrease: CGFloat = 20.0
+        var pressedScale: CGFloat?
     }
 
     private weak var view: UIView?
@@ -191,7 +221,10 @@ final class TouchEffect {
 
         let baseScaleX: CGFloat
         let baseScaleY: CGFloat
-        if state.isTracking {
+        if state.isTracking, let pressedScale = self.parameters.pressedScale {
+            baseScaleX = pressedScale
+            baseScaleY = pressedScale
+        } else if state.isTracking {
             if viewWidth < viewHeight {
                 baseScaleY = 1.0 + self.parameters.pressedSizeIncrease / viewHeight
                 baseScaleX = baseScaleY

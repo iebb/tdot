@@ -133,7 +133,7 @@ func iconForSession(_ session: RecentAccountSession) -> (UIImage?, UIColor?, Str
         return (UIImage(bundleImageName: "Settings/Devices/Vivaldi"), UIColor(rgb: 0xff3c30), nil, nil)
     }
     if device.contains("safari") {
-        return (PresentationResourcesDevices.safari, UIColor(rgb: 0x0079ff), "device_safari", ["Com 2.Com 2.Заливка 1"])
+        return (PresentationResourcesDevices.safari, UIColor(rgb: 0x0a84ff), "device_safari", ["Com 2.Com 2.Заливка 1"])
     }
     if device.contains("firefox") {
         return (UIImage(bundleImageName: "Settings/Devices/Firefox"), UIColor(rgb: 0xff9500), "device_firefox", nil)
@@ -142,19 +142,14 @@ func iconForSession(_ session: RecentAccountSession) -> (UIImage?, UIColor?, Str
         return (UIImage(bundleImageName: "Settings/Devices/Opera"), UIColor(rgb: 0xff3c30), nil, nil)
     }
     if platform.contains("android") {
-        return (PresentationResourcesDevices.android, UIColor(rgb: 0x35c759), "device_android", ["Eye L.Eye L.Заливка 1", "Eye R.Eye R.Заливка 1"])
+        let icon = androidDeviceIcon(deviceModel: device)
+        return (icon.image, icon.sheetBackgroundColor, icon.animationName, nil)
     }
-    if device.contains("iphone") {
-        return (PresentationResourcesDevices.iPhone, UIColor(rgb: 0x0079ff), "device_iphone", ["apple.apple.Заливка 1"])
-    }
-    if device.contains("ipad") {
-        return (PresentationResourcesDevices.iPad, UIColor(rgb: 0x0079ff), "device_ipad", ["apple.apple.Заливка 1"])
-    }
-    if (platform.contains("macos") || systemVersion.contains("macos")) && device.contains("mac") {
-        return (PresentationResourcesDevices.macbook, UIColor(rgb: 0x0079ff), "device_mac", nil)
+    if let icon = appleDeviceIcon(deviceModel: device, platform: platform, systemVersion: systemVersion) {
+        return (icon.image, icon.sheetBackgroundColor, icon.animationName, nil)
     }
     if platform.contains("ios") || platform.contains("macos") || systemVersion.contains("macos") {
-        return (PresentationResourcesDevices.iOS, UIColor(rgb: 0x0079ff), nil, nil)
+        return (PresentationResourcesDevices.iOS, UIColor(rgb: 0x0a84ff), nil, nil)
     }
     if platform.contains("ubuntu") || systemVersion.contains("ubuntu") {
         return (PresentationResourcesDevices.ubuntu, UIColor(rgb: 0xff9500), "device_ubuntu", ["Ellipse 25.Ellipse 24.Обводка 1", "Ellipse 24.Ellipse 24.Обводка 1", "Union.Union.Заливка 1"])
@@ -163,7 +158,7 @@ func iconForSession(_ session: RecentAccountSession) -> (UIImage?, UIColor?, Str
         return (PresentationResourcesDevices.linux, UIColor(rgb: 0x8e8e93), "device_linux", nil)
     }
     if platform.contains("windows") || systemVersion.contains("windows") {
-        return (PresentationResourcesDevices.windows, UIColor(rgb: 0x0079ff), "device_windows", ["Union.Union.Заливка 1"])
+        return (PresentationResourcesDevices.windows, UIColor(rgb: 0x0a84ff), "device_windows", ["Union.Union.Заливка 1"])
     }
     return (UIImage(bundleImageName: "Settings/Devices/Generic"), UIColor(rgb: 0x8e8e93), nil, nil)
 }
@@ -287,7 +282,7 @@ class ItemListRecentSessionItemNode: ItemListRevealOptionsItemNode {
             
             let peerRevealOptions: [ItemListRevealOption]
             if item.editable && item.enabled {
-                peerRevealOptions = [ItemListRevealOption(key: 0, title: item.presentationData.strings.AuthSessions_Terminate, icon: .none, color: item.presentationData.theme.list.itemDisclosureActions.destructive.fillColor, iconColor: item.presentationData.theme.list.itemDisclosureActions.destructive.foregroundColor, textColor: item.presentationData.theme.list.itemSecondaryTextColor)]
+                peerRevealOptions = [ItemListRevealOption(key: 0, title: item.presentationData.strings.AuthSessions_Terminate, icon: .none, color: item.presentationData.theme.list.itemDisclosureActions.destructive.fillColor, iconColor: item.presentationData.theme.list.itemDisclosureActions.destructive.foregroundColor, textColor: item.presentationData.theme.list.itemSecondaryTextColor, isDestructive: true)]
             } else {
                 peerRevealOptions = []
             }
@@ -375,21 +370,27 @@ class ItemListRecentSessionItemNode: ItemListRevealOptionsItemNode {
                     
                     var value = ""
                     if let string = appAttributedString?.string {
-                        value += string
+                        // "Telegram Widgets " (an empty version) must not read with a stray space before the comma.
+                        value += string.trimmingCharacters(in: .whitespaces)
                     }
                     if let string = locationAttributedString?.string {
                         if !value.isEmpty {
-                            value += "\n"
+                            value += ", "
                         }
                         value += string
                     }
                     strongSelf.activateArea.accessibilityValue = value
                     
-                    if item.enabled {
-                        strongSelf.activateArea.accessibilityTraits = []
-                    } else {
-                        strongSelf.activateArea.accessibilityTraits = .notEnabled
+                    var accessibilityTraits: UIAccessibilityTraits = []
+                    if item.action != nil {
+                        accessibilityTraits.insert(.button)
                     }
+                    if !item.enabled {
+                        accessibilityTraits.insert(.notEnabled)
+                    }
+                    strongSelf.activateArea.accessibilityTraits = accessibilityTraits
+                    let accessibilityCustomActions = strongSelf.revealOptionsAccessibilityCustomActions(peerRevealOptions)
+                    strongSelf.activateArea.view.accessibilityCustomActions = accessibilityCustomActions.isEmpty ? nil : accessibilityCustomActions
                     
                     if let updatedIcon = updatedIcon {
                         strongSelf.iconNode.image = updatedIcon
@@ -506,7 +507,7 @@ class ItemListRecentSessionItemNode: ItemListRevealOptionsItemNode {
                     
                     strongSelf.backgroundNode.frame = CGRect(origin: CGPoint(x: 0.0, y: -min(insets.top, separatorHeight)), size: CGSize(width: params.width, height: contentSize.height + min(insets.top, separatorHeight) + min(insets.bottom, separatorHeight)))
                     strongSelf.containerNode.frame = CGRect(origin: CGPoint(), size: strongSelf.backgroundNode.frame.size)
-                    strongSelf.maskNode.frame = strongSelf.backgroundNode.frame.insetBy(dx: params.leftInset, dy: 0.0)
+                    strongSelf.maskNode.frame = strongSelf.backgroundNode.frame.inset(by: UIEdgeInsets(top: 0.0, left: params.leftInset, bottom: 0.0, right: params.rightInset))
                     transition.updateFrame(node: strongSelf.topStripeNode, frame: CGRect(origin: CGPoint(x: 0.0, y: -min(insets.top, separatorHeight)), size: CGSize(width: layoutSize.width, height: separatorHeight)))
                     transition.updateFrame(node: strongSelf.bottomStripeNode, frame: CGRect(origin: CGPoint(x: bottomStripeInset, y: contentSize.height + bottomStripeOffset), size: CGSize(width: layoutSize.width - bottomStripeInset - params.rightInset - separatorRightInset, height: separatorHeight)))
                     
@@ -515,7 +516,7 @@ class ItemListRecentSessionItemNode: ItemListRevealOptionsItemNode {
                     transition.updateFrame(node: strongSelf.appNode, frame: CGRect(origin: CGPoint(x: leftInset + revealOffset + editingOffset, y: strongSelf.titleNode.frame.maxY + titleSpacing), size: appLayout.size))
                     transition.updateFrame(node: strongSelf.locationNode, frame: CGRect(origin: CGPoint(x: leftInset + revealOffset + editingOffset, y: strongSelf.appNode.frame.maxY + textSpacing), size: locationLayout.size))
                     
-                    strongSelf.updateRevealOptionsHighlightedBackgroundFrame(strongSelf.highlightedBackgroundNode, frame: CGRect(origin: CGPoint(x: 0.0, y: 0.0), size: CGSize(width: params.width, height: contentSize.height + min(insets.top, separatorHeight) + min(insets.bottom, separatorHeight))), transition: transition)
+                    strongSelf.updateRevealOptionsHighlightedBackgroundFrame(strongSelf.highlightedBackgroundNode, frame: CGRect(origin: CGPoint(x: 0.0, y: 0.0), size: CGSize(width: params.width, height: contentSize.height + min(insets.top, separatorHeight) + min(insets.bottom, separatorHeight))), transition: transition, aboveNodes: [strongSelf.bottomStripeNode, strongSelf.topStripeNode, strongSelf.backgroundNode])
                     
                     strongSelf.updateLayout(size: layout.contentSize, leftInset: params.leftInset, rightInset: params.rightInset)
                     
@@ -530,7 +531,7 @@ class ItemListRecentSessionItemNode: ItemListRevealOptionsItemNode {
         super.setHighlighted(highlighted, at: point, animated: animated)
         
         self.isHighlighted = highlighted && (self.layoutParams?.0.enabled ?? false)
-        self.updateRevealOptionsHighlightedBackgroundNode(self.highlightedBackgroundNode, isHighlighted: self.isHighlighted || self.isRevealOptionsActive, transition: (animated && !highlighted) ? .animated(duration: 0.3, curve: .easeInOut) : .immediate, aboveNodes: [self.bottomStripeNode, self.topStripeNode, self.backgroundNode])
+        self.updateRevealOptionsHighlightedBackgroundNode(self.highlightedBackgroundNode, isHighlighted: self.isHighlighted, transition: (animated && !highlighted) ? .animated(duration: 0.3, curve: .easeInOut) : .immediate, aboveNodes: [self.bottomStripeNode, self.topStripeNode, self.backgroundNode])
     }
     
     override func animateInsertion(_ currentTimestamp: Double, duration: Double, options: ListViewItemAnimationOptions) {
@@ -569,7 +570,7 @@ class ItemListRecentSessionItemNode: ItemListRevealOptionsItemNode {
     override func revealOptionsActiveStateUpdated(isActive: Bool, transition: ContainedViewLayoutTransition) {
         super.revealOptionsActiveStateUpdated(isActive: isActive, transition: transition)
 
-        self.updateRevealOptionsHighlightedBackgroundNode(self.highlightedBackgroundNode, isHighlighted: self.isHighlighted || self.isRevealOptionsActive, transition: transition, aboveNodes: [self.bottomStripeNode, self.topStripeNode, self.backgroundNode])
+        self.updateRevealOptionsHighlightedBackgroundNode(self.highlightedBackgroundNode, isHighlighted: self.isHighlighted, transition: transition, aboveNodes: [self.bottomStripeNode, self.topStripeNode, self.backgroundNode])
     }
     
     override func revealOptionsInteractivelyOpened() {

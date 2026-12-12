@@ -1,8 +1,6 @@
 import Foundation
-import LottieSettings
 import UIKit
 import AsyncDisplayKit
-import Postbox
 import SwiftSignalKit
 import Display
 import ComponentFlow
@@ -36,7 +34,12 @@ import RangeSet
 import GiftItemComponent
 import MediaResources
 import UIKitRuntimeUtils
+import ShimmerEffect
+import GlassBackgroundComponent
+import NagramSensitiveMedia // MARK: NAGRAM
 import NagramSettings // MARK: NAGRAM
+
+private let statusGlassTintColor = GlassBackgroundView.TintColor(kind: .custom(style: .default, color: UIColor(white: 0.0, alpha: 0.3)))
 
 private struct FetchControls {
     let fetch: (Bool) -> Void
@@ -226,7 +229,7 @@ private class ExtendedMediaOverlayNode: ASDisplayNode {
     }
     private let context: AccountContext
     
-    private let blurredImageNode: TransformImageNode
+    fileprivate let blurredImageNode: TransformImageNode // MARK: NAGRAM
     fileprivate let dustNode: MediaDustNode
     fileprivate let buttonNode: HighlightTrackingButtonNode
     private let highlightedBackgroundNode: ASDisplayNode
@@ -238,6 +241,7 @@ private class ExtendedMediaOverlayNode: ASDisplayNode {
     
     private var randomId: Int32?
     var isRevealed = false
+    var isOrdinarySpoiler = false // MARK: NAGRAM
     var tapped: () -> Void = {}
     
     init(context: AccountContext, hasImageOverlay: Bool, icon: Icon?, enableAnimations: Bool) {
@@ -313,11 +317,11 @@ private class ExtendedMediaOverlayNode: ASDisplayNode {
         self.maskLayer = maskLayer
     }
     
-    func reveal(animated: Bool = false) {
+    func reveal(animated: Bool = false, at point: CGPoint? = nil) { // MARK: NAGRAM
         self.isRevealed = true
         if animated {
             self.dustNode.revealOnTap = true
-            self.dustNode.tap(at: CGPoint(x: self.dustNode.bounds.width / 2.0, y: self.dustNode.bounds.height / 2.0))
+            self.dustNode.tap(at: point ?? CGPoint(x: self.dustNode.bounds.midX, y: self.dustNode.bounds.midY)) // MARK: NAGRAM
         } else {
             self.blurredImageNode.removeFromSupernode()
             self.dustNode.removeFromSupernode()
@@ -332,20 +336,18 @@ private class ExtendedMediaOverlayNode: ASDisplayNode {
         return result
     }
         
-    func update(size: CGSize, text: String, imageSignal: (Signal<(TransformImageArguments) -> DrawingContext?, NoError>, CGSize, CGSize, Int32)?, imageFrame: CGRect, corners: ImageCorners?) {
+    // MARK: NAGRAM — An album can change its size or tail without changing the blurred image signal.
+    func update(size: CGSize, text: String, imageSignal: (Signal<(TransformImageArguments) -> DrawingContext?, NoError>, Int32)?, imageFrame: CGRect, imageArguments: TransformImageArguments?) {
         let spacing: CGFloat = 2.0
         let padding: CGFloat = 10.0
         
-        if let (imageSignal, drawingSize, boundingSize, randomId) = imageSignal {
+        if let (imageSignal, randomId) = imageSignal, let imageArguments {
             if self.randomId != randomId {
                 self.randomId = randomId
                 self.blurredImageNode.setSignal(imageSignal, attemptSynchronously: true)
-                
-                let imageLayout = self.blurredImageNode.asyncLayout()
-                let arguments = TransformImageArguments(corners: corners ?? ImageCorners(), imageSize: drawingSize, boundingSize: boundingSize, intrinsicInsets: UIEdgeInsets(), resizeMode: .blurBackground, emptyColor: .clear, custom: nil)
-                let apply = imageLayout(arguments)
-                apply()
             }
+            let arguments = TransformImageArguments(corners: imageArguments.corners, imageSize: imageArguments.imageSize, boundingSize: imageArguments.boundingSize, intrinsicInsets: .zero, resizeMode: .blurBackground, emptyColor: .clear)
+            self.blurredImageNode.asyncLayout()(arguments)()
             
             self.blurredImageNode.isHidden = false
 
@@ -408,7 +410,7 @@ private class ExtendedMediaOverlayNode: ASDisplayNode {
         
         var leftOffset: CGFloat = 0.0
         var rightOffset: CGFloat = 0.0
-        let corners = corners ?? ImageCorners(radius: 16.0)
+        let corners = imageArguments?.corners ?? ImageCorners(radius: 16.0)
         if case .Tail = corners.bottomLeft {
             leftOffset = 4.0
         } else if case .Tail = corners.bottomRight {
@@ -423,11 +425,11 @@ private class ExtendedMediaOverlayNode: ASDisplayNode {
     }
 }
 
-private func selectStoryMedia(item: Stories.Item, preferredHighQuality: Bool) -> Media? {
+private func selectStoryMedia(item: Stories.Item, preferredHighQuality: Bool) -> EngineMedia? {
     if !preferredHighQuality, let alternativeMediaValue = item.alternativeMediaList.first {
-        return alternativeMediaValue
+        return EngineMedia(alternativeMediaValue)
     } else {
-        return item.media
+        return item.media.flatMap(EngineMedia.init)
     }
 }
 
@@ -435,8 +437,10 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
     private let pinchContainerNode: PinchSourceContainerNode
     private let imageNode: TransformImageNode
     private var currentImageArguments: TransformImageArguments?
+    /// Over a forwarded story's media area while the story is being fetched (the area already has its final size).
+    private var storySkeletonNode: ShimmerEffectNode?
     private var currentHighQualityImageSignal: (Signal<(TransformImageArguments) -> DrawingContext?, NoError>, CGSize)?
-    private var currentBlurredImageSignal: (Signal<(TransformImageArguments) -> DrawingContext?, NoError>, CGSize, CGSize, Int32)?
+    private var currentBlurredImageSignal: (Signal<(TransformImageArguments) -> DrawingContext?, NoError>, Int32)? // MARK: NAGRAM
     private var highQualityImageNode: TransformImageNode?
 
     private var videoNode: UniversalVideoNode?
@@ -461,22 +465,37 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
     private var extendedMediaOverlayNode: ExtendedMediaOverlayNode?
         
     private var context: AccountContext?
-    private var message: Message?
+    private var message: EngineMessage?
     private var attributes: ChatMessageEntryAttributes?
-    private var media: Media?
+    private var media: EngineMedia?
     private var mediaIndex: Int?
     private var themeAndStrings: (PresentationTheme, PresentationStrings, String, Bool)?
+    // Bubble mode off: the play/download control stands on live dark glass, which blurs the media behind it; the badge
+    // over media on the media glass image.
+    private var isBubblelessGlassPlates = false
+    private var statusGlassView: GlassBackgroundView?
     private var sizeCalculation: InteractiveMediaNodeSizeCalculation?
     private var wideLayout: Bool?
     private var automaticDownload: InteractiveMediaNodeAutodownloadMode?
     public var automaticPlayback: Bool?
     private var preferredStoryHighQuality: Bool = false
-    private var showSensitiveContent: Bool = false
+    // MARK: NAGRAM
+    private var concealSensitiveMedia = false
+    private var concealMediaSpoiler = false
+    private let sensitiveMedia = NagramSensitiveMediaBinding()
+    private let sensitiveVideoPlayback = NagramSensitiveVideoPlayback()
+    private let sensitiveVideoPoster = NagramSensitiveMediaVideoPoster()
+    private var imageUsesVideoPoster = false
+    private var canDisplayVideoFrames: Bool {
+        !self.sensitiveMedia.isCovered && (self.sensitiveVideoPlayback.allowsPlayback || self.sensitiveMedia.userRevealed)
+    }
+    private var sensitiveMediaSpoilerNode: ExtendedMediaOverlayNode?
+    private var mediaAllowsPinch = false
     
     private let statusDisposable = MetaDisposable()
     private let fetchControls = Atomic<FetchControls?>(value: nil)
-    private var fetchStatus: MediaResourceStatus?
-    private var actualFetchStatus: MediaResourceStatus?
+    private var fetchStatus: EngineMediaResourceStatus?
+    private var actualFetchStatus: EngineMediaResourceStatus?
     private let fetchDisposable = MetaDisposable()
     private let coverFetchDisposable = MetaDisposable()
     
@@ -510,9 +529,11 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
     private func updateVisibility() {
         let isPreview = self.themeAndStrings?.3 ?? false
         let visibility = self.visibility && self.internallyVisible && !isPreview
+        // MARK: NAGRAM — Downloads still follow the normal visibility policy while analysis is waiting for their bytes.
+        let playbackVisible = visibility && self.canDisplayVideoFrames
         
         if let videoNode = self.videoNode {
-            if visibility {
+            if playbackVisible {
                 if !videoNode.canAttachContent {
                     videoNode.canAttachContent = true
                     if videoNode.hasAttachedContext {
@@ -523,20 +544,33 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                 videoNode.canAttachContent = false
             }
         }
-        self.animatedStickerNode?.visibility = visibility
+        // MARK: NAGRAM — A paused video sticker may still draw its last decoded frame.
+        if let animatedStickerNode = self.animatedStickerNode {
+            if !self.canDisplayVideoFrames {
+                animatedStickerNode.isHidden = true
+                self.imageNode.isHidden = false
+            } else if animatedStickerNode.isHidden {
+                animatedStickerNode.isHidden = false
+                self.imageNode.isHidden = animatedStickerNode.isPlaying
+            }
+            animatedStickerNode.visibility = playbackVisible
+        }
         self.visibilityPromise.set(visibility)
     }
     
     public var activateLocalContent: (InteractiveMediaNodeActivateContent) -> Void = { _ in }
     public var activatePinch: ((PinchSourceContainerNode) -> Void)?
-    public var updateMessageReaction: ((Message, ChatControllerInteractionReaction, Bool, ContextExtractedContentContainingView?) -> Void)?
-    public var playMessageEffect: ((Message) -> Void)?
+    public var updateMessageReaction: ((EngineMessage, ChatControllerInteractionReaction, Bool, ContextExtractedContentContainingView?) -> Void)?
+    public var playMessageEffect: ((EngineMessage) -> Void)?
     public var activateAgeRestrictedMedia: (() -> Void)?
     public var requestInlineUpdate: (() -> Void)?
     
     private var hlsInlinePlaybackRange: Range<Int64>?
     private var appliedHlsInlinePlaybackRange: Range<Int64>?
     private var hlsInlinePlaybackRangeDisposable: Disposable?
+    // The video the inline gate's range belongs to; the range counts for no other.
+    private var hlsInlinePlaybackRangeFileId: Int64?
+    private var hlsInlinePlaybackRangeDelivered = false
     
     #if DEBUG && false
     private var testDeferHLSMedia: Bool = true
@@ -557,6 +591,15 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
         
         self.imageNode.displaysAsynchronously = false
         self.pinchContainerNode.contentNode.addSubnode(self.imageNode)
+        // MARK: NAGRAM
+        self.sensitiveMedia.coverageChanged = { [weak self] in
+            guard let self else { return }
+            if !self.sensitiveMedia.isCovered {
+                self.dismissSensitiveMediaSpoiler()
+            }
+            self.pinchContainerNode.isPinchGestureEnabled = self.mediaAllowsPinch && !self.sensitiveMedia.isCovered
+            self.updateVisibility()
+        }
         
         self.pinchContainerNode.activate = { [weak self] sourceNode in
             guard let strongSelf = self else {
@@ -652,6 +695,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
     }
     
     public func isAvailableForGalleryTransition() -> Bool {
+        guard self.canDisplayVideoFrames else { return false } // MARK: NAGRAM
         if let automaticPlayback = self.automaticPlayback, automaticPlayback, self.decoration != nil {
             return true
         } else {
@@ -671,14 +715,14 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
     
     private func progressPressed(canActivate: Bool) {
         if let _ = self.attributes?.updatingMedia {
-            if let message = self.message {
+            if let message = self.message?._asMessage() {
                 self.context?.account.pendingUpdateMessageManager.cancel(messageId: message.id)
             }
         } else if let fetchStatus = self.fetchStatus {
             var activateContent = false
             if let state = self.statusNode?.state, case .play = state {
                 activateContent = true
-            } else if let message = self.message, !message.flags.isSending && (self.automaticPlayback ?? false) {
+            } else if let message = self.message?._asMessage(), !message.flags.isSending && (self.automaticPlayback ?? false) {
                 activateContent = true
             }
             if canActivate, activateContent {
@@ -693,9 +737,9 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
             
             switch fetchStatus {
                 case .Fetching:
-                    if let context = self.context, let message = self.message, message.flags.isSending {
+                    if let context = self.context, let message = self.message?._asMessage(), message.flags.isSending {
                         let _ = context.engine.messages.deleteMessagesInteractively(messageIds: [message.id], type: .forEveryone).startStandalone()
-                    } else if let media = self.media, let context = self.context, let message = self.message {
+                    } else if let media = self.media?._asMedia(), let context = self.context, let message = self.message?._asMessage() {
                         if let media = media as? TelegramMediaFile {
                             messageMediaFileCancelInteractiveFetch(context: context, messageId: message.id, file: media)
                         } else if let media = media as? TelegramMediaImage, let resource = largestImageRepresentation(media.representations)?.resource {
@@ -737,12 +781,20 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
     }
     
     override public func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        let result = super.hitTest(point, with: event)
-        return result
+        // MARK: NAGRAM
+        if let cover = self.sensitiveMedia.cover, let result = cover.hitTest(self.view.convert(point, to: cover), with: event) {
+            if !self.dateAndStatusNode.isHidden, self.dateAndStatusNode.supernode != nil,
+               let dateControl = self.dateAndStatusNode.hitTest(self.view.convert(point, to: self.dateAndStatusNode.view), with: event) {
+                return dateControl
+            }
+            return result
+        }
+        return super.hitTest(point, with: event)
     }
     
     @objc private func imageTap(_ recognizer: UITapGestureRecognizer) {
         if case .ended = recognizer.state {
+            guard !self.sensitiveMedia.isCovered else { return } // MARK: NAGRAM
             let point = recognizer.location(in: self.imageNode.view)
             if let _ = self.attributes?.updatingMedia {
                 if let statusNode = self.statusNode, statusNode.frame.contains(point) {
@@ -751,44 +803,44 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
             } else if let fetchStatus = self.fetchStatus, case .Local = fetchStatus {
                 var videoContentMatch = true
                 if let content = self.videoContent as? NativeVideoContent, case let .message(stableId, mediaId) = content.nativeId {
-                    var media = self.media
+                    var media = self.media?._asMedia()
                     if let invoice = media as? TelegramMediaInvoice, let extendedMedia = invoice.extendedMedia, case let .full(fullMedia) = extendedMedia {
                         media = fullMedia
                     }
                     
-                    if let storyMedia = media as? TelegramMediaStory, let storyItem = self.message?.associatedStories[storyMedia.storyId]?.get(Stories.StoredItem.self) {
+                    if let storyMedia = media as? TelegramMediaStory, let storyItem = self.message?._asMessage().associatedStories[storyMedia.storyId]?.get(Stories.StoredItem.self) {
                         if case let .item(item) = storyItem, let _ = item.media {
-                            media = selectStoryMedia(item: item, preferredHighQuality: self.preferredStoryHighQuality)
+                            media = selectStoryMedia(item: item, preferredHighQuality: self.preferredStoryHighQuality)?._asMedia()
                         }
                     }
                     
-                    videoContentMatch = self.message?.stableId == stableId && media?.id == mediaId
+                    videoContentMatch = self.message?._asMessage().stableId == stableId && media?.id == mediaId
                 } else if let content = self.videoContent as? PlatformVideoContent, case let .message(_, stableId, mediaId) = content.nativeId {
-                    var media = self.media
+                    var media = self.media?._asMedia()
                     if let invoice = media as? TelegramMediaInvoice, let extendedMedia = invoice.extendedMedia, case let .full(fullMedia) = extendedMedia {
                         media = fullMedia
                     }
                     
-                    if let storyMedia = media as? TelegramMediaStory, let storyItem = self.message?.associatedStories[storyMedia.storyId]?.get(Stories.StoredItem.self) {
+                    if let storyMedia = media as? TelegramMediaStory, let storyItem = self.message?._asMessage().associatedStories[storyMedia.storyId]?.get(Stories.StoredItem.self) {
                         if case let .item(item) = storyItem, let _ = item.media {
-                            media = selectStoryMedia(item: item, preferredHighQuality: self.preferredStoryHighQuality)
+                            media = selectStoryMedia(item: item, preferredHighQuality: self.preferredStoryHighQuality)?._asMedia()
                         }
                     }
                     
-                    videoContentMatch = self.message?.stableId == stableId && media?.id == mediaId
+                    videoContentMatch = self.message?._asMessage().stableId == stableId && media?.id == mediaId
                 }
                 self.activateLocalContent((self.automaticPlayback ?? false) && videoContentMatch ? .automaticPlayback : .default)
             } else {
-                if let message = self.message, message.flags.isSending {
+                if let message = self.message?._asMessage(), message.flags.isSending {
                     if let statusNode = self.statusNode, statusNode.frame.contains(point) {
                         self.progressPressed(canActivate: true)
                     }
                 } else {
-                    if let invoice = self.media as? TelegramMediaInvoice, let _ = invoice.extendedMedia {
+                    if let invoice = self.media?._asMedia() as? TelegramMediaInvoice, let _ = invoice.extendedMedia {
                         self.activateLocalContent(.default)
-                    } else if let _ = self.media as? TelegramMediaPaidContent {
+                    } else if let _ = self.media?._asMedia() as? TelegramMediaPaidContent {
                         self.activateLocalContent(.default)
-                    } else if let storyMedia = media as? TelegramMediaStory, let storyItem = self.message?.associatedStories[storyMedia.storyId]?.get(Stories.StoredItem.self) {
+                    } else if let storyMedia = self.media?._asMedia() as? TelegramMediaStory, let storyItem = self.message?._asMessage().associatedStories[storyMedia.storyId]?.get(Stories.StoredItem.self) {
                         if case let .item(item) = storyItem, let _ = item.media {
                             self.activateLocalContent(.default)
                         }
@@ -860,9 +912,10 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
         return image
     }
     
-    public func asyncLayout() -> (_ context: AccountContext, _ presentationData: ChatPresentationData, _ dateTimeFormat: PresentationDateTimeFormat, _ message: Message, _ associatedData: ChatMessageItemAssociatedData,  _ attributes: ChatMessageEntryAttributes, _ media: Media, _ mediaIndex: Int?, _ dateAndStatus: ChatMessageDateAndStatus?, _ automaticDownload: InteractiveMediaNodeAutodownloadMode, _ peerType: MediaAutoDownloadPeerType, _ peerId: EnginePeer.Id?, _ sizeCalculation: InteractiveMediaNodeSizeCalculation, _ layoutConstants: ChatMessageItemLayoutConstants, _ contentMode: InteractiveMediaNodeContentMode, _ presentationContext: ChatPresentationContext) -> (CGSize, CGFloat, (CGSize, Bool, Bool, ImageCorners) -> (CGFloat, (CGFloat) -> (CGSize, (ListViewItemUpdateAnimation, Bool) -> Void))) {
-        let currentMessage = self.message
-        let currentMedia = self.media
+    public func asyncLayout() -> (_ context: AccountContext, _ presentationData: ChatPresentationData, _ dateTimeFormat: PresentationDateTimeFormat, _ message: EngineMessage, _ associatedData: ChatMessageItemAssociatedData,  _ attributes: ChatMessageEntryAttributes, _ media: EngineMedia, _ mediaIndex: Int?, _ dateAndStatus: ChatMessageDateAndStatus?, _ automaticDownload: InteractiveMediaNodeAutodownloadMode, _ peerType: MediaAutoDownloadPeerType, _ peerId: EnginePeer.Id?, _ sizeCalculation: InteractiveMediaNodeSizeCalculation, _ layoutConstants: ChatMessageItemLayoutConstants, _ contentMode: InteractiveMediaNodeContentMode, _ presentationContext: ChatPresentationContext) -> (CGSize, CGFloat, (CGSize, Bool, Bool, ImageCorners) -> (CGFloat, (CGFloat) -> (CGSize, (ListViewItemUpdateAnimation, Bool) -> Void))) {
+        let currentMessage = self.message?._asMessage()
+        let currentMedia = self.media?._asMedia()
+        let sensitiveVideoPoster = self.sensitiveVideoPoster // MARK: NAGRAM
         let imageLayout = self.imageNode.asyncLayoutWithAnimation()
         let statusLayout = self.dateAndStatusNode.asyncLayout()
         
@@ -875,14 +928,17 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
         let currentAutomaticPlayback = self.automaticPlayback
         
         let hlsInlinePlaybackRange = self.hlsInlinePlaybackRange
+        let hlsInlinePlaybackRangeFileId = self.hlsInlinePlaybackRangeFileId
         let appliedHlsInlinePlaybackRange = self.appliedHlsInlinePlaybackRange
         
         #if DEBUG && false
         let testDeferHLSMedia = self.testDeferHLSMedia
         #endif
         
-        return { [weak self] context, presentationData, dateTimeFormat, message, associatedData, attributes, media, mediaIndex, dateAndStatus, automaticDownload, peerType, peerId, sizeCalculation, layoutConstants, contentMode, presentationContext in
+        return { [weak self] context, presentationData, dateTimeFormat, engineMessage, associatedData, attributes, engineMedia, mediaIndex, dateAndStatus, automaticDownload, peerType, peerId, sizeCalculation, layoutConstants, contentMode, presentationContext in
             let _ = peerType
+            let message = engineMessage._asMessage()
+            let media = engineMedia._asMedia()
             
             #if DEBUG && false
             var media = media
@@ -945,7 +1001,10 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                 }
             }
             
-            let hasSpoiler = message.attributes.contains(where: { $0 is MediaSpoilerMessageAttribute })
+            // MARK: NAGRAM
+            let concealment = context.mediaConcealment(for: engineMessage)
+            let hasSpoiler = concealment.spoiler
+            let concealSensitiveMedia = !associatedData.showSensitiveContent && concealment.sensitive
             var isExtendedMediaPreview = false
             var isInlinePlayableVideo = false
             var isSticker = false
@@ -973,6 +1032,8 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                 }
             } else if let image = media as? TelegramMediaImage, let dimensions = largestImageRepresentation(image.representations)?.dimensions {
                 unboundSize = CGSize(width: max(10.0, floor(dimensions.cgSize.width * 0.5)), height: max(10.0, floor(dimensions.cgSize.height * 0.5)))
+            } else if let file = media as? TelegramMediaFile, file.isDisplayablePass {
+                unboundSize = chatMessagePassImageSize
             } else if let file = media as? TelegramMediaFile, var dimensions = file.dimensions {
                 if let thumbnail = file.previewRepresentations.first {
                     let dimensionsVertical = dimensions.width < dimensions.height
@@ -1055,6 +1116,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                         }
                         isExtendedMediaPreview = true
                     case let .full(media):
+                        isExtendedMediaPreview = presentationData.isPreview // MARK: NAGRAM — The paid preview also keeps its pinch guard.
                         if let image = media as? TelegramMediaImage, let dimensions = largestImageRepresentation(image.representations)?.dimensions {
                             unboundSize = CGSize(width: max(10.0, floor(dimensions.cgSize.width * 0.5)), height: max(10.0, floor(dimensions.cgSize.height * 0.5)))
                         } else if let file = media as? TelegramMediaFile, var dimensions = file.dimensions {
@@ -1217,9 +1279,10 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                             drawingSize = nativeSize.aspectFilled(boundingSize)
                     }
                     
+                    var imageUsesVideoPoster = false // MARK: NAGRAM
                     var updateImageSignal: ((Bool, Bool) -> Signal<(TransformImageArguments) -> DrawingContext?, NoError>)?
                     var updateBlurredImageSignal: ((Bool, Bool) -> Signal<(TransformImageArguments) -> DrawingContext?, NoError>)?
-                    var updatedStatusSignal: Signal<(MediaResourceStatus, MediaResourceStatus?), NoError>?
+                    var updatedStatusSignal: Signal<(EngineMediaResourceStatus, EngineMediaResourceStatus?), NoError>?
                     var updatedFetchControls: FetchControls?
                     
                     var mediaUpdated = false
@@ -1317,15 +1380,15 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                         if let extendedMedia {
                             switch extendedMedia {
                             case let .preview(_, immediateThumbnailData, _):
-                                let thumbnailMedia = TelegramMediaImage(imageId: MediaId(namespace: 0, id: 0), representations: [], immediateThumbnailData: immediateThumbnailData, reference: nil, partialReference: nil, flags: [])
+                                let thumbnailMedia = TelegramMediaImage(imageId: EngineMedia.Id(namespace: 0, id: 0), representations: [], immediateThumbnailData: immediateThumbnailData, reference: nil, partialReference: nil, flags: [])
                                 media = thumbnailMedia
                             case let .full(fullMedia):
                                 if presentationData.isPreview {
                                     if let image = fullMedia as? TelegramMediaImage {
-                                        let thumbnailMedia = TelegramMediaImage(imageId: MediaId(namespace: 0, id: 0), representations: [], immediateThumbnailData: image.immediateThumbnailData, reference: nil, partialReference: nil, flags: [])
+                                        let thumbnailMedia = TelegramMediaImage(imageId: EngineMedia.Id(namespace: 0, id: 0), representations: [], immediateThumbnailData: image.immediateThumbnailData, reference: nil, partialReference: nil, flags: [])
                                         media = thumbnailMedia
                                     } else if let video = fullMedia as? TelegramMediaFile {
-                                        let thumbnailMedia = TelegramMediaImage(imageId: MediaId(namespace: 0, id: 0), representations: [], immediateThumbnailData: video.immediateThumbnailData, reference: nil, partialReference: nil, flags: [])
+                                        let thumbnailMedia = TelegramMediaImage(imageId: EngineMedia.Id(namespace: 0, id: 0), representations: [], immediateThumbnailData: video.immediateThumbnailData, reference: nil, partialReference: nil, flags: [])
                                         media = thumbnailMedia
                                     }
                                 } else {
@@ -1345,7 +1408,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                 replaceAnimatedStickerNode = true
                             }
                             
-                            if let storyItem = message.associatedStories[story.storyId]?.get(Stories.StoredItem.self), case let .item(item) = storyItem, let media = selectStoryMedia(item: item, preferredHighQuality: associatedData.preferredStoryHighQuality) {
+                            if let storyItem = message.associatedStories[story.storyId]?.get(Stories.StoredItem.self), case let .item(item) = storyItem, let media = selectStoryMedia(item: item, preferredHighQuality: associatedData.preferredStoryHighQuality)?._asMedia() {
                                 if let image = media as? TelegramMediaImage {
                                     if hasCurrentVideoNode {
                                         replaceVideoNode = true
@@ -1379,6 +1442,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                         }
                                     })
                                 } else if var file = media as? TelegramMediaFile {
+                                    let posterFile = file // MARK: NAGRAM
                                     if isSecretMedia {
                                         updateImageSignal = { synchronousLoad, _ in
                                             return chatSecretMessageVideo(account: context.account, userLocation: .peer(message.id.peerId), videoReference: .message(message: MessageReference(message), media: file))
@@ -1395,8 +1459,11 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                             }
                                         } else {
                                             onlyFullSizeVideoThumbnail = isSendingUpdated
-                                            updateImageSignal = { synchronousLoad, _ in
-                                                return storyPreviewWithAddedReactions(context: context, storyItem: item, signal: mediaGridMessageVideo(postbox: context.account.postbox, userLocation: .peer(message.id.peerId), videoReference: .message(message: MessageReference(message), media: file), onlyFullSize: currentMedia?.id?.namespace == Namespaces.Media.LocalFile, autoFetchFullSizeThumbnail: true))
+                                            // MARK: NAGRAM
+                                            imageUsesVideoPoster = true
+                                            updateImageSignal = { synchronousLoad, highQuality in
+                                                let posterChanged = highQuality ? nil : sensitiveVideoPoster.observe(posterFile)
+                                                return storyPreviewWithAddedReactions(context: context, storyItem: item, signal: mediaGridMessageVideo(postbox: context.account.postbox, userLocation: .peer(message.id.peerId), videoReference: .message(message: MessageReference(message), media: file), onlyFullSize: currentMedia?.id?.namespace == Namespaces.Media.LocalFile, autoFetchFullSizeThumbnail: true, generatedFrameChanged: posterChanged))
                                             }
                                             updateBlurredImageSignal = { synchronousLoad, _ in
                                                 return chatSecretMessageVideo(account: context.account, userLocation: .peer(message.id.peerId), videoReference: .message(message: MessageReference(message), media: file), synchronousLoad: true)
@@ -1417,7 +1484,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                             if !useInlineHLS {
                                                 file = minimizedQualityFile.file.media
                                             }
-                                            if hlsInlinePlaybackRange == nil {
+                                            if hlsInlinePlaybackRange == nil || hlsInlinePlaybackRangeFileId != loadHLSRangeVideoFile?.fileId.id {
                                                 passFile = false
                                             }
                                         }
@@ -1466,7 +1533,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                     updatedFetchControls = FetchControls(fetch: { manual in
                                         if let strongSelf = self {
                                             if file.isAnimated {
-                                                strongSelf.fetchDisposable.set(fetchedMediaResource(mediaBox: context.account.postbox.mediaBox, userLocation: .peer(message.id.peerId), userContentType: MediaResourceUserContentType(file: file), reference: AnyMediaReference.message(message: MessageReference(message), media: file).resourceReference(file.resource), statsCategory: statsCategoryForFileWithAttributes(file.attributes)).startStrict())
+                                                strongSelf.fetchDisposable.set(context.engine.resources.fetch(reference: AnyMediaReference.message(message: MessageReference(message), media: file).resourceReference(file.resource), userLocation: .peer(message.id.peerId), userContentType: MediaResourceUserContentType(file: file), statsCategory: statsCategoryForFileWithAttributes(file.attributes)).startStrict())
                                             } else {
                                                 strongSelf.fetchDisposable.set(messageMediaFileInteractiveFetched(context: context, message: message, file: file, userInitiated: manual, storeToDownloadsPeerId: storeToDownloadsPeerId).startStrict())
                                             }
@@ -1588,6 +1655,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                             }
                         }
                         if var file = effectiveFile {
+                            let posterFile = file // MARK: NAGRAM
                             var uploading = false
                             if file.resource is VideoLibraryMediaResource {
                                 uploading = true
@@ -1601,7 +1669,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                     if !useInlineHLS {
                                         file = minimizedQualityFile.file.media
                                     }
-                                    if hlsInlinePlaybackRange == nil {
+                                    if hlsInlinePlaybackRange == nil || hlsInlinePlaybackRangeFileId != loadHLSRangeVideoFile?.fileId.id {
                                         passFile = false
                                     }
                                 }
@@ -1647,7 +1715,12 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                 }
                             }
                             
-                            if isSecretMedia {
+                            if file.isDisplayablePass {
+                                let language = presentationData.strings.baseLanguageCode
+                                updateImageSignal = { _, _ in
+                                    return chatMessagePassImage(account: context.account, fileReference: .message(message: MessageReference(message), media: file), language: language)
+                                }
+                            } else if isSecretMedia {
                                 updateImageSignal = { synchronousLoad, _ in
                                     return chatSecretMessageVideo(account: context.account, userLocation: .peer(message.id.peerId), videoReference: .message(message: MessageReference(message), media: file))
                                 }
@@ -1673,7 +1746,12 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                 } else {
                                     onlyFullSizeVideoThumbnail = isSendingUpdated
                                     let codecConfiguration = HLSCodecConfiguration(context: context)
-                                    updateImageSignal = { synchronousLoad, _ in
+                                    // When the chat preload below runs, the first frame comes from the quality it fetches.
+                                    let preferredHLSQualityFileId = automaticDownload != .none ? HLSVideoContent.minimizedHLSQuality(file: .message(message: MessageReference(message), media: file), codecConfiguration: codecConfiguration)?.file.media.fileId.id : nil
+                                    // MARK: NAGRAM
+                                    imageUsesVideoPoster = true
+                                    updateImageSignal = { synchronousLoad, highQuality in
+                                        let posterChanged = highQuality ? nil : sensitiveVideoPoster.observe(posterFile)
                                         let videoReference: FileMediaReference = .message(message: MessageReference(message), media: file)
                                         var hlsFiles: [(playlist: TelegramMediaFile, video: TelegramMediaFile)] = []
                                         if let qualitySet = HLSQualitySet(baseFile: videoReference, codecConfiguration: codecConfiguration) {
@@ -1683,7 +1761,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                                 }
                                             }
                                         }
-                                        return mediaGridMessageVideo(postbox: context.account.postbox, userLocation: .peer(message.id.peerId), videoReference: videoReference, hlsFiles: hlsFiles, onlyFullSize: currentMedia?.id?.namespace == Namespaces.Media.LocalFile, autoFetchFullSizeThumbnail: true)
+                                        return mediaGridMessageVideo(postbox: context.account.postbox, userLocation: .peer(message.id.peerId), videoReference: videoReference, hlsFiles: hlsFiles, onlyFullSize: currentMedia?.id?.namespace == Namespaces.Media.LocalFile, autoFetchFullSizeThumbnail: true, preferredHLSQualityFileId: preferredHLSQualityFileId, generatedFrameChanged: posterChanged)
                                     }
                                     updateBlurredImageSignal = { synchronousLoad, _ in
                                         return chatSecretMessageVideo(account: context.account, userLocation: .peer(message.id.peerId), videoReference: .message(message: MessageReference(message), media: file), synchronousLoad: true)
@@ -1695,9 +1773,10 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                 if let strongSelf = self {
                                     let disposableSet = DisposableSet()
                                     if file.isAnimated {
-                                        disposableSet.add(fetchedMediaResource(mediaBox: context.account.postbox.mediaBox, userLocation: .peer(message.id.peerId), userContentType: MediaResourceUserContentType(file: file), reference: AnyMediaReference.message(message: MessageReference(message), media: file).resourceReference(file.resource), statsCategory: statsCategoryForFileWithAttributes(file.attributes)).startStrict())
+                                        disposableSet.add(context.engine.resources.fetch(reference: AnyMediaReference.message(message: MessageReference(message), media: file).resourceReference(file.resource), userLocation: .peer(message.id.peerId), userContentType: MediaResourceUserContentType(file: file), statsCategory: statsCategoryForFileWithAttributes(file.attributes)).startStrict())
                                     } else if NativeVideoContent.isHLSVideo(file: file) {
-                                        strongSelf.fetchDisposable.set(nil)
+                                        // fetchDisposable holds the chat preload of the preload quality: keep it.
+                                        return
                                     } else {
                                         disposableSet.add(messageMediaFileInteractiveFetched(context: context, message: message, file: file, userInitiated: manual, storeToDownloadsPeerId: storeToDownloadsPeerId).startStrict())
                                     }
@@ -1738,7 +1817,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                             media = fullMedia
                         }
                         if let storyMedia = media as? TelegramMediaStory, let storyItem = message.associatedStories[storyMedia.storyId]?.get(Stories.StoredItem.self) {
-                            if case let .item(item) = storyItem, let mediaValue = selectStoryMedia(item: item, preferredHighQuality: associatedData.preferredStoryHighQuality) {
+                            if case let .item(item) = storyItem, let mediaValue = selectStoryMedia(item: item, preferredHighQuality: associatedData.preferredStoryHighQuality)?._asMedia() {
                                 media = mediaValue
                             }
                         }
@@ -1746,7 +1825,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                         if let image = media as? TelegramMediaImage {
                             if message.flags.isSending {
                                 updatedStatusSignal = combineLatest(chatMessagePhotoStatus(context: context, messageId: message.id, photoReference: .message(message: MessageReference(message), media: image)), context.account.pendingMessageManager.pendingMessageStatus(message.id) |> map { $0.0 })
-                                |> map { resourceStatus, pendingStatus -> (MediaResourceStatus, MediaResourceStatus?) in
+                                |> map { resourceStatus, pendingStatus -> (EngineMediaResourceStatus, EngineMediaResourceStatus?) in
                                     if let pendingStatus = pendingStatus {
                                         var progress: Float = pendingStatus.progress.progress
                                         if let id = media.id, let mediaProgress = pendingStatus.progress.mediaProgress[id] {
@@ -1760,7 +1839,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                 }
                             } else {
                                 updatedStatusSignal = chatMessagePhotoStatus(context: context, messageId: message.id, photoReference: .message(message: MessageReference(message), media: image), displayAtSize: nil)
-                                |> map { resourceStatus -> (MediaResourceStatus, MediaResourceStatus?) in
+                                |> map { resourceStatus -> (EngineMediaResourceStatus, EngineMediaResourceStatus?) in
                                     return (resourceStatus, nil)
                                 }
                             }
@@ -1769,7 +1848,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                 let postbox = context.account.postbox
                                 
                                 let playlistStatusSignal = context.engine.resources.status(resource: EngineMediaResource(minimizedQuality.playlist.media.resource))
-                                |> map { status -> MediaResourceStatus in
+                                |> map { status -> EngineMediaResourceStatus in
                                     switch status {
                                     case .Fetching, .Paused:
                                         return .Fetching(isActive: true, progress: 0.0)
@@ -1782,7 +1861,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                 |> distinctUntilChanged
                                 
                                 updatedStatusSignal = playlistStatusSignal
-                                |> mapToSignal { playlistStatus -> Signal<(MediaResourceStatus, MediaResourceStatus?), NoError> in
+                                |> mapToSignal { playlistStatus -> Signal<(EngineMediaResourceStatus, EngineMediaResourceStatus?), NoError> in
                                     switch playlistStatus {
                                     case .Fetching, .Paused:
                                         return .single((.Fetching(isActive: true, progress: 0.0), nil))
@@ -1793,7 +1872,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                     }
                                     
                                     return HLSVideoContent.minimizedHLSQualityPreloadData(postbox: postbox, file: .message(message: MessageReference(message), media: file), userLocation: .peer(message.id.peerId), prefixSeconds: 10, autofetchPlaylist: true, codecConfiguration: HLSCodecConfiguration(context: context))
-                                    |> mapToSignal { preloadData -> Signal<(MediaResourceStatus, MediaResourceStatus?), NoError> in
+                                    |> mapToSignal { preloadData -> Signal<(EngineMediaResourceStatus, EngineMediaResourceStatus?), NoError> in
                                         guard let preloadData else {
                                             return .single((.Local, nil))
                                         }
@@ -1807,9 +1886,9 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                             }
                                         }
                                         |> distinctUntilChanged
-                                        |> mapToSignal { isFetching -> Signal<(MediaResourceStatus, MediaResourceStatus?), NoError> in
+                                        |> mapToSignal { isFetching -> Signal<(EngineMediaResourceStatus, EngineMediaResourceStatus?), NoError> in
                                             return context.engine.resources.resourceRangesStatus(resource: EngineMediaResource(preloadData.0.media.resource))
-                                            |> map { status -> (MediaResourceStatus, MediaResourceStatus?) in
+                                            |> map { status -> (EngineMediaResourceStatus, EngineMediaResourceStatus?) in
                                                 let preloadRanges = RangeSet(preloadData.1)
                                                 let intersection = status.intersection(preloadRanges)
                                                 var totalLoaded: Int64 = 0
@@ -1830,7 +1909,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                 }
                             } else {
                                 updatedStatusSignal = combineLatest(messageMediaFileStatus(context: context, messageId: message.id, file: file, adjustForVideoThumbnail: true), context.account.pendingMessageManager.pendingMessageStatus(message.id) |> map { $0.0 })
-                                |> map { resourceStatus, pendingStatus -> (MediaResourceStatus, MediaResourceStatus?) in
+                                |> map { resourceStatus, pendingStatus -> (EngineMediaResourceStatus, EngineMediaResourceStatus?) in
                                     if let pendingStatus = pendingStatus {
                                         var progress: Float = pendingStatus.progress.progress
                                         if let id = media.id, let mediaProgress = pendingStatus.progress.mediaProgress[id] {
@@ -1847,7 +1926,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                             switch wallpaper.content {
                                 case let .file(file, _, _, _, _, _):
                                     updatedStatusSignal = messageMediaFileStatus(context: context, messageId: message.id, file: file)
-                                    |> map { resourceStatus -> (MediaResourceStatus, MediaResourceStatus?) in
+                                    |> map { resourceStatus -> (EngineMediaResourceStatus, EngineMediaResourceStatus?) in
                                         return (resourceStatus, nil)
                                     }
                                 case .themeSettings, .color, .gradient, .image, .emoticon:
@@ -1876,18 +1955,77 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                     
                     return (boundingSize, { [context] transition, synchronousLoads in
                         if let strongSelf = self {
+                            // MARK: NAGRAM
+                            var analysisMedia: EngineMedia?
+                            var analysisSurface: NagramSensitiveMediaSurface = .chat
+                            switch engineMedia {
+                            case .image, .file, .webFile:
+                                analysisMedia = engineMedia
+                                analysisSurface = engineMessage.sensitiveMediaSurface(forPreview: engineMedia)
+                            case let .story(story):
+                                analysisSurface = .story
+                                if let stored = message.associatedStories[story.storyId]?.get(Stories.StoredItem.self), case let .item(item) = stored {
+                                    analysisMedia = selectStoryMedia(item: item, preferredHighQuality: associatedData.preferredStoryHighQuality)
+                                }
+                            case let .invoice(invoice):
+                                if case let .full(media)? = invoice.extendedMedia {
+                                    analysisMedia = EngineMedia(media)
+                                }
+                            case let .paidContent(content):
+                                let index = mediaIndex ?? 0
+                                if content.extendedMedia.indices.contains(index), case let .full(media) = content.extendedMedia[index] {
+                                    analysisMedia = EngineMedia(media)
+                                }
+                            default:
+                                break
+                            }
+                            if updateImageSignal != nil {
+                                strongSelf.imageUsesVideoPoster = imageUsesVideoPoster
+                            }
+                            let isVideoPoster: Bool
+                            var analysisDisplay = NagramSensitiveMediaDisplay.photo(width: 1280)
+                            switch analysisMedia {
+                            case let .file(file)?:
+                                isVideoPoster = file.isVideo || file.mimeType.hasPrefix("video/")
+                                if isVideoPoster {
+                                    if case .story = engineMedia {
+                                        analysisDisplay = .smallest
+                                    } else if file.videoCover == nil || isSecretMedia {
+                                        analysisDisplay = .smallest
+                                    }
+                                }
+                            case let .image(image)?:
+                                isVideoPoster = image.video != nil || !image.videoRepresentations.isEmpty
+                            default:
+                                isVideoPoster = false
+                            }
+                            if strongSelf.message?.id != engineMessage.id || strongSelf.media != engineMedia {
+                                strongSelf.sensitiveMedia.reset()
+                            }
+                            let rendersMotion = automaticPlayback || updateVideoFile != nil || hasCurrentVideoNode || updateAnimatedStickerFile != nil || strongSelf.animatedStickerNode != nil
+                            let playableMedia = isVideoPoster && rendersMotion ? analysisMedia : nil
+                            strongSelf.sensitiveVideoPlayback.update(context: context, peerId: engineMessage.id.peerId, surface: analysisSurface, media: playableMedia, display: analysisDisplay, allowsPersistentCache: engineMessage.allowsSensitiveMediaDiskCache) { [weak strongSelf] in
+                                strongSelf?.updateVisibility()
+                            }
                             strongSelf.context = context
-                            strongSelf.message = message
+                            // MARK: NAGRAM — A revealed overlay belongs to one message and concealment mode.
+                            if strongSelf.message?.id != engineMessage.id || strongSelf.concealMediaSpoiler != hasSpoiler || strongSelf.concealSensitiveMedia != concealSensitiveMedia {
+                                strongSelf.extendedMediaOverlayNode?.removeFromSupernode()
+                                strongSelf.extendedMediaOverlayNode = nil
+                            }
+                            strongSelf.concealMediaSpoiler = hasSpoiler
+                            strongSelf.concealSensitiveMedia = concealSensitiveMedia
+                            strongSelf.message = engineMessage
                             strongSelf.attributes = attributes
-                            strongSelf.media = media
+                            strongSelf.media = engineMedia
                             strongSelf.mediaIndex = mediaIndex
                             strongSelf.wideLayout = wideLayout
                             strongSelf.themeAndStrings = (presentationData.theme.theme, presentationData.strings, dateTimeFormat.decimalSeparator, presentationData.isPreview)
+                            strongSelf.isBubblelessGlassPlates = !presentationData.chatBubbleCorners.bubbleMode
                             strongSelf.sizeCalculation = sizeCalculation
                             strongSelf.automaticPlayback = automaticPlayback
                             strongSelf.automaticDownload = automaticDownload
                             strongSelf.preferredStoryHighQuality = associatedData.preferredStoryHighQuality
-                            strongSelf.showSensitiveContent = associatedData.showSensitiveContent
                             
                             #if DEBUG && false
                             if strongSelf.testDeferHLSMedia && maybeRestoreHLSMedia && strongSelf.deferHLSMediaTimer == nil {
@@ -1922,6 +2060,35 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                             }
                             strongSelf.currentImageArguments = arguments
                             imageApply(transition)
+                            
+                            var storyIsLoading = false
+                            if let story = media as? TelegramMediaStory, message.associatedStories[story.storyId] == nil {
+                                storyIsLoading = context.account.viewTracker.pendingMessageReferences.hasLoadingReferences(messageId: message.id)
+                            }
+                            if storyIsLoading {
+                                let skeletonNode: ShimmerEffectNode
+                                if let current = strongSelf.storySkeletonNode {
+                                    skeletonNode = current
+                                } else {
+                                    skeletonNode = ShimmerEffectNode()
+                                    skeletonNode.isUserInteractionEnabled = false
+                                    strongSelf.storySkeletonNode = skeletonNode
+                                    strongSelf.pinchContainerNode.contentNode.addSubnode(skeletonNode)
+                                }
+                                let skeletonFrame = CGRect(origin: CGPoint(), size: imageFrame.size)
+                                let baseColor = message.effectivelyIncoming(context.account.peerId) ? presentationData.theme.theme.chat.message.incoming.mediaPlaceholderColor : presentationData.theme.theme.chat.message.outgoing.mediaPlaceholderColor
+                                // Reduce Motion: the sweep is the block's own colour, so nothing moves.
+                                let sweepColor = UIAccessibility.isReduceMotionEnabled ? baseColor : baseColor.mixedWith(.white, alpha: 0.25)
+                                skeletonNode.frame = skeletonFrame
+                                skeletonNode.update(backgroundColor: .clear, foregroundColor: baseColor, shimmeringColor: sweepColor, shapes: [.roundedRect(rect: skeletonFrame, cornerRadius: arguments.corners.topLeft.radius)], horizontal: true, size: skeletonFrame.size, mask: true)
+                                skeletonNode.updateAbsoluteRect(skeletonFrame, within: skeletonFrame.size)
+                            } else if let skeletonNode = strongSelf.storySkeletonNode {
+                                // The story landed (or will not): the skeleton fades off what is now drawn.
+                                strongSelf.storySkeletonNode = nil
+                                skeletonNode.layer.animateAlpha(from: 1.0, to: 0.0, duration: 0.2, removeOnCompletion: false, completion: { [weak skeletonNode] _ in
+                                    skeletonNode?.removeFromSupernode()
+                                })
+                            }
 
                             if let statusApply = statusApply {
                                 let dateAndStatusFrame = CGRect(origin: CGPoint(x: cleanImageFrame.width - layoutConstants.image.statusInsets.right - statusSize.width, y: cleanImageFrame.height - layoutConstants.image.statusInsets.bottom - statusSize.height), size: statusSize)
@@ -1955,6 +2122,9 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                 statusFrame.origin.x = floor(imageFrame.width / 2.0 - statusFrame.width / 2.0)
                                 statusFrame.origin.y = floor(imageFrame.height / 2.0 - statusFrame.height / 2.0)
                                 statusNode.frame = statusFrame
+                                if strongSelf.statusGlassView != nil {
+                                    strongSelf.updateStatusGlass(statusNode: statusNode)
+                                }
                             }
                             
                             var videoTimestamp: Int32?
@@ -2001,14 +2171,27 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                             fetchAutomatically: false,
                                             onlyFullSizeThumbnail: (onlyFullSizeVideoThumbnail ?? false),
                                             autoFetchFullSizeThumbnail: true,
-                                            codecConfiguration: HLSCodecConfiguration(context: context)
+                                            // The node made here is the one the gallery takes over: protect it as the
+                                            // gallery would.
+                                            captureProtected: associatedData.isCopyProtectionEnabled || message.isCopyProtected() || isExtendedMedia || message.paidContent != nil || message.containsSecretMedia || message.minAutoremoveOrClearTimeout == viewOnceTimeout,
+                                            codecConfiguration: HLSCodecConfiguration(context: context),
+                                            // These three reach only the base-file player used when no quality is
+                                            // playable.
+                                            continuePlayingWithoutSoundOnLostAudioSession: isInlinePlayableVideo,
+                                            placeholderColor: emptyColor,
+                                            storeAfterDownload: { [weak context] in
+                                                guard let context, let peerId else {
+                                                    return
+                                                }
+                                                let _ = storeDownloadedMedia(storeManager: context.downloadedMediaStoreManager, media: .message(message: MessageReference(message), media: updatedVideoFile), peerId: peerId).startStandalone()
+                                            }
                                         )
                                     } else {
                                         videoContent = NativeVideoContent(
                                             id: .message(message.stableId, updatedVideoFile.fileId),
                                             userLocation: .peer(message.id.peerId),
                                             fileReference: .message(message: MessageReference(message), media: updatedVideoFile),
-                                            limitedFileRange: hlsInlinePlaybackRange,
+                                            limitedFileRange: hlsInlinePlaybackRangeFileId == loadHLSRangeVideoFile?.fileId.id ? hlsInlinePlaybackRange : nil,
                                             streamVideo: streamVideo ? .conservative : .none,
                                             loopVideo: loopVideo,
                                             enableSound: false,
@@ -2046,7 +2229,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                             if owns {
                                                 videoNode.alpha = 1.0
                                                 videoNode.setBaseRate(1.0)
-                                                if let image = strongSelf.media as? TelegramMediaImage, let _ = image.video {
+                                                if let image = strongSelf.media?._asMedia() as? TelegramMediaImage, let _ = image.video {
                                                     videoNode.continuePlayingWithoutSound(actionAtEnd: .stop)
                                                 } else {
                                                     videoNode.continuePlayingWithoutSound()
@@ -2059,7 +2242,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                             return
                                         }
                                         
-                                        if let image = self.media as? TelegramMediaImage, let _ = image.video {
+                                        if let image = self.media?._asMedia() as? TelegramMediaImage, let _ = image.video {
                                             self.videoNode?.alpha = 0.0
                                             self.videoNode?.layer.allowsGroupOpacity = true
                                             self.videoNode?.layer.animateAlpha(from: 1.0, to: 0.0, duration: 0.3, completion: { _ in
@@ -2122,13 +2305,13 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                         allowSticker = true
                                     }
                                     
-                                    let animatedStickerNode = DefaultAnimatedStickerNodeImpl(lottieSettings: context.lottieRenderingSettings)
+                                    let animatedStickerNode = DefaultAnimatedStickerNodeImpl()
                                     animatedStickerNode.isUserInteractionEnabled = false
                                     animatedStickerNode.started = {
                                         guard let strongSelf = self else {
                                             return
                                         }
-                                        strongSelf.imageNode.isHidden = true
+                                        strongSelf.imageNode.isHidden = strongSelf.canDisplayVideoFrames // MARK: NAGRAM
                                     }
                                     strongSelf.animatedStickerNode = animatedStickerNode
                                     let dimensions = updatedAnimatedStickerFile.dimensions ?? PixelDimensions(width: 512, height: 512)
@@ -2137,12 +2320,19 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                         animatedStickerNode.setup(source: AnimatedStickerResourceSource(account: context.account, resource: updatedAnimatedStickerFile.resource, isVideo: updatedAnimatedStickerFile.isVideo), width: Int(fittedDimensions.width), height: Int(fittedDimensions.height), mode: .direct(cachePathPrefix: nil))
                                     }
                                     strongSelf.pinchContainerNode.contentNode.insertSubnode(animatedStickerNode, aboveSubnode: strongSelf.imageNode)
-                                    animatedStickerNode.visibility = strongSelf.visibility
+                                    // MARK: NAGRAM
+                                    animatedStickerNode.isHidden = !strongSelf.canDisplayVideoFrames
+                                    animatedStickerNode.visibility = strongSelf.visibility && strongSelf.canDisplayVideoFrames
                                 }
                             }
                             
-                            if message.attributes.contains(where: { $0 is MediaSpoilerMessageAttribute }), strongSelf.extendedMediaOverlayNode == nil {
-                                strongSelf.internallyVisible = false
+                            // MARK: NAGRAM
+                            if strongSelf.extendedMediaOverlayNode == nil {
+                                let visible = !hasSpoiler && !concealSensitiveMedia
+                                if strongSelf.internallyVisible != visible {
+                                    strongSelf.internallyVisible = visible
+                                    strongSelf.updateVisibility()
+                                }
                             }
                                                         
                             if let videoNode = strongSelf.videoNode {
@@ -2165,7 +2355,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                     transition.animator.updateFrame(layer: videoNode.layer, frame: CGRect(origin: CGPoint(), size: imageFrame.size), completion: nil)
                                 }
                                 
-                                if strongSelf.visibility && strongSelf.internallyVisible && !presentationData.isPreview {
+                                if strongSelf.visibility && strongSelf.internallyVisible && !presentationData.isPreview && strongSelf.canDisplayVideoFrames { // MARK: NAGRAM
                                     if !videoNode.canAttachContent {
                                         videoNode.canAttachContent = true
                                         if videoNode.hasAttachedContext {
@@ -2318,9 +2508,17 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                 giftView.view?.removeFromSuperview()
                             }
                             
+                            // MARK: NAGRAM — Do not carry a previous item's blur into reused nodes.
+                            if reloadMedia {
+                                strongSelf.currentBlurredImageSignal = nil
+                                strongSelf.currentHighQualityImageSignal = nil
+                            }
                             if let updateImageSignal = updateImageSignal {
                                 strongSelf.imageNode.captureProtected = ((associatedData.isCopyProtectionEnabled || message.isCopyProtected()) && !NagramSettings.shared.forceCopyEnabled) || isExtendedMedia // MARK: NAGRAM force-copy
-                                strongSelf.imageNode.setSignal(updateImageSignal(synchronousLoads, false), attemptSynchronously: synchronousLoads)
+                                // MARK: NAGRAM — The pinch overlay must show the same video frame whose result cleared the poster.
+                                let imageSignal = updateImageSignal(synchronousLoads, false)
+                                let displayedImage = strongSelf.imageUsesVideoPoster ? Promise(initializeOnFirstAccess: imageSignal).get() : imageSignal
+                                strongSelf.imageNode.setSignal(displayedImage, attemptSynchronously: synchronousLoads)
 
                                 var imageDimensions: CGSize?
                                 if let image = media as? TelegramMediaImage, let dimensions = largestImageRepresentation(image.representations)?.dimensions {
@@ -2334,10 +2532,11 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                 }
 
                                 if let imageDimensions = imageDimensions {
-                                    strongSelf.currentHighQualityImageSignal = (updateImageSignal(false, true), imageDimensions)
+                                    let pinchImage = strongSelf.imageUsesVideoPoster ? displayedImage : updateImageSignal(false, true) // MARK: NAGRAM
+                                    strongSelf.currentHighQualityImageSignal = (pinchImage, imageDimensions)
                                     
                                     if let updateBlurredImageSignal = updateBlurredImageSignal {
-                                        strongSelf.currentBlurredImageSignal = (updateBlurredImageSignal(false, true), drawingSize, boundingSize, Int32.random(in: 0..<Int32.max))
+                                        strongSelf.currentBlurredImageSignal = (updateBlurredImageSignal(false, true), Int32.random(in: 0..<Int32.max)) // MARK: NAGRAM
                                     }
                                 }
                             }
@@ -2386,7 +2585,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                 }))
                             }
                             
-                            if let image = strongSelf.media as? TelegramMediaImage, let _ = image.video {
+                            if let image = strongSelf.media?._asMedia() as? TelegramMediaImage, let _ = image.video {
                                 let livePhotoIconNode: ASImageNode
                                 if let current = strongSelf.livePhotoIconNode {
                                     livePhotoIconNode = current
@@ -2422,7 +2621,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                     media = fullMedia
                                 }
                                 if let storyMedia = media as? TelegramMediaStory, let storyItem = message.associatedStories[storyMedia.storyId]?.get(Stories.StoredItem.self) {
-                                    if case let .item(item) = storyItem, let mediaValue = selectStoryMedia(item: item, preferredHighQuality: associatedData.preferredStoryHighQuality) {
+                                    if case let .item(item) = storyItem, let mediaValue = selectStoryMedia(item: item, preferredHighQuality: associatedData.preferredStoryHighQuality)?._asMedia() {
                                         media = mediaValue
                                     }
                                 }
@@ -2435,11 +2634,8 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                         guard let fileAndRange else {
                                             return .complete()
                                         }
-                                        return freeMediaFileResourceInteractiveFetched(postbox: postbox, userLocation: .peer(message.id.peerId), fileReference: fileAndRange.0, resource: fileAndRange.0.media.resource, range: (fileAndRange.1, .default))
-                                        |> ignoreValues
-                                        |> `catch` { _ -> Signal<Never, NoError> in
-                                            return .complete()
-                                        }
+                                        // Fetched until the range is on disk: a failure is never terminal.
+                                        return fetchedResourceRangeUntilOnDisk(mediaBox: postbox.mediaBox, resource: fileAndRange.0.media.resource, range: fileAndRange.1, fetch: freeMediaFileResourceInteractiveFetched(postbox: postbox, userLocation: .peer(message.id.peerId), fileReference: fileAndRange.0, resource: fileAndRange.0.media.resource, range: (fileAndRange.1, .default)))
                                     }
                                     
                                     let visibilityAwareFetchSignal = strongSelf.visibilityPromise.get()
@@ -2499,12 +2695,44 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                             
                             strongSelf.updateStatus(animated: synchronousLoads)
 
-                            strongSelf.pinchContainerNode.isPinchGestureEnabled = !isSecretMedia && !isExtendedMediaPreview && !hasSpoiler
+                            // MARK: NAGRAM
+                            strongSelf.mediaAllowsPinch = !isSecretMedia && !isExtendedMediaPreview && !hasSpoiler && !concealSensitiveMedia
+                            strongSelf.pinchContainerNode.isPinchGestureEnabled = strongSelf.mediaAllowsPinch && !strongSelf.sensitiveMedia.isCovered
+                            let posterDisplay: NagramSensitiveMediaDisplay = strongSelf.imageUsesVideoPoster ? .videoPoster(sensitiveVideoPoster) : analysisDisplay
+                            strongSelf.sensitiveMedia.update(context: context, peerId: engineMessage.id.peerId, surface: analysisSurface, messageId: engineMessage.id, identity: engineMessage.id, media: analysisMedia, isThumbnail: isVideoPoster, display: posterDisplay, allowsPersistentCache: engineMessage.allowsSensitiveMediaDiskCache) { [weak strongSelf] cover in
+                                guard let strongSelf else { return }
+                                let host = strongSelf.pinchContainerNode.contentNode.view
+                                cover.frame = strongSelf.imageNode.frame
+                                cover.applyChatMask(to: cover, corners: videoCorners)
+                                // MARK: NAGRAM — A detection failure only displays a badge.
+                                if strongSelf.sensitiveMedia.isCovered {
+                                    strongSelf.displaySensitiveMediaSpoiler(cover: cover, context: context, corners: videoCorners, placeholderColor: emptyColor, isPreview: presentationData.isPreview)
+                                }
+                                host.addSubview(cover)
+                                if strongSelf.dateAndStatusNode.supernode === strongSelf.pinchContainerNode.contentNode {
+                                    host.bringSubviewToFront(strongSelf.dateAndStatusNode.view)
+                                }
+                            }
                             
                             strongSelf.appliedHlsInlinePlaybackRange = hlsInlinePlaybackRange
                             
                             if let loadHLSRangeVideoFile, NativeVideoContent.isHLSVideo(file: loadHLSRangeVideoFile) {
+                                let hlsFileId = loadHLSRangeVideoFile.fileId.id
+                                if strongSelf.hlsInlinePlaybackRangeFileId != hlsFileId {
+                                    // Another video (the message was edited): its own playlist gates it.
+                                    strongSelf.hlsInlinePlaybackRangeDisposable?.dispose()
+                                    strongSelf.hlsInlinePlaybackRangeDisposable = nil
+                                    strongSelf.hlsInlinePlaybackRange = nil
+                                    strongSelf.hlsInlinePlaybackRangeFileId = hlsFileId
+                                    strongSelf.hlsInlinePlaybackRangeDelivered = false
+                                }
                                 if strongSelf.hlsInlinePlaybackRangeDisposable == nil {
+                                    Queue.mainQueue().after(10.0, { [weak strongSelf] in
+                                        guard let strongSelf, strongSelf.hlsInlinePlaybackRangeFileId == hlsFileId, !strongSelf.hlsInlinePlaybackRangeDelivered else {
+                                            return
+                                        }
+                                        Logger.shared.log("HLSNative", "inline gate waiting for playlist file=\(hlsFileId)")
+                                    })
                                     strongSelf.hlsInlinePlaybackRangeDisposable = (HLSVideoContent.minimizedHLSQualityPreloadData(
                                         postbox: context.account.postbox,
                                         file: .message(message: MessageReference(message), media: loadHLSRangeVideoFile),
@@ -2522,7 +2750,9 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                                             hlsInlinePlaybackRange = preloadData.1
                                         } else {
                                             hlsInlinePlaybackRange = nil
+                                            Logger.shared.log("HLSNative", "inline gate: no playable range file=\(hlsFileId)")
                                         }
+                                        strongSelf.hlsInlinePlaybackRangeDelivered = true
                                         if strongSelf.hlsInlinePlaybackRange != hlsInlinePlaybackRange {
                                             strongSelf.hlsInlinePlaybackRange = hlsInlinePlaybackRange
                                             strongSelf.requestInlineUpdate?()
@@ -2552,8 +2782,102 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
         self.playerUpdateTimer = nil
     }
     
+    /// The dark glass under the control (live, tinted black 0.3), inside the control's own view so that it follows its
+    /// frame, its hiding and its removal; nil takes it away, dissolving it (`animated`) while the glyph scales out, as
+    /// live glass ignores its alpha.
+    private func updateStatusGlass(statusNode: RadialStatusNode?, animated: Bool = false) {
+        if let statusNode {
+            let glassView: GlassBackgroundView
+            if let current = self.statusGlassView {
+                glassView = current
+            } else {
+                glassView = GlassBackgroundView()
+                glassView.isUserInteractionEnabled = false
+                self.statusGlassView = glassView
+            }
+            if glassView.superview !== statusNode.view {
+                statusNode.view.insertSubview(glassView, at: 0)
+            }
+            let size = statusNode.bounds.size
+            glassView.frame = CGRect(origin: CGPoint(), size: size)
+            glassView.update(size: size, cornerRadius: size.height * 0.5, isDark: true, tintColor: statusGlassTintColor, transition: .immediate)
+        } else if let glassView = self.statusGlassView {
+            self.statusGlassView = nil
+            if animated {
+                let size = glassView.bounds.size
+                glassView.update(size: size, cornerRadius: size.height * 0.5, isDark: true, tintColor: statusGlassTintColor, isVisible: false, transition: .easeInOut(duration: 0.2))
+                Queue.mainQueue().after(0.2, { [weak glassView] in
+                    glassView?.removeFromSuperview()
+                })
+            } else {
+                glassView.removeFromSuperview()
+            }
+        }
+    }
+    
+    // MARK: NAGRAM
+    private func displaySensitiveMediaSpoiler(cover: NagramSensitiveMediaCover, context: AccountContext, corners: ImageCorners, placeholderColor: UIColor, isPreview: Bool) {
+        let spoiler: ExtendedMediaOverlayNode
+        if self.sensitiveMedia.state == .sensitive, let existing = self.extendedMediaOverlayNode, !existing.isRevealed, existing.blurredImageNode.supernode === existing {
+            self.sensitiveMediaSpoilerNode?.removeFromSupernode()
+            self.sensitiveMediaSpoilerNode = nil
+            spoiler = existing
+            if let foreground = self.animatedStickerNode?.view ?? self.videoNode?.view, let host = foreground.superview, host === existing.view.superview {
+                host.insertSubview(existing.view, aboveSubview: foreground)
+            }
+        } else if let imageSignal = self.currentBlurredImageSignal {
+            if let current = self.sensitiveMediaSpoilerNode {
+                spoiler = current
+            } else {
+                spoiler = ExtendedMediaOverlayNode(context: context, hasImageOverlay: true, icon: nil, enableAnimations: context.sharedContext.energyUsageSettings.fullTranslucency && !isPreview)
+                spoiler.isUserInteractionEnabled = false
+                self.pinchContainerNode.contentNode.addSubnode(spoiler)
+                self.sensitiveMediaSpoilerNode = spoiler
+            }
+            spoiler.frame = self.imageNode.frame
+            var imageArguments = self.currentImageArguments
+            imageArguments?.corners = corners
+            spoiler.update(size: spoiler.bounds.size, text: "", imageSignal: imageSignal, imageFrame: spoiler.bounds, imageArguments: imageArguments)
+        } else {
+            self.sensitiveMediaSpoilerNode?.removeFromSupernode()
+            self.sensitiveMediaSpoilerNode = nil
+            cover.usesHostSpoiler = false
+            return
+        }
+        // Keep the source concealed while the asynchronous blurred thumbnail arrives.
+        cover.applyChatMask(to: spoiler.blurredImageNode.view, corners: corners)
+        spoiler.blurredImageNode.backgroundColor = placeholderColor.withAlphaComponent(1.0)
+        cover.usesHostSpoiler = true
+    }
+
+    private func willRevealTelegramSpoiler() {
+        // An age-verification or gallery callback may reveal Telegram's mask independently.
+        if self.sensitiveMedia.isCovered && self.sensitiveMediaSpoilerNode == nil {
+            self.sensitiveMedia.cover?.usesHostSpoiler = false
+        }
+    }
+
+    private func dismissSensitiveMediaSpoiler() {
+        let approved = self.sensitiveMedia.state == .sensitive
+        let point = self.sensitiveMedia.cover?.revealPoint
+        if let spoiler = self.sensitiveMediaSpoilerNode {
+            self.sensitiveMediaSpoilerNode = nil
+            if approved {
+                spoiler.dustNode.revealed = { [weak spoiler] in spoiler?.removeFromSupernode() }
+                spoiler.reveal(animated: true, at: point)
+            } else {
+                spoiler.removeFromSupernode()
+            }
+        } else if approved, let existing = self.extendedMediaOverlayNode, existing.isOrdinarySpoiler, !existing.isRevealed {
+            // A single deliberate tap may reveal a regular Telegram spoiler as well.
+            // Telegram's age, paid and secret media keep their own activation paths.
+            self.internallyVisible = true
+            existing.reveal(animated: true, at: point)
+        }
+    }
+
     private func updateStatus(animated: Bool) {
-        guard let (theme, strings, decimalSeparator, isPreview) = self.themeAndStrings, let sizeCalculation = self.sizeCalculation, let message = self.message, let attributes = self.attributes, var automaticPlayback = self.automaticPlayback, let wideLayout = self.wideLayout else {
+        guard let (theme, strings, decimalSeparator, isPreview) = self.themeAndStrings, let sizeCalculation = self.sizeCalculation, let message = self.message?._asMessage(), let attributes = self.attributes, var automaticPlayback = self.automaticPlayback, let wideLayout = self.wideLayout else {
             return
         }
         
@@ -2607,7 +2931,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
         } else if let fetchStatus = self.fetchStatus {
             switch fetchStatus {
                 case .Local:
-                    if let file = media as? TelegramMediaFile, file.isVideo && !file.isVideoSticker {
+                    if let file = self.media?._asMedia() as? TelegramMediaFile, file.isVideo && !file.isVideoSticker {
                         progressRequired = true
                     } else if isSecretMedia {
                         progressRequired = true
@@ -2659,6 +2983,10 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                     statusNode?.removeFromSupernode()
                 })
                 self.statusNode = nil
+                // The glyph always scales out here (a photo done uploading or downloading): the glass dissolves with it.
+                if self.statusGlassView != nil {
+                    self.updateStatusGlass(statusNode: nil, animated: true)
+                }
             }
         }
         
@@ -2726,7 +3054,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                 active = true
             }
             
-            if let file = self.media as? TelegramMediaFile, file.isAnimated {
+            if let file = self.media?._asMedia() as? TelegramMediaFile, file.isAnimated {
                 muted = false
                 
                 if case .Fetching = fetchStatus, message.flags.isSending, file.resource is CloudDocumentMediaResource {
@@ -2761,7 +3089,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                         
             let formatting = DataSizeStringFormatting(strings: strings, decimalSeparator: decimalSeparator)
             
-            var media = self.media
+            var media = self.media?._asMedia()
             var extendedMedia: TelegramExtendedMedia?
             if let invoice = media as? TelegramMediaInvoice, let selectedMedia = invoice.extendedMedia {
                 extendedMedia = selectedMedia
@@ -2775,7 +3103,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                 media = fullMedia
             }
             if let storyMedia = media as? TelegramMediaStory, let storyItem = message.associatedStories[storyMedia.storyId]?.get(Stories.StoredItem.self) {
-                if case let .item(item) = storyItem, let mediaValue = selectStoryMedia(item: item, preferredHighQuality: self.preferredStoryHighQuality) {
+                if case let .item(item) = storyItem, let mediaValue = selectStoryMedia(item: item, preferredHighQuality: self.preferredStoryHighQuality)?._asMedia() {
                     media = mediaValue
                 }
             }
@@ -2938,7 +3266,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                     }
             }
         }
-        if isPreview, let file = media as? TelegramMediaFile {
+        if isPreview, let file = self.media?._asMedia() as? TelegramMediaFile {
             if let duration = file.duration, !file.isVideoSticker {
                 let durationString = file.isAnimated ? gifTitle : stringForDuration(Int32(duration), position: nil)
                 badgeContent = .mediaDownload(backgroundColor: messageTheme.mediaDateAndStatusFillColor, foregroundColor: messageTheme.mediaDateAndStatusTextColor, duration: durationString, size: nil, muted: false, active: false)
@@ -2975,10 +3303,17 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
             }
         }
         
-        if let image = media as? TelegramMediaImage, let _ = image.video {
+        if let image = self.media?._asMedia() as? TelegramMediaImage, let _ = image.video {
             badgeContent = nil
             if case .progress = state {   
             } else {
+                state = .none
+            }
+        }
+        
+        if let file = self.media?._asMedia() as? TelegramMediaFile, file.isDisplayablePass {
+            badgeContent = nil
+            if case .play = state {
                 state = .none
             }
         }
@@ -3010,6 +3345,14 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                 }
             })
             statusNode.backgroundNodeColor = backgroundColor
+            if self.isBubblelessGlassPlates && !isSecretMedia && state != .none && !removeStatusNode {
+                statusNode.backgroundNodeColor = .clear
+                self.updateStatusGlass(statusNode: statusNode)
+            } else if self.statusGlassView != nil {
+                self.updateStatusGlass(statusNode: nil, animated: animated && removeStatusNode)
+            }
+        } else if self.statusGlassView != nil {
+            self.updateStatusGlass(statusNode: nil)
         }
         if var badgeContent = badgeContent {
             if self.badgeNode == nil {
@@ -3047,6 +3390,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                     badgeContent = .text(inset: 0.0, backgroundColor: backgroundColor, foregroundColor: foregroundColor, text: NSAttributedString(string: duration), iconName: nil)
                 }
             }
+            self.badgeNode?.isGlass = self.isBubblelessGlassPlates
             self.badgeNode?.update(theme: theme, content: badgeContent, mediaDownloadState: mediaDownloadState, animated: animated)
         } else if let badgeNode = self.badgeNode {
             self.badgeNode = nil
@@ -3055,6 +3399,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
         
         var icon: ExtendedMediaOverlayNode.Icon?
         var displaySpoiler = false
+        var isOrdinarySpoiler = false // MARK: NAGRAM
         
         var extendedMedia: TelegramExtendedMedia?
         if let invoice, let selectedMedia = invoice.extendedMedia {
@@ -3076,15 +3421,14 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                 icon = .lock
             }
             displaySpoiler = true
-        } else if message.attributes.contains(where: { $0 is MediaSpoilerMessageAttribute }) {
-            displaySpoiler = true
         } else if isSecretMedia {
             displaySpoiler = true
-        } else if message.isSensitiveContent(platform: "ios") {
-            if !self.showSensitiveContent {
-                displaySpoiler = true
-                icon = .eye
-            }
+        } else if self.concealSensitiveMedia { // MARK: NAGRAM — A mixed spoiler must still pass the sensitive-content gate.
+            displaySpoiler = true
+            icon = .eye
+        } else if self.concealMediaSpoiler {
+            displaySpoiler = true
+            isOrdinarySpoiler = true // MARK: NAGRAM
         }
         
         if displaySpoiler, let context = self.context {
@@ -3098,7 +3442,8 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                     guard let self else {
                         return
                     }
-                    if message.isSensitiveContent(platform: "ios") {
+                    self.willRevealTelegramSpoiler() // MARK: NAGRAM
+                    if message.isSensitiveContent(platform: "ios", contentSettings: context.currentContentSettings.with { $0 }) {
                         self.activateAgeRestrictedMedia?()
                     } else {
                         self.internallyVisible = true
@@ -3109,6 +3454,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                 self.extendedMediaOverlayNode = extendedMediaOverlayNode
                 self.pinchContainerNode.contentNode.insertSubnode(extendedMediaOverlayNode, aboveSubnode: self.imageNode)
             }
+            extendedMediaOverlayNode.isOrdinarySpoiler = isOrdinarySpoiler // MARK: NAGRAM
             extendedMediaOverlayNode.frame = self.imageNode.frame
             
             var tappable = false
@@ -3142,7 +3488,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
                 }
                 extendedMediaOverlayNode.dustNode.revealOnTap = true
             }
-            extendedMediaOverlayNode.update(size: self.imageNode.frame.size, text: viewText, imageSignal: self.currentBlurredImageSignal, imageFrame: self.imageNode.view.convert(self.imageNode.bounds, to: extendedMediaOverlayNode.view), corners: self.currentImageArguments?.corners)
+            extendedMediaOverlayNode.update(size: self.imageNode.frame.size, text: viewText, imageSignal: self.currentBlurredImageSignal, imageFrame: self.imageNode.view.convert(self.imageNode.bounds, to: extendedMediaOverlayNode.view), imageArguments: self.currentImageArguments) // MARK: NAGRAM
         } else if let extendedMediaOverlayNode = self.extendedMediaOverlayNode {
             self.extendedMediaOverlayNode = nil
             extendedMediaOverlayNode.layer.animateAlpha(from: 1.0, to: 0.0, duration: 0.3, removeOnCompletion: false, completion: { [weak extendedMediaOverlayNode] _ in
@@ -3168,13 +3514,13 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
     }
     
     private func updatePlaybackPosition() {
-        guard let message = self.message else {
+        guard let message = self.message?._asMessage() else {
             return
         }
         guard let videoTimestampBackgroundLayer = self.videoTimestampBackgroundLayer, let videoTimestampForegroundLayer = self.videoTimestampForegroundLayer else {
             return
         }
-        guard let file = self.media as? TelegramMediaFile, let duration = file.duration else {
+        guard let file = self.media?._asMedia() as? TelegramMediaFile, let duration = file.duration else {
             return
         }
         
@@ -3212,15 +3558,18 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
     }
     
     public func reveal() {
+        self.willRevealTelegramSpoiler() // MARK: NAGRAM
+        self.internallyVisible = true // MARK: NAGRAM
+        self.updateVisibility()
         self.extendedMediaOverlayNode?.reveal(animated: true)
     }
     
-    public static func asyncLayout(_ node: ChatMessageInteractiveMediaNode?) -> (_ context: AccountContext, _ presentationData: ChatPresentationData, _ dateTimeFormat: PresentationDateTimeFormat, _ message: Message, _ associatedData: ChatMessageItemAssociatedData, _ attributes: ChatMessageEntryAttributes, _ media: Media, _ mediaIndex: Int?, _ dateAndStatus: ChatMessageDateAndStatus?, _ automaticDownload: InteractiveMediaNodeAutodownloadMode, _ peerType: MediaAutoDownloadPeerType, _ peerId: EnginePeer.Id?, _ sizeCalculation: InteractiveMediaNodeSizeCalculation, _ layoutConstants: ChatMessageItemLayoutConstants, _ contentMode: InteractiveMediaNodeContentMode, _ presentationContext: ChatPresentationContext) -> (CGSize, CGFloat, (CGSize, Bool, Bool, ImageCorners) -> (CGFloat, (CGFloat) -> (CGSize, (ListViewItemUpdateAnimation, Bool) -> ChatMessageInteractiveMediaNode))) {
+    public static func asyncLayout(_ node: ChatMessageInteractiveMediaNode?) -> (_ context: AccountContext, _ presentationData: ChatPresentationData, _ dateTimeFormat: PresentationDateTimeFormat, _ message: EngineMessage, _ associatedData: ChatMessageItemAssociatedData, _ attributes: ChatMessageEntryAttributes, _ media: EngineMedia, _ mediaIndex: Int?, _ dateAndStatus: ChatMessageDateAndStatus?, _ automaticDownload: InteractiveMediaNodeAutodownloadMode, _ peerType: MediaAutoDownloadPeerType, _ peerId: EnginePeer.Id?, _ sizeCalculation: InteractiveMediaNodeSizeCalculation, _ layoutConstants: ChatMessageItemLayoutConstants, _ contentMode: InteractiveMediaNodeContentMode, _ presentationContext: ChatPresentationContext) -> (CGSize, CGFloat, (CGSize, Bool, Bool, ImageCorners) -> (CGFloat, (CGFloat) -> (CGSize, (ListViewItemUpdateAnimation, Bool) -> ChatMessageInteractiveMediaNode))) {
         let currentAsyncLayout = node?.asyncLayout()
         
         return { context, presentationData, dateTimeFormat, message, associatedData, attributes, media, mediaIndex, dateAndStatus, automaticDownload, peerType, peerId, sizeCalculation, layoutConstants, contentMode, presentationContext in
             var imageNode: ChatMessageInteractiveMediaNode
-            var imageLayout: (_ context: AccountContext, _ presentationData: ChatPresentationData, _ dateTimeFormat: PresentationDateTimeFormat, _ message: Message, _ associatedData: ChatMessageItemAssociatedData, _ attributes: ChatMessageEntryAttributes, _ media: Media, _ mediaIndex: Int?, _ dateAndStatus: ChatMessageDateAndStatus?, _ automaticDownload: InteractiveMediaNodeAutodownloadMode, _ peerType: MediaAutoDownloadPeerType, _ peerId: EnginePeer.Id?, _ sizeCalculation: InteractiveMediaNodeSizeCalculation, _ layoutConstants: ChatMessageItemLayoutConstants, _ contentMode: InteractiveMediaNodeContentMode, _ presentationContext: ChatPresentationContext) -> (CGSize, CGFloat, (CGSize, Bool, Bool, ImageCorners) -> (CGFloat, (CGFloat) -> (CGSize, (ListViewItemUpdateAnimation, Bool) -> Void)))
+            var imageLayout: (_ context: AccountContext, _ presentationData: ChatPresentationData, _ dateTimeFormat: PresentationDateTimeFormat, _ message: EngineMessage, _ associatedData: ChatMessageItemAssociatedData, _ attributes: ChatMessageEntryAttributes, _ media: EngineMedia, _ mediaIndex: Int?, _ dateAndStatus: ChatMessageDateAndStatus?, _ automaticDownload: InteractiveMediaNodeAutodownloadMode, _ peerType: MediaAutoDownloadPeerType, _ peerId: EnginePeer.Id?, _ sizeCalculation: InteractiveMediaNodeSizeCalculation, _ layoutConstants: ChatMessageItemLayoutConstants, _ contentMode: InteractiveMediaNodeContentMode, _ presentationContext: ChatPresentationContext) -> (CGSize, CGFloat, (CGSize, Bool, Bool, ImageCorners) -> (CGFloat, (CGFloat) -> (CGSize, (ListViewItemUpdateAnimation, Bool) -> Void)))
             
             if let node = node, let currentAsyncLayout = currentAsyncLayout {
                 imageNode = node
@@ -3252,6 +3601,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
     }
     
     public func isReadyForInteractivePreview() -> Bool {
+        guard !self.sensitiveMedia.isCovered else { return false } // MARK: NAGRAM
         if let fetchStatus = self.fetchStatus, case .Local = fetchStatus {
             return true
         } else {
@@ -3260,7 +3610,8 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
     }
     
     public func updateIsHidden(_ isHidden: Bool) {
-        if isHidden && !self.internallyVisible {
+        if isHidden && !self.internallyVisible && !self.concealSensitiveMedia { // MARK: NAGRAM
+            self.willRevealTelegramSpoiler()
             self.internallyVisible = true
             self.updateVisibility()
             self.extendedMediaOverlayNode?.reveal()
@@ -3304,6 +3655,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
     }
     
     public func transitionNode(adjustRect: Bool) -> (ASDisplayNode, CGRect, () -> (UIView?, UIView?))? {
+        guard !self.sensitiveMedia.isCovered else { return nil } // MARK: NAGRAM
         var bounds: CGRect
         if let currentImageArguments = self.currentImageArguments {
             if adjustRect {
@@ -3366,6 +3718,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
     }
     
     public func scrubberTransition() -> GalleryItemScrubberTransition? {
+        guard !self.sensitiveMedia.isCovered else { return nil } // MARK: NAGRAM
         if "".isEmpty {
             return nil
         }
@@ -3577,8 +3930,9 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
     }
     
     public func playMediaWithSound() -> (action: (Double?) -> Void, soundEnabled: Bool, isVideoMessage: Bool, isUnread: Bool, badgeNode: ASDisplayNode?)? {
+        guard self.canDisplayVideoFrames else { return nil } // MARK: NAGRAM
         var isAnimated = false
-        if let file = self.media as? TelegramMediaFile {
+        if let file = self.media?._asMedia() as? TelegramMediaFile {
             if NativeVideoContent.isHLSVideo(file: file) {
                 return nil
             }
@@ -3588,7 +3942,7 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
         }
 
         var actionAtEnd: MediaPlayerPlayOnceWithSoundActionAtEnd = .loopDisablingSound
-        if let message = self.message, message.id.peerId.namespace == Namespaces.Peer.CloudChannel {
+        if let message = self.message?._asMessage(), message.id.peerId.namespace == Namespaces.Peer.CloudChannel {
             actionAtEnd = .loop
         } else {
             actionAtEnd = .repeatIfNeeded
@@ -3626,6 +3980,8 @@ public final class ChatMessageInteractiveMediaNode: ASDisplayNode, GalleryItemTr
     }
     
     public func ignoreTapActionAtPoint(_ point: CGPoint) -> Bool {
+        // MARK: NAGRAM — Other tiles and the caption still receive their own gestures.
+        if let cover = self.sensitiveMedia.cover, cover.hitTest(self.view.convert(point, to: cover), with: nil) != nil { return true }
         if let extendedMediaOverlayNode = self.extendedMediaOverlayNode {
             let convertedPoint = self.view.convert(point, to: extendedMediaOverlayNode.view)
             if extendedMediaOverlayNode.buttonNode.frame.contains(convertedPoint) {

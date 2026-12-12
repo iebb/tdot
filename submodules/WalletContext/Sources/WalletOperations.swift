@@ -2,8 +2,12 @@ import PasscodeCore
 import Foundation
 import SwiftSignalKit
 import TelegramCore
-import Postbox
 import WalletEngineFFI
+
+struct StarGiftContractTransfer: Sendable {
+    let sale: StarGiftOnchainSalePayload.Telemint
+    let walletAddress: String
+}
 
 @available(macOS 10.15, *)
 final class WalletImportRequestState {
@@ -26,8 +30,6 @@ final class WalletImportRequestState {
         do {
             return try await request()
         } catch let error as TelegramCore.WalletOperationError {
-            // Password preflight and explicit RPC rejections did not accept
-            // this replacement. A transport failure leaves the outcome unknown.
             self.preserveCandidate = previouslyPending || error == .network
             throw error
         }
@@ -156,7 +158,8 @@ func acceptedWalletTransferSubmission(
         transactionLt: pending.transactionLt,
         uiExpiresAt: walletPendingTransferUIExpirationTimestamp(from: acceptedAt),
         createdAt: pending.createdAt,
-        status: pending.status == .confirmed ? .confirmed : status
+        status: pending.status == .confirmed ? .confirmed : status,
+        stakingOperation: pending.stakingOperation
     )
 }
 
@@ -322,6 +325,12 @@ public extension WalletContext {
         }
     }
 
+    func walletBalance(address: String) -> Signal<Int64, WalletError> {
+        self.signal(name: "loading_address_balance") { impl, _ in
+            try await impl.walletBalance(address: address)
+        }
+    }
+
     func previousWallets(refreshBalances: Bool = false) -> Signal<[PreviousWallet], WalletError> {
         let cached = self.state
         |> filter { state in
@@ -452,21 +461,50 @@ public extension WalletContext {
     func prepareTransfer(address: String, amount: Int64, sendAll: Bool = false, comment: String?, commentEncrypted: Bool = false, recipientPublicKey: Data? = nil, session: PasscodeSession? = nil, pendingRegistration: PendingTransferRegistration? = nil, estimatedFee: Int64? = nil) -> Signal<PreparedTransfer, WalletError> {
         self.signal(
             name: "preparing_transfer",
+            keepsTransferInBackground: true,
+            discardResult: { [impl = self.impl] prepared in
+                Task { await impl.discardPreparedTransfer(prepared) }
+            },
+            discardOnCancel: { [impl = self.impl] in
+                if let pendingRegistration {
+                    Task { await impl.discardPendingTransferRegistration(pendingRegistration) }
+                }
+            }
+        ) { impl, operationId in
+            do {
+                return try await impl.prepareTransfer(
+                    address: address,
+                    amount: amount,
+                    sendAll: sendAll,
+                    comment: comment,
+                    commentEncrypted: commentEncrypted,
+                    recipientPublicKey: recipientPublicKey,
+                    session: session,
+                    pendingRegistration: pendingRegistration,
+                    estimatedFee: estimatedFee,
+                    operationId: operationId
+                )
+            } catch {
+                if let pendingRegistration {
+                    await impl.discardPendingTransferRegistration(pendingRegistration)
+                }
+                throw error
+            }
+        }
+    }
+
+    func prepareStarGiftOnchainSaleTransfer(_ sale: StarGiftOnchainSalePayload.Telemint, walletAddress: String) -> Signal<PreparedTransfer, WalletError> {
+        let contract = StarGiftContractTransfer(sale: sale, walletAddress: walletAddress)
+        return self.signal(
+            name: "preparing_star_gift_contract_transfer",
+            keepsTransferInBackground: true,
             discardResult: { [impl = self.impl] prepared in
                 Task { await impl.discardPreparedTransfer(prepared) }
             }
         ) { impl, operationId in
             try await impl.prepareTransfer(
-                address: address,
-                amount: amount,
-                sendAll: sendAll,
-                comment: comment,
-                commentEncrypted: commentEncrypted,
-                recipientPublicKey: recipientPublicKey,
-                session: session,
-                pendingRegistration: pendingRegistration,
-                estimatedFee: estimatedFee,
-                operationId: operationId
+                address: sale.nftAddress, amount: sale.amount, sendAll: false,
+                comment: nil, commentEncrypted: false, contract: contract, operationId: operationId
             )
         }
     }
@@ -497,6 +535,107 @@ public extension WalletContext {
         }
     }
 
+    func prepareCollectibleDeposit(
+        collectible: Collectible,
+        address: String,
+        payload: Data,
+        amount: Int64
+    ) -> Signal<PreparedTransfer, WalletError> {
+        self.signal(
+            name: "preparing_transfer",
+            discardResult: { [impl = self.impl] prepared in
+                Task { await impl.discardPreparedTransfer(prepared) }
+            }
+        ) { impl, operationId in
+            try await impl.prepareCollectibleDeposit(
+                collectible: collectible,
+                address: address,
+                payload: payload,
+                amount: amount,
+                operationId: operationId
+            )
+        }
+    }
+
+    /// The transaction for a Fragment on-chain sale step: `payload` from `buyStarGiftOnchain`,
+    /// `updateStarGiftOnchainPrice` or `cancelStarGiftOnchainSale`, sent to `address` (the lot's contract).
+    /// `collectible` marks an NFT the transaction moves out of the wallet; none of the Fragment steps does (a listing's lot
+    /// lives in the NFT itself), so callers pass nil and the transfer resolves by its message hash.
+    func prepareGiftOnchainSaleTransfer(
+        collectible: Collectible?,
+        address: String,
+        payload: Data,
+        amount: Int64,
+        allowsGasless: Bool
+    ) -> Signal<PreparedTransfer, WalletError> {
+        self.signal(
+            name: "preparing_transfer",
+            discardResult: { [impl = self.impl] prepared in
+                Task { await impl.discardPreparedTransfer(prepared) }
+            }
+        ) { impl, operationId in
+            try await impl.prepareGiftOnchainSaleTransfer(
+                collectible: collectible,
+                address: address,
+                payload: payload,
+                amount: amount,
+                allowsGasless: allowsGasless,
+                operationId: operationId
+            )
+        }
+    }
+
+    /// The transaction for a standalone fixed-sale step (`buyStarGiftOnchain`, `updateStarGiftOnchainPrice`,
+    /// `cancelStarGiftOnchainSale` answering with a fixed-sale payload): every message in the server's order, signed as
+    /// one transfer, with the gasless set as the alternative delivery form when the server gave one.
+    func prepareGiftOnchainFixedSaleTransfer(_ sale: StarGiftOnchainSalePayload.FixedSale) -> Signal<PreparedTransfer, WalletError> {
+        self.signal(
+            name: "preparing_transfer",
+            discardResult: { [impl = self.impl] prepared in
+                Task { await impl.discardPreparedTransfer(prepared) }
+            }
+        ) { impl, operationId in
+            let messages = try sale.messages.map(walletStarGiftOfferMessage)
+            let gaslessMessages = try sale.gaslessMessages.map { try $0.map(walletStarGiftOfferMessage) }
+            guard let amount = walletExactMessagesTotal(messages), let amount = Int64(exactly: amount) else {
+                throw WalletError.invalidAmount
+            }
+            // The gasless form is chosen when the wallet cannot pay the normal one, which needs a fixed expiry.
+            let expiration: SendExpiration
+            if gaslessMessages != nil {
+                expiration = .exact(unixTimestamp: UInt64(Int64(currentWalletTimestamp()) + 300))
+            } else {
+                expiration = .engineDefault
+            }
+            return try await impl.prepareGiftContractTransfer(
+                collectible: nil, messages: messages, amount: amount,
+                expiration: expiration, allowsGasless: false,
+                walletAddress: nil, operationId: operationId, gaslessMessages: gaslessMessages
+            )
+        }
+    }
+
+    func prepareStarGiftOnchainOfferTransfer(_ offer: StarGiftOnchainOfferTransaction, walletAddress: String) -> Signal<PreparedTransfer, WalletError> {
+        self.signal(
+            name: "preparing_star_gift_offer_transfer",
+            keepsTransferInBackground: true,
+            discardResult: { [impl = self.impl] prepared in
+                Task { await impl.discardPreparedTransfer(prepared) }
+            }
+        ) { impl, operationId in
+            let message = try walletStarGiftOfferMessage(offer.message)
+            let gaslessMessages = try offer.gaslessMessage.map { [try walletStarGiftOfferMessage($0)] }
+            let now = Int64(currentWalletTimestamp())
+            let expiry = min(Int64(offer.expiresAt), now + 300)
+            guard expiry > now else { throw WalletError.preparedTransferExpired }
+            return try await impl.prepareGiftContractTransfer(
+                collectible: nil, messages: [message], amount: offer.message.value,
+                expiration: .exact(unixTimestamp: UInt64(expiry)), allowsGasless: false,
+                walletAddress: walletAddress, operationId: operationId, gaslessMessages: gaslessMessages
+            )
+        }
+    }
+
     func submitTransfer(
         _ prepared: PreparedTransfer,
         recipientPeerId: EnginePeer.Id? = nil,
@@ -506,8 +645,21 @@ public extension WalletContext {
     ) -> Signal<PendingTransfer, WalletError> {
         Signal { subscriber in
             let control = WalletTransferSubmissionControl()
-            return self.signal(name: "submitting_transfer", cancelOnDispose: false, submissionControl: control) { impl, operationId in
-                try await impl.submitTransfer(prepared, recipientPeerId: recipientPeerId, pendingMessageCreated: pendingMessageCreated, session: session, operationId: operationId, control: control, stageUpdated: stageUpdated)
+            return self.signal(
+                name: "submitting_transfer",
+                cancelOnDispose: false,
+                keepsTransferInBackground: prepared.collectible == nil,
+                submissionControl: control,
+                discardOnCancel: { [impl = self.impl] in
+                    Task { await impl.discardPreparedTransfer(prepared) }
+                }
+            ) { impl, operationId in
+                do {
+                    return try await impl.submitTransfer(prepared, recipientPeerId: recipientPeerId, pendingMessageCreated: pendingMessageCreated, session: session, operationId: operationId, control: control, stageUpdated: stageUpdated)
+                } catch {
+                    await impl.discardPreparedTransfer(prepared)
+                    throw error
+                }
             }.start(next: subscriber.putNext, error: subscriber.putError, completed: subscriber.putCompletion)
         }
     }
@@ -748,6 +900,10 @@ extension WalletContextImpl {
                 throw error
             }
         }
+    }
+
+    func walletBalance(address: String) async throws -> Int64 {
+        try await self.runtime.walletBalance(address: address)
     }
 
     func previousWallets() async throws -> [WalletContext.PreviousWallet] {
@@ -1512,9 +1668,19 @@ extension WalletContextImpl {
         session: PasscodeSession? = nil,
         pendingRegistration: WalletContext.PendingTransferRegistration? = nil,
         estimatedFee: Int64? = nil,
+        contract: StarGiftContractTransfer? = nil,
         operationId: UUID
     ) async throws -> PreparedTransfer {
-        let resolved = try resolveTransferInput(address: address, amount: amount, comment: comment)
+        let resolved: ResolvedTransferInput
+        if let contract {
+            guard contract.sale.amount > 0 else { throw WalletError.invalidAmount }
+            let destination = try WalletTransferDestination(contract.sale.nftAddress, forceBounce: true)
+            let data = contract.sale.payload
+            let body: SendMessageBody = data.isEmpty ? .empty : .rawPayload(boc: data.base64EncodedString())
+            resolved = ResolvedTransferInput(destination: destination, amount: contract.sale.amount, hasLinkAmount: false, body: body, comment: nil, expiration: .engineDefault)
+        } else {
+            resolved = try resolveTransferInput(address: address, amount: amount, comment: comment)
+        }
         let encryptComment = commentEncrypted && resolved.comment?.isEmpty == false
         let activationGeneration = self.activationGeneration
         var encryptionPublicKey = recipientPublicKey
@@ -1557,6 +1723,9 @@ extension WalletContextImpl {
                   info.canSign else {
                 throw WalletError.unavailable
             }
+            if let contract, !WalletContext.isSelfTransfer(recipient: contract.walletAddress, walletAddress: info.address) {
+                throw WalletError.authorizationCancelled
+            }
             if let pendingRegistration {
                 try self.validatePendingTransferRegistration(
                     pendingRegistration, session: session, address: resolved.address, amount: resolved.amount,
@@ -1589,7 +1758,8 @@ extension WalletContextImpl {
             } else {
                 body = resolved.body
             }
-            let feesAreCovered = WalletContext.useWalletTransferApi
+            let allowsGasless = contract?.sale.gaslessAvailable ?? true
+            let feesAreCovered = WalletContext.useWalletTransferApi && allowsGasless
                 && !WalletContext.isSelfTransfer(recipient: resolved.address, walletAddress: info.address)
                 && WalletContext.isGaslessEligible(amount: resolved.amount, gaslessInfo: self.currentState.gaslessInfo.currentValue, minimumAmount: self.transferGaslessMinAmount)
             let resolvedSendAll = sendAll && !resolved.hasLinkAmount && !feesAreCovered
@@ -1618,12 +1788,9 @@ extension WalletContextImpl {
                resolved.amount <= balance,
                feesAreCovered || (resolved.amount < balance && estimatedFee < balance - resolved.amount) {
                 fee = estimatedFee
-                // Bound the local request; signing still obtains fresh chain state and its own validUntil.
                 expiresAt = Int32(clamping: Int64(currentWalletTimestamp()) + 300)
             } else {
-                // External-message emulation requires funds for fees. Estimate with zero value
-                // when gasless covers them; the signed intent keeps the exact requested amount.
-                let previewIntent = feesAreCovered ? SendIntent(
+                let previewIntent = feesAreCovered && contract == nil ? SendIntent(
                     expiration: resolved.expiration,
                     messages: [resolved.destination.message(amount: .exact(nanograms: "0"), body: body)]
                 ) : intent
@@ -1682,7 +1849,8 @@ extension WalletContextImpl {
                 walletAddress: info.address,
                 transfer: transfer,
                 request: .send(intent),
-                sessionId: session?.id
+                sessionId: session?.id,
+                allowsGasless: allowsGasless
             )
             self.removeExpiredPreparedTransfers()
             return transfer
@@ -1770,6 +1938,180 @@ extension WalletContextImpl {
                 walletAddress: info.address,
                 transfer: transfer,
                 request: .nft(intent)
+            )
+            self.removeExpiredPreparedTransfers()
+            return transfer
+        }
+    }
+
+    func prepareCollectibleDeposit(
+        collectible: Collectible,
+        address: String,
+        payload: Data,
+        amount: Int64,
+        operationId: UUID
+    ) async throws -> PreparedTransfer {
+        return try await self.performOperation(.preparingTransfer, operationId: operationId) {
+            guard case let .wallet(info) = self.currentState.phase, info.canSign else {
+                throw WalletError.unavailable
+            }
+            guard amount >= 0 else {
+                throw WalletError.invalidAmount
+            }
+            let destination = try WalletTransferDestination(address)
+            let body: SendMessageBody = .rawPayload(boc: payload.base64EncodedString())
+            let intent = SendIntent(
+                expiration: .engineDefault,
+                messages: [destination.message(amount: .exact(nanograms: String(amount)), body: body)]
+            )
+            let preview = try await self.runtime.previewSend(intent: intent)
+            try Task.checkCancellation()
+            guard !preview.emulation.isIncomplete else { throw WalletError.previewIncomplete }
+            guard let fee = Int64(preview.emulation.walletFeesNanograms) else { throw WalletError.previewFailed }
+            if let balance = self.currentState.balance.currentValue, amount > balance || fee > balance - amount {
+                let (required, overflow) = amount.addingReportingOverflow(fee)
+                throw WalletError.insufficientBalance(required: overflow ? Int64.max : required)
+            }
+            let transfer = PreparedTransfer(
+                id: UUID().uuidString.lowercased(),
+                recipient: walletNftTransferNewOwner(payload) ?? destination.address,
+                amount: 0,
+                comment: nil,
+                collectible: collectible,
+                fee: fee,
+                expiresAt: Int32(clamping: preview.validUntil)
+            )
+            self.preparedTransfers[transfer.id] = PreparedEngineTransferRecord(
+                walletAddress: info.address,
+                transfer: transfer,
+                request: .send(intent),
+                allowsGasless: false,
+                isGiftDeposit: true
+            )
+            self.removeExpiredPreparedTransfers()
+            return transfer
+        }
+    }
+
+    func prepareGiftOnchainSaleTransfer(
+        collectible: Collectible?,
+        address: String,
+        payload: Data,
+        amount: Int64,
+        allowsGasless: Bool,
+        operationId: UUID
+    ) async throws -> PreparedTransfer {
+        let message = try walletGiftOnchainSaleMessage(address: address, amount: amount, payload: payload)
+        return try await self.prepareGiftContractTransfer(
+            collectible: collectible, messages: [message], amount: amount,
+            expiration: .engineDefault, allowsGasless: allowsGasless, walletAddress: nil,
+            operationId: operationId
+        )
+    }
+
+    /// Prepares one signed transfer carrying `messages` in order (`amount` is their total). `gaslessMessages`, when
+    /// given, are the alternative set the internal (gasless) delivery form carries instead of `messages`.
+    func prepareGiftContractTransfer(
+        collectible: Collectible?,
+        messages: [SendMessage],
+        amount: Int64,
+        expiration: SendExpiration,
+        allowsGasless: Bool,
+        walletAddress: String?,
+        operationId: UUID,
+        gaslessMessages: [SendMessage]? = nil,
+        stakingOperation: WalletContext.StakingOperation? = nil
+    ) async throws -> PreparedTransfer {
+        guard let message = messages.first else {
+            throw WalletError.invalidAmount
+        }
+        return try await self.performOperation(.preparingTransfer, operationId: operationId) {
+            guard case let .wallet(info) = self.currentState.phase, info.canSign else {
+                throw WalletError.unavailable
+            }
+            if let walletAddress, !walletEngineAddressesEqual(walletAddress, info.address) {
+                throw WalletError.authorizationCancelled
+            }
+            let intent = SendIntent(expiration: expiration, messages: messages)
+            if allowsGasless {
+                self.requestGaslessInfo()
+            }
+            let feesAreCovered = allowsGasless && WalletContext.useWalletTransferApi
+                && WalletContext.isGaslessEligible(amount: amount, gaslessInfo: self.currentState.gaslessInfo.currentValue, minimumAmount: self.transferGaslessMinAmount)
+            let previewIntent = feesAreCovered ? SendIntent(
+                expiration: expiration,
+                messages: messages.map { message in
+                    SendMessage(destination: message.destination, amount: .exact(nanograms: "0"),
+                                body: message.body, bounce: message.bounce, stateInit: message.stateInit)
+                }
+            ) : intent
+            let activationGeneration = self.activationGeneration
+            let fee: Int64
+            let validUntil: UInt64
+            do {
+                let preview: SendPreview
+                do {
+                    preview = try await self.runtime.previewSend(intent: previewIntent)
+                } catch {
+                    // Right after a send (a re-listing follows a cancellation) the seqno may not have advanced yet.
+                    try Task.checkCancellation()
+                    guard !self.isShutdown, self.activationGeneration == activationGeneration else { throw WalletError.unavailable }
+                    guard walletPreviewNeedsSeqnoRetry(error) else { throw error }
+                    self.logger.log("event=wallet_preview_seqno_retry operation_id=\(operationId.uuidString.lowercased()) error_code=133 retry_delay_ms=1000")
+                    try await Task.sleep(nanoseconds: 1_000_000_000)
+                    try Task.checkCancellation()
+                    guard !self.isShutdown, self.activationGeneration == activationGeneration else { throw WalletError.unavailable }
+                    preview = try await self.runtime.previewSend(intent: previewIntent)
+                }
+                guard !preview.emulation.isIncomplete else { throw WalletError.previewIncomplete }
+                guard let previewFee = Int64(preview.emulation.walletFeesNanograms) else { throw WalletError.previewFailed }
+                fee = previewFee
+                validUntil = preview.validUntil
+            } catch let error as WalletClientError {
+                guard WalletContext.useWalletTransferApi, let gaslessMessages, !gaslessMessages.isEmpty,
+                      case let .exact(unixTimestamp) = expiration,
+                      let gaslessAmount = walletExactMessagesTotal(gaslessMessages) else { throw error }
+                let available: String
+                switch error {
+                case let .InsufficientBalance(availableNanograms, _),
+                     let .InsufficientBalanceForFees(availableNanograms, _, _):
+                    available = availableNanograms
+                default:
+                    throw error
+                }
+                guard let balance = UInt64(available), gaslessAmount <= balance else { throw error }
+                fee = 0
+                validUntil = unixTimestamp
+            }
+            try Task.checkCancellation()
+            guard !self.isShutdown, self.activationGeneration == activationGeneration else { throw WalletError.unavailable }
+            if gaslessMessages == nil, let balance = self.currentState.balance.currentValue {
+                if feesAreCovered {
+                    if amount > balance {
+                        throw WalletError.insufficientBalance(required: amount)
+                    }
+                } else if amount > balance || fee > balance - amount {
+                    let (required, overflow) = amount.addingReportingOverflow(fee)
+                    throw WalletError.insufficientBalance(required: overflow ? Int64.max : required)
+                }
+            }
+            let transfer = PreparedTransfer(
+                id: UUID().uuidString.lowercased(),
+                recipient: message.destination,
+                amount: amount,
+                comment: nil,
+                collectible: collectible,
+                fee: fee,
+                expiresAt: Int32(clamping: validUntil),
+                gaslessAmount: gaslessMessages.flatMap(walletExactMessagesTotal).flatMap { Int64(exactly: $0) }
+            )
+            self.preparedTransfers[transfer.id] = PreparedEngineTransferRecord(
+                walletAddress: info.address,
+                transfer: transfer,
+                request: .send(intent),
+                allowsGasless: allowsGasless,
+                gaslessMessages: gaslessMessages,
+                stakingOperation: stakingOperation
             )
             self.removeExpiredPreparedTransfers()
             return transfer
@@ -1906,7 +2248,7 @@ extension WalletContextImpl {
                 throw WalletError.unavailable
             }
             let expectedGasless: Bool
-            if WalletContext.useWalletTransferApi, case .send = record.request,
+            if WalletContext.useWalletTransferApi, case .send = record.request, record.allowsGasless,
                !WalletContext.isSelfTransfer(recipient: prepared.recipient, walletAddress: info.address) {
                 expectedGasless = WalletContext.isGaslessEligible(
                     amount: prepared.amount,
@@ -1928,8 +2270,15 @@ extension WalletContextImpl {
                 fee: prepared.fee,
                 uiExpiresAt: registration == nil ? nil : walletPendingTransferUIExpirationTimestamp(from: currentWalletTimestamp()),
                 createdAt: createdAt,
-                status: .broadcasting
+                status: .broadcasting,
+                stakingOperation: record.stakingOperation
             )
+            if let collectible = prepared.collectible {
+                self.pendingTransferCollectibles[pending.id] = collectible
+            }
+            if record.isGiftDeposit {
+                self.pendingGiftDepositIds.insert(pending.id)
+            }
             if WalletContext.useWalletTransferApi, case let .send(intent) = record.request {
                 let submission = try await self.beginWalletApiSubmission(
                     prepared: prepared,
@@ -1942,8 +2291,13 @@ extension WalletContextImpl {
                     control: control,
                     minimumSeqno: minimumSeqno,
                     pendingRegistration: registration?.registration,
-                    registrationSession: registration?.session
+                    registrationSession: registration?.session,
+                    allowsGasless: record.allowsGasless,
+                    gaslessMessages: record.gaslessMessages
                 )
+                if let recipientPeerId, prepared.collectible == nil {
+                    self.transferRecipientPeerIds[prepared.id] = recipientPeerId
+                }
                 if pendingMessage != nil { await pendingMessageCreated?() }
                 return .api(submission)
             }
@@ -2066,6 +2420,9 @@ extension WalletContextImpl {
         guard let record = self.preparedTransfers[prepared.id], record.transfer == prepared else {
             return
         }
+        if let registration = self.pendingTransferRegistrations[prepared.id]?.registration {
+            self.discardPendingTransferRegistration(registration)
+        }
         self.preparedTransfers[prepared.id] = nil
         self.resumeDeferredSynchronizationIfNeeded()
     }
@@ -2151,8 +2508,12 @@ extension WalletContextImpl {
                     }
                     return result.shouldContinue
                 })
+                if self.currentState.transactions.isLoadingMore {
+                    self.updateTransactionsPagination(isLoadingMore: false, error: self.currentState.transactions.error)
+                }
             } catch {
                 guard self.isCurrentPaginationOperation(operationId, generation: generation) else {
+                    self.finishAbandonedTransactionsPagination(operationId)
                     throw CancellationError()
                 }
                 let isCancelled = Task.isCancelled || error is CancellationError
@@ -2197,6 +2558,7 @@ extension WalletContextImpl {
                 guard self.runtimeObservationId == observationId,
                       self.currentState.collectibles.acceptsPage(pageId) else { throw CancellationError() }
                 self.replaceCollectibles(try self.currentState.collectibles.applying(page, offset: pageId.offset, refresh: false))
+                self.reconcileCardStickers(self.currentState.collectibles)
             } catch {
                 guard self.isCurrentPaginationOperation(operationId, generation: generation),
                       self.runtimeObservationId == observationId,
@@ -2222,6 +2584,13 @@ extension WalletContextImpl {
         guard self.isCurrentPaginationOperation(operationId, generation: generation) else {
             throw CancellationError()
         }
+    }
+
+    private func finishAbandonedTransactionsPagination(_ operationId: UUID) {
+        guard !self.isShutdown, self.currentState.transactions.isLoadingMore,
+              self.activeOperationId == operationId
+                || self.currentState.activeOperation != .loadingMoreTransactions else { return }
+        self.updateTransactionsPagination(isLoadingMore: false, error: self.currentState.transactions.error)
     }
 
     private func updateTransactionsPagination(isLoadingMore: Bool, error: SynchronizationError?) {

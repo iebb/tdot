@@ -1,5 +1,4 @@
 import Foundation
-import LottieSettings
 import UIKit
 import AsyncDisplayKit
 import Display
@@ -31,6 +30,7 @@ import StreamingTextReveal
 import WalletContext
 // MARK: NAGRAM
 import NagramSettings
+import NagramTranslate
 
 private final class CachedChatMessageText {
     let text: String
@@ -58,35 +58,7 @@ private final class CachedChatMessageText {
     }
 }
 
-private func findQuoteRange(string: String, quoteText: String, offset: Int?) -> NSRange? {
-    let nsString = string as NSString
-    var currentRange: NSRange?
-    while true {
-        let startOffset = currentRange?.upperBound ?? 0
-        let range = nsString.range(of: quoteText, range: NSRange(location: startOffset, length: nsString.length - startOffset))
-        if range.location != NSNotFound {
-            if let offset {
-                if let currentRangeValue = currentRange {
-                    if abs(range.location - offset) > abs(currentRangeValue.location - offset) {
-                        break
-                    } else {
-                        currentRange = range
-                    }
-                } else {
-                    currentRange = range
-                }
-            } else {
-                currentRange = range
-                break
-            }
-        } else {
-            break
-        }
-    }
-    return currentRange
-}
-
-// MARK: NAGRAM — 接收展示时盘古之白需要保护实体内部文本，并同步平移实体 range。
+// MARK: NAGRAM — Protect message entities during display transformations.
 private func nagramPanguTransformEntities(_ entities: [MessageTextEntity]?, insertedUtf16Offsets: [Int]) -> [MessageTextEntity]? {
     guard !insertedUtf16Offsets.isEmpty, let entities else {
         return entities
@@ -125,13 +97,26 @@ private func nagramPanguProtectedRange(_ entity: MessageTextEntity) -> Range<Int
     }
 }
 
-private func nagramPanguProtectedRanges(rawText: String, messageEntities: [MessageTextEntity]?) -> [Range<Int>] {
-    var ranges: [Range<Int>] = []
-    if let messageEntities {
-        ranges.append(contentsOf: messageEntities.compactMap(nagramPanguProtectedRange))
+private func nagramChineseScriptProtectedRange(_ entity: MessageTextEntity) -> Range<Int>? {
+    switch entity.type {
+    case .TextUrl, .TextMention:
+        // The target is stored in the entity. Its visible label can follow the reader's script.
+        return nil
+    default:
+        return nagramPanguProtectedRange(entity)
     }
-    ranges.append(contentsOf: generateTextEntities(rawText, enabledTypes: .all).compactMap(nagramPanguProtectedRange))
-    return ranges
+}
+
+private struct NagramMessageDisplayText {
+    let source: String
+    let text: String
+    let insertedUtf16Offsets: [Int]
+    let didConvertChineseScript: Bool
+
+    func displayRange(for sourceRange: NSRange) -> NSRange {
+        let range = NagramPangu.transformRange(sourceRange.lowerBound ..< sourceRange.upperBound, insertedUtf16Offsets: self.insertedUtf16Offsets)
+        return NSRange(range)
+    }
 }
 
 public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
@@ -146,6 +131,9 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
     private var linkHighlightingNode: LinkHighlightingNode?
     private var shimmeringNode: ShimmeringLinkNode?
     private var textSelectionNode: TextSelectionNode?
+    /// Where the selection's knobs are drawn: over `containerNode`, not in it. The container clips to the text, and a
+    /// knob's ball stands above the first line and below the last.
+    private var textSelectionKnobSurface: UIView?
     
     private var textHighlightingNodes: [LinkHighlightingNode] = []
     
@@ -153,9 +141,8 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
     
     private var textSelectionState: Promise<ChatControllerSubject.MessageOptionsInfo.SelectionState>?
 
-    // MARK: NAGRAM — pangu display mapping for quote selection
-    private var nagramPanguInsertedUtf16Offsets: [Int] = []
-    private var nagramPanguSourceText: String?
+    // MARK: NAGRAM — Map quotes between stored text and the displayed text.
+    private var nagramDisplayText: NagramMessageDisplayText?
     
     private var linkPreviewHighlightText: String?
     private var linkPreviewOptionsDisposable: Disposable?
@@ -172,11 +159,26 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
     private var expandedBlockIds: Set<Int> = Set()
     private var appliedExpandedBlockIds: Set<Int>?
     private var displayContentsUnderSpoilers: (value: Bool, location: CGPoint?) = (false, nil)
+    // MARK: NAGRAM — Keep automatic display independent of a manual tap or text selection.
+    private var spoilersAreVisible: Bool {
+        return self.displayContentsUnderSpoilers.value || NagramSettings.shared.autoShowMaskedContent
+    }
     
     private var isSummaryApplied = false
 
     private var textRevealLink: SharedDisplayLinkDriver.Link?
     private var textRevealController: TextRevealController?
+
+    // A stopped draft is not streaming, whatever its reveal still does.
+    override public var isStreamingContent: Bool {
+        guard self.textRevealController != nil else {
+            return false
+        }
+        if let item = self.item, let draft = item.message.attributes.first(where: { $0 is TypingDraftMessageAttribute }) as? TypingDraftMessageAttribute, draft.isStopped {
+            return false
+        }
+        return true
+    }
     
     private var relativeDateTimer: (timer: SwiftSignalKit.Timer, period: Int32)?
     
@@ -196,7 +198,7 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
         }
     }
     
-    required public init(lottieSettings: LottieRenderingSettings) {
+    required public init() {
         self.containerNode = ContainerNode()
         self.containerNode.clipsToBounds = true
         
@@ -204,7 +206,7 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
         
         self.textAccessibilityOverlayNode = TextAccessibilityOverlayNode()
         
-        super.init(lottieSettings: lottieSettings)
+        super.init()
         
         self.addSubnode(self.containerNode)
         
@@ -220,7 +222,15 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
         }
         
         self.textNode.textNode.requestToggleBlockCollapsed = { [weak self] blockId in
-            guard let self, let item = self.item else {
+            guard let self else {
+                return
+            }
+            
+            // The text node's own recognizer took this tap, as it does a spoiler's: fail the bubble's, or it reports
+            // the tap as one on the message (`clickThroughMessage`), which dismisses the chat's input.
+            cancelParentGestures(view: self.view)
+            
+            guard let item = self.item else {
                 return
             }
 
@@ -280,7 +290,7 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
         
         let currentCachedChatMessageText = self.cachedChatMessageText
         let expandedBlockIds = self.expandedBlockIds
-        let displayContentsUnderSpoilers = self.displayContentsUnderSpoilers
+        let spoilersAreVisible = self.spoilersAreVisible // MARK: NAGRAM
         let currentMaxGlyphCount: Int? = self.textRevealController?.currentGlyphCount
         let previousGlyphCount = self.textNode.textNode.cachedLayout?.attributedString?.length ?? 0
         
@@ -310,6 +320,18 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                         bottomInset = layoutConstants.text.bubbleInsets.bottom
                     default:
                         bottomInset = layoutConstants.text.bubbleInsets.bottom - 3.0
+                    }
+                    
+                    if item.bubbleStyle == .bubbleless {
+                        // Without bubbles a caption belongs to the media above it: its capitals stand a block gap under
+                        // the media, closer than the next message does. Text above media keeps half the block gap.
+                        if case .Neighbour(_, .media, _) = top {
+                            let messageFont = item.presentationData.bubblelessIncomingBodyFont
+                            topInset = chatMessageBubblelessCaptionTopInset(ascender: messageFont.ascender, capHeight: messageFont.capHeight)
+                        }
+                        if case .Neighbour(_, .media, _) = bottom {
+                            bottomInset = layoutConstants.text.bubbleInsets.bottom + chatMessageBubblelessBlockGap * 0.5
+                        }
                     }
                 }
                 
@@ -353,9 +375,7 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                     } else if let attribute = attribute as? ViewCountMessageAttribute {
                         viewCount = attribute.count
                     } else if let attribute = attribute as? ReplyThreadMessageAttribute, case .peer = item.chatLocation {
-                        if let channel = item.message.peers[item.message.id.peerId] as? TelegramChannel, case .group = channel.info {
-                            dateReplies = Int(attribute.count)
-                        }
+                        dateReplies = chatMessageDateReplyCount(message: item.message, attribute: attribute)
                     } else if let attribute = attribute as? PaidStarsMessageAttribute, item.message.id.peerId.namespace == Namespaces.Peer.CloudChannel {
                         starsCount = attribute.stars.value
                     }
@@ -392,6 +412,10 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                 } else if !item.presentationData.chatBubbleCorners.hasTails {
                     displayStatus = false
                 } else if case let .messageOptions(_, _, info) = item.associatedData.subject, case let .link(link) = info, link.isCentered {
+                    displayStatus = false
+                }
+                if item.bubbleStyle.hidesIncomingStatus {
+                    // Without bubbles the time is in the author header.
                     displayStatus = false
                 }
                 if displayStatus {
@@ -435,6 +459,13 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                     }
                 }
                 
+                // MARK: NAGRAM — Use the stored text in message options previews.
+                let isMessageOptions: Bool
+                if case .messageOptions? = item.associatedData.subject {
+                    isMessageOptions = true
+                } else {
+                    isMessageOptions = false
+                }
                 var isSummaryApplied = false
                 var isTranslating = false
                 if let invoice {
@@ -470,14 +501,18 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                         messageEntities = updatingMedia.entities?.entities ?? []
                     }
                     
-                    let translateToLanguage = item.associatedData.translateToLanguage
+                    var translateToLanguage = item.associatedData.translateToLanguage
+                    // MARK: NAGRAM — a message translated from its translate button shows its translation like a
+                    // translated chat does.
+                    if translateToLanguage == nil, item.controllerInteraction.nagramTranslatedMessageIds.contains(item.message.id) {
+                        translateToLanguage = item.controllerInteraction.nagramMessageTranslationLanguage
+                    }
                     var isSummarized = false
                     if item.controllerInteraction.summarizedMessageIds.contains(item.message.id) {
                         isSummarized = true
                     }
                     
-                    if let subject = item.associatedData.subject, case .messageOptions = subject {
-                    } else if !item.message.text.isEmpty && incoming {
+                    if !isMessageOptions && !item.message.text.isEmpty && incoming { // MARK: NAGRAM
                         if translateToLanguage != nil || isSummarized {
                             isTranslating = true
                         }
@@ -500,34 +535,54 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                 
                 
                 if incoming && item.associatedData.isSuspiciousPeer, let entities = messageEntities {
-                    messageEntities = entities.filter { entity in
-                        switch entity.type {
-                        case .Url, .TextUrl, .Mention, .TextMention, .Hashtag, .Email, .BankCard, .TonAddress:
-                            return false
-                        default:
-                            return true
-                        }
-                    }
+                    messageEntities = entities.filter(\.isShownFromSuspiciousPeer)
                 }
                 
-                // MARK: NAGRAM — 接收 / 历史展示时盘古之白
-                let nagramPanguSourceText: String?
-                let nagramPanguInsertedUtf16Offsets: [Int]
+                // MARK: NAGRAM — Apply local display settings before constructing the message layout.
+                let nagramSourceText = rawText
+                var nagramDisplayEntities: [MessageTextEntity]?
+                func entitiesForDisplay() -> [MessageTextEntity] {
+                    if let nagramDisplayEntities {
+                        return nagramDisplayEntities
+                    }
+                    let entities = (messageEntities ?? []) + generateTextEntities(nagramSourceText, enabledTypes: .all)
+                    nagramDisplayEntities = entities
+                    return entities
+                }
+                var didConvertChineseScript = false
+                if !isMessageOptions, invoice == nil, story == nil, item.attributes.updatingMedia == nil, !isTranslating, !isSummaryApplied, rawText == item.message.text {
+                    let script: NagramChineseScript?
+                    switch NagramSettings.shared.chineseScriptModeValue {
+                    case .off:
+                        script = nil
+                    case .simplified:
+                        script = .simplified
+                    case .traditional:
+                        script = .traditional
+                    }
+                    // Formatted dates may change the length after conversion, so their quote offsets cannot use this mapping.
+                    if let script, messageEntities?.contains(where: {
+                        if case .FormattedDate(.some, _) = $0.type {
+                            return true
+                        }
+                        return false
+                    }) != true, let converted = NagramChineseScript.convertForDisplay(nagramSourceText, to: script, protectedUtf16Ranges: {
+                        return entitiesForDisplay().compactMap(nagramChineseScriptProtectedRange)
+                    }) {
+                        rawText = converted
+                        didConvertChineseScript = true
+                    }
+                }
+                var nagramPanguInsertedUtf16Offsets: [Int] = []
                 if NagramSettings.shared.enablePanguOnReceiving {
-                    let transform = NagramPangu.transform(rawText, protectedUtf16Ranges: nagramPanguProtectedRanges(rawText: rawText, messageEntities: messageEntities))
+                    let transform = NagramPangu.transform(rawText, protectedUtf16Ranges: entitiesForDisplay().compactMap(nagramPanguProtectedRange))
                     if !transform.insertedUtf16Offsets.isEmpty {
-                        nagramPanguSourceText = rawText
                         nagramPanguInsertedUtf16Offsets = transform.insertedUtf16Offsets
                         rawText = transform.text
                         messageEntities = nagramPanguTransformEntities(messageEntities, insertedUtf16Offsets: transform.insertedUtf16Offsets)
-                    } else {
-                        nagramPanguSourceText = nil
-                        nagramPanguInsertedUtf16Offsets = []
                     }
-                } else {
-                    nagramPanguSourceText = nil
-                    nagramPanguInsertedUtf16Offsets = []
                 }
+                let nagramDisplayText = didConvertChineseScript || !nagramPanguInsertedUtf16Offsets.isEmpty ? NagramMessageDisplayText(source: nagramSourceText, text: rawText, insertedUtf16Offsets: nagramPanguInsertedUtf16Offsets, didConvertChineseScript: didConvertChineseScript) : nil
                 
                 var formattedDateUpdatePeriod: Int32?
                 if let messageEntities {
@@ -598,7 +653,10 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                 
                 let messageTheme = incoming ? item.presentationData.theme.theme.chat.message.incoming : item.presentationData.theme.theme.chat.message.outgoing
                 
-                let textFont = item.presentationData.messageFont
+                // Message text in New York when it is picked in Text Size; its quotes and code-block titles keep the system
+                // family.
+                let messageBodyFonts = item.presentationData.messageBodyFonts
+                let textFont = messageBodyFonts.body.regular
                 
                 var codeHighlightSpecs: [CachedMessageSyntaxHighlight.Spec] = []
                 var cachedMessageSyntaxHighlight: CachedMessageSyntaxHighlight?
@@ -627,6 +685,7 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                     let codeBlockTitleColor: UIColor
                     let codeBlockAccentColor: UIColor
                     let codeBlockBackgroundColor: UIColor
+                    var codeBlockFillColor: UIColor?
                     if !incoming {
                         mainColor = messageTheme.accentTextColor
                         if let _ = nameColors?.secondary {
@@ -640,6 +699,11 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                             codeBlockTitleColor = .white
                             codeBlockAccentColor = UIColor(white: 1.0, alpha: 0.5)
                             codeBlockBackgroundColor = UIColor(white: 0.0, alpha: 0.25)
+                            // Dark themes' outgoing bubbles are coloured (the default's a purple-to-blue gradient): the
+                            // white-tinted block made the code hard to read on them. 20%, not 10%: under light text
+                            // the syntax colours are lightened until they read on the block, and on 10% that left
+                            // them all next to white (MessageSyntaxHighlightPalette).
+                            codeBlockFillColor = UIColor(white: 0.0, alpha: 0.2)
                         } else {
                             codeBlockTitleColor = mainColor
                             codeBlockAccentColor = mainColor
@@ -668,6 +732,7 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                     
                     codeHighlightSpecs = extractMessageSyntaxHighlightSpecs(text: rawText, entities: entities)
                     
+                    var codeSyntaxPalette: MessageSyntaxHighlightPalette?
                     if !codeHighlightSpecs.isEmpty {
                         for attribute in message.attributes {
                             if let attribute = attribute as? DerivedDataMessageAttribute {
@@ -676,9 +741,19 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                                 }
                             }
                         }
+                        // The cached highlight is libprisma's light palette; under light text (a dark or coloured
+                        // bubble) it is recoloured to read on this bubble, under the block's fill (an explicit fill,
+                        // or the 10% accent tint the block template draws).
+                        if cachedMessageSyntaxHighlight != nil {
+                            codeSyntaxPalette = MessageSyntaxHighlightPalette(
+                                textColor: messageTheme.primaryTextColor,
+                                bubbleFills: [messageTheme.bubble.withWallpaper.fill, messageTheme.bubble.withoutWallpaper.fill],
+                                blockFillColor: codeBlockFillColor ?? codeBlockAccentColor.withMultipliedAlpha(0.1)
+                            )
+                        }
                     }
-                    
-                    attributedText = stringWithAppliedEntities(rawText, entities: entities, strings: item.presentationData.strings, dateTimeFormat: item.presentationData.dateTimeFormat, baseColor: messageTheme.primaryTextColor, linkColor: messageTheme.linkTextColor, baseQuoteTintColor: mainColor, baseQuoteSecondaryTintColor: secondaryColor, baseQuoteTertiaryTintColor: tertiaryColor, codeBlockTitleColor: codeBlockTitleColor, codeBlockAccentColor: codeBlockAccentColor, codeBlockBackgroundColor: codeBlockBackgroundColor, baseFont: textFont, linkFont: textFont, boldFont: item.presentationData.messageBoldFont, italicFont: item.presentationData.messageItalicFont, boldItalicFont: item.presentationData.messageBoldItalicFont, fixedFont: item.presentationData.messageFixedFont, blockQuoteFont: item.presentationData.messageBlockQuoteFont, underlineLinks: underlineLinks, message: item.message, adjustQuoteFontSize: true, cachedMessageSyntaxHighlight: cachedMessageSyntaxHighlight)
+
+                    attributedText = stringWithAppliedEntities(rawText, entities: entities, strings: item.presentationData.strings, dateTimeFormat: item.presentationData.dateTimeFormat, baseColor: messageTheme.primaryTextColor, linkColor: messageTheme.linkTextColor, baseQuoteTintColor: mainColor, baseQuoteSecondaryTintColor: secondaryColor, baseQuoteTertiaryTintColor: tertiaryColor, codeBlockTitleColor: codeBlockTitleColor, codeBlockAccentColor: codeBlockAccentColor, codeBlockBackgroundColor: codeBlockBackgroundColor, codeBlockFillColor: codeBlockFillColor, baseFont: textFont, linkFont: textFont, boldFont: messageBodyFonts.body.bold, italicFont: messageBodyFonts.body.italic, boldItalicFont: messageBodyFonts.body.boldItalic, fixedFont: item.presentationData.messageFixedFont, blockQuoteFont: item.presentationData.messageBlockQuoteFont, blockFonts: messageBodyFonts.blockFonts, underlineLinks: underlineLinks, message: item.message, adjustQuoteFontSize: true, cachedMessageSyntaxHighlight: cachedMessageSyntaxHighlight, codeSyntaxPalette: codeSyntaxPalette)
                 } else if !rawText.isEmpty {
                     attributedText = NSAttributedString(string: rawText, font: textFont, textColor: messageTheme.primaryTextColor)
                 } else {
@@ -735,6 +810,10 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                 if let previousItem, previousItem.message.attributes.contains(where: { $0 is TypingDraftMessageAttribute }) {
                     hadDraft = true
                 }
+                // The reveal follows a LIVE draft: a stopped one (kept on screen, `isStopped`) ended its stream, so its
+                // reveal finishes as at the final message, and it lays out as a draft otherwise (no date, its padding).
+                let draftIsLive = item.message.attributes.contains(where: { ($0 as? TypingDraftMessageAttribute)?.isStopped == false })
+                let hadLiveDraft = previousItem?.message.attributes.contains(where: { ($0 as? TypingDraftMessageAttribute)?.isStopped == false }) ?? false
                 
                 let textInsets = UIEdgeInsets(top: 2.0, left: 2.0, bottom: 5.0, right: 2.0)
                 let (textLayout, textApply) = textLayout(InteractiveTextNodeLayoutArguments(
@@ -744,17 +823,19 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                     truncationType: .end,
                     constrainedSize: textConstrainedSize,
                     alignment: .natural,
+                    // The chat's own spacing but where the host sets one (the News feed's expanded post).
+                    lineSpacing: item.associatedData.textLineSpacing ?? 0.12,
                     cutout: nil,
                     insets: textInsets,
                     lineColor: messageTheme.accentControlColor,
-                    displayContentsUnderSpoilers: displayContentsUnderSpoilers.value,
+                    displayContentsUnderSpoilers: spoilersAreVisible, // MARK: NAGRAM
                     customTruncationToken: customTruncationToken,
                     expandedBlocks: expandedBlockIds,
                     computeCharacterRects: true
                 ))
                 
                 var maxGlyphCount = currentMaxGlyphCount
-                if maxGlyphCount == nil && (hasDraft || hadDraft) {
+                if maxGlyphCount == nil && (draftIsLive || hadLiveDraft) {
                     maxGlyphCount = previousGlyphCount
                 }
                 var clippedGlyphCountLayout: TextNodeLayout.LayoutInfo?
@@ -855,7 +936,7 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                             }
                             
                             var previousAnimateGlyphCount: Int?
-                            if hasDraft || hadDraft {
+                            if draftIsLive || hadLiveDraft {
                                 previousAnimateGlyphCount = strongSelf.textNode.textNode.cachedLayout?.attributedString?.length ?? 0
                             }
                             
@@ -929,7 +1010,10 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                                     spoilerEffectColor: messageTheme.secondaryTextColor,
                                     areContentAnimationsEnabled: item.context.sharedContext.energyUsageSettings.loopEmoji,
                                     spoilerExpandRect: spoilerExpandRect,
-                                    crossfadeContents: { [weak strongSelf] sourceView in
+                                    // A streamed reply grows with every draft, and the reveal brings each new glyph in
+                                    // itself: a cross-fade from the old text would put two copies of the same text at
+                                    // partial opacity on screen, so the whole message dims once per update.
+                                    crossfadeContents: (hasDraft || hadDraft || strongSelf.textRevealController != nil) ? nil : { [weak strongSelf] sourceView in
                                         guard let strongSelf else {
                                             return
                                         }
@@ -942,12 +1026,12 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                                             })
                                             strongSelf.textNode.textNode.layer.animateAlpha(from: 0.0, to: 1.0, duration: 0.1)
                                         }
-                                    }
+                                    },
+                                    blockCornerRadius: item.bubbleStyle.isBubbleless ? chatMessageBubblelessInlineBlockCornerRadius : nil
                                 )
                             ))
                             // MARK: NAGRAM
-                            strongSelf.nagramPanguSourceText = nagramPanguSourceText
-                            strongSelf.nagramPanguInsertedUtf16Offsets = nagramPanguInsertedUtf16Offsets
+                            strongSelf.nagramDisplayText = nagramDisplayText
                             animation.animator.updatePosition(layer: strongSelf.textNode.textNode.layer, position: realTextFrame.center, completion: nil)
                             animation.animator.updateBounds(layer: strongSelf.textNode.textNode.layer, bounds: CGRect(origin: CGPoint(), size: realTextFrame.size), completion: nil)
                             
@@ -966,6 +1050,7 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                                 let shouldUpdateLayout = textSelectionNode.frame.size != textFrame.size
                                 textSelectionNode.frame = textFrame
                                 textSelectionNode.highlightAreaNode.frame = textFrame
+                                strongSelf.updateTextSelectionKnobSurfaceFrame()
                                 if shouldUpdateLayout {
                                     textSelectionNode.updateLayout()
                                 }
@@ -1028,11 +1113,7 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                                     if strongSelf.textSelectionNode == nil {
                                         strongSelf.updateIsExtractedToContextPreview(true)
                                         if let initialQuote = info.quote, item.message.id == initialQuote.messageId {
-                                            let nsString = item.message.text as NSString
-                                            let subRange = nsString.range(of: initialQuote.text)
-                                            if subRange.location != NSNotFound {
-                                                strongSelf.beginTextSelection(range: subRange, displayMenu: true)
-                                            }
+                                            strongSelf.restoreReplyQuoteSelection(initialQuote, messageText: item.message.text) // MARK: NAGRAM
                                         }
                                         
                                         if strongSelf.textSelectionState == nil {
@@ -1087,14 +1168,14 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                                 codeHighlightState.disposable.dispose()
                             }
                             
-                            if previousAnimateGlyphCount != nil || strongSelf.textRevealController != nil || hasDraft || hadDraft {
+                            if previousAnimateGlyphCount != nil || strongSelf.textRevealController != nil || draftIsLive || hadLiveDraft {
                                 if strongSelf.textNode.textNode.revealCharacterCount == nil {
                                     if hasDraft {
                                         strongSelf.statusNode?.alpha = 0.0
                                     }
                                     strongSelf.textNode.textNode.updateRevealCharacterCount(count: previousAnimateGlyphCount ?? 0, animated: false)
                                 }
-                                strongSelf.updateTextRevealAnimation(previousGlyphCount: previousAnimateGlyphCount ?? 0, hasDraft: hasDraft, hadDraft: hadDraft)
+                                strongSelf.updateTextRevealAnimation(previousGlyphCount: previousAnimateGlyphCount ?? 0, hasDraft: draftIsLive, hadDraft: hadLiveDraft)
                             }
                         }
                     })
@@ -1201,6 +1282,11 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
         }
     }
     
+    override public func hasConcealedSpoiler(at point: CGPoint) -> Bool {
+        let textNodeFrame = self.textNode.textNode.frame
+        return self.textNode.textNode.concealedSpoilerContains(CGPoint(x: point.x - textNodeFrame.minX, y: point.y - textNodeFrame.minY))
+    }
+
     override public func tapActionAtPoint(_ point: CGPoint, gesture: TapLongTapOrDoubleTapGesture, isEstimating: Bool) -> ChatMessageBubbleContentTapAction {
         if case .tap = gesture {
         } else {
@@ -1262,7 +1348,7 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
             }
             
             
-            if let _ = attributes[NSAttributedString.Key(rawValue: TelegramTextAttributes.Spoiler)], !self.displayContentsUnderSpoilers.value {
+            if let _ = attributes[NSAttributedString.Key(rawValue: TelegramTextAttributes.Spoiler)], !self.spoilersAreVisible { // MARK: NAGRAM
                 return ChatMessageBubbleContentTapAction(content: .none)
             } else if let tonAddress = attributes[NSAttributedString.Key(rawValue: TelegramTextAttributes.TonAddress)] as? TelegramTonAddress {
                 guard tonAddress.range.length == 48, tonAddress.address.utf8.count == 48,
@@ -1443,7 +1529,7 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                 }
             }
             
-            if let spoilerRects = spoilerRects, !spoilerRects.isEmpty, !self.displayContentsUnderSpoilers.value {
+            if let spoilerRects = spoilerRects, !spoilerRects.isEmpty, !self.spoilersAreVisible { // MARK: NAGRAM
             } else if let rects = rects {
                 let linkHighlightingNode: LinkHighlightingNode
                 if let current = self.linkHighlightingNode {
@@ -1470,7 +1556,21 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
         }
         let rectsSet: [[CGRect]]
         if let text = text, let messages = messages, !text.isEmpty, messages.contains(item.message.index) {
-            rectsSet = self.textNode.textNode.textRangesRects(text: text)
+            // MARK: NAGRAM — Keep search matches in the stored text and highlight their displayed ranges.
+            if let display = self.nagramDisplayText, display.didConvertChineseScript, let layout = self.textNode.textNode.cachedLayout, let layoutString = layout.attributedString {
+                let (matches, searchText) = findSubstringRanges(in: display.source, query: text)
+                if searchText.utf16.count == display.source.utf16.count {
+                    let displayRanges = matches.map { display.displayRange(for: NSRange($0, in: searchText)) }
+                    var seenRanges = Set<NSRange>()
+                    let layoutRanges = textLayoutRanges(layoutString: layoutString, originalText: display.text, originalRanges: displayRanges).filter { seenRanges.insert($0).inserted }
+                    let sourceRects = layout.textRangesRects(ranges: layoutRanges)
+                    rectsSet = sourceRects.isEmpty ? layout.textRangesRects(text: text) : sourceRects
+                } else {
+                    rectsSet = layout.textRangesRects(text: text)
+                }
+            } else {
+                rectsSet = self.textNode.textNode.textRangesRects(text: text)
+            }
         } else {
             rectsSet = []
         }
@@ -1603,11 +1703,21 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
         return nil
     }
     
+    // MARK: NAGRAM — Locate the converted display text using the original quote and its offset.
+    private func displayQuoteRange(layoutString: NSAttributedString, quoteText: String, offset: Int?) -> NSRange? {
+        if let display = self.nagramDisplayText, let sourceRange = findQuoteRange(string: display.source, quoteText: quoteText, offset: offset) {
+            let range = display.displayRange(for: sourceRange)
+            if let layoutRange = textLayoutRanges(layoutString: layoutString, originalText: display.text, originalRanges: [range]).first {
+                return layoutRange
+            }
+        }
+        return findQuoteRange(layoutString: layoutString, quoteText: quoteText, offset: offset)
+    }
+
     public func getQuoteRect(quote: String, offset: Int?) -> CGRect? {
         var rectsSet: [CGRect] = []
-        if !quote.isEmpty, let cachedLayout = self.textNode.textNode.cachedLayout, let string = cachedLayout.attributedString?.string {
-            
-            let range = findQuoteRange(string: string, quoteText: quote, offset: offset)
+        if !quote.isEmpty, let cachedLayout = self.textNode.textNode.cachedLayout, let layoutString = cachedLayout.attributedString {
+            let range = self.displayQuoteRange(layoutString: layoutString, quoteText: quote, offset: offset) // MARK: NAGRAM
             if let range, let rects = cachedLayout.rangeRects(in: range)?.rects, !rects.isEmpty {
                 rectsSet = rects
             }
@@ -1630,8 +1740,8 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
     
     public func updateQuoteTextHighlightState(text: String?, offset: Int?, color: UIColor, animated: Bool) {
         var rectsSet: [CGRect] = []
-        if let text = text, !text.isEmpty, let cachedLayout = self.textNode.textNode.cachedLayout, let string = cachedLayout.attributedString?.string {
-            let quoteRange = findQuoteRange(string: string, quoteText: text, offset: offset)
+        if let text = text, !text.isEmpty, let cachedLayout = self.textNode.textNode.cachedLayout, let layoutString = cachedLayout.attributedString {
+            let quoteRange = self.displayQuoteRange(layoutString: layoutString, quoteText: text, offset: offset) // MARK: NAGRAM
             if let quoteRange, let rects = cachedLayout.rangeRects(in: quoteRange)?.rects, !rects.isEmpty {
                 rectsSet = rects
             }
@@ -1662,6 +1772,22 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
         }
     }
     
+    override public func bubblelessLiftParts() -> [ChatMessageBubblelessLiftPart] {
+        let textNode = self.textNode.textNode
+        guard let layout = textNode.cachedLayout else {
+            return super.bubblelessLiftParts()
+        }
+        // The line boxes, and each quote or code background as a block.
+        let linesFrame = textNode.frame.inset(by: layout.insets)
+        var parts: [ChatMessageBubblelessLiftPart] = [.textLines(chatMessageBubblelessTextLinesFrame(nodeFrame: textNode.frame, insets: layout.insets, lineRects: layout.linesRects()))]
+        for segment in layout.segments {
+            if let blockQuoteFrame = segment.blockQuoteFrame {
+                parts.append(.block(blockQuoteFrame.offsetBy(dx: linesFrame.minX, dy: linesFrame.minY)))
+            }
+        }
+        return parts
+    }
+    
     override public func willUpdateIsExtractedToContextPreview(_ value: Bool) {
         if !value {
             if let textSelectionNode = self.textSelectionNode {
@@ -1671,10 +1797,33 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                     textSelectionNode?.highlightAreaNode.removeFromSupernode()
                     textSelectionNode?.removeFromSupernode()
                 })
+                self.removeTextSelectionKnobSurface()
             }
         }
     }
+
+    /// Over the selection node, in this node's coordinates: the knobs are laid out in the selection node's.
+    private func updateTextSelectionKnobSurfaceFrame() {
+        guard let textSelectionKnobSurface = self.textSelectionKnobSurface, let textSelectionNode = self.textSelectionNode else {
+            return
+        }
+        textSelectionKnobSurface.frame = self.containerNode.view.convert(textSelectionNode.frame, to: self.view)
+    }
+
+    private func removeTextSelectionKnobSurface() {
+        guard let textSelectionKnobSurface = self.textSelectionKnobSurface else {
+            return
+        }
+        self.textSelectionKnobSurface = nil
+        textSelectionKnobSurface.layer.animateAlpha(from: 1.0, to: 0.0, duration: 0.2, removeOnCompletion: false, completion: { [weak textSelectionKnobSurface] _ in
+            textSelectionKnobSurface?.removeFromSuperview()
+        })
+    }
     
+    override public func resignTextSelection() {
+        self.cancelTextSelection()
+    }
+
     override public func updateIsExtractedToContextPreview(_ value: Bool) {
         if value {
             if self.textSelectionNode == nil, let item = self.item, let rootNode = item.controllerInteraction.chatControllerNode() {
@@ -1688,6 +1837,9 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                     knobColor = item.presentationData.theme.theme.chat.message.outgoing.textSelectionKnobColor
                 }
                 
+                let textSelectionKnobSurface = UIView()
+                textSelectionKnobSurface.isUserInteractionEnabled = false
+                self.textSelectionKnobSurface = textSelectionKnobSurface
                 let textSelectionNode = TextSelectionNode(theme: TextSelectionTheme(selection: selectionColor, knob: knobColor, isDark: item.presentationData.theme.theme.overallDarkAppearance), strings: item.presentationData.strings, textNodeOrView: .node(self.textNode.textNode), updateIsActive: { [weak self] value in
                     self?.updateIsTextSelectionActive?(value)
                 }, present: { [weak self] c, a in
@@ -1702,8 +1854,17 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                     }
                 }, rootView: { [weak rootNode] in
                     return rootNode?.view
-                }, performAction: { [weak self] text, action in
+                }, externalKnobSurface: textSelectionKnobSurface, performAction: { [weak self] text, action in
                     guard let strongSelf = self, let item = strongSelf.item else {
+                        return
+                    }
+                    // MARK: NAGRAM — The reply controller expects offsets in the stored message.
+                    if case let .quote(range) = action, let display = strongSelf.nagramDisplayText, !display.insertedUtf16Offsets.isEmpty, display.source == item.message.text, display.text.utf16.count == strongSelf.textNode.attributedString?.length {
+                        guard let selection = strongSelf.getCurrentTextSelection(customRange: NSRange(range)) else {
+                            return
+                        }
+                        let sourceRange = selection.offset ..< (selection.offset + selection.text.utf16.count)
+                        item.controllerInteraction.performTextSelectionAction(item.message, true, NSAttributedString(string: selection.text), selection.entities, .quote(range: sourceRange))
                         return
                     }
                     item.controllerInteraction.performTextSelectionAction(item.message, true, text, nil, action)
@@ -1712,7 +1873,7 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                     guard let strongSelf = self else {
                         return
                     }
-                    if !strongSelf.displayContentsUnderSpoilers.value, let textLayout = strongSelf.textNode.textNode.cachedLayout, textLayout.segments.contains(where: { !$0.spoilers.isEmpty }), let selectionRange {
+                    if !strongSelf.spoilersAreVisible, let textLayout = strongSelf.textNode.textNode.cachedLayout, textLayout.segments.contains(where: { !$0.spoilers.isEmpty }), let selectionRange { // MARK: NAGRAM
                         for segment in textLayout.segments {
                             for (spoilerRange, _) in segment.spoilers {
                                 if let intersection = selectionRange.intersection(spoilerRange), intersection.length > 0 {
@@ -1723,7 +1884,8 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                         }
                     }
                     if let textSelectionState = strongSelf.textSelectionState {
-                        textSelectionState.set(.single(strongSelf.getSelectionState(range: selectionRange)))
+                        // MARK: NAGRAM — Use text offsets with custom emoji placeholders expanded.
+                        textSelectionState.set(.single(strongSelf.getSelectionState(range: strongSelf.textSelectionNode?.getSelection())))
                     }
                 }
                 
@@ -1747,8 +1909,18 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                 if item.message.containsSecretMedia {
                     enableQuote = false
                 }
+                // A quote is a reply, and a reply to an EphemeralLocal message goes to its bot, which is unknown when
+                // it is not stored.
+                if item.message.id.namespace == Namespaces.Message.EphemeralLocal, ephemeralReplyBotPeerId(item.message, accountPeerId: item.context.account.peerId) == nil {
+                    enableQuote = false
+                }
                 if item.associatedData.translateToLanguage != nil {
                     enableQuote = false
+                }
+                if item.associatedData.hostHandlesGestures {
+                    // A feed post's card: no chat to quote into, and a part of the text can be shared.
+                    enableQuote = false
+                    textSelectionNode.enableShareForPartialSelection = true
                 }
                 
                 textSelectionNode.enableQuote = enableQuote
@@ -1760,6 +1932,9 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                 self.containerNode.insertSubnode(textSelectionNode.highlightAreaNode, belowSubnode: self.textNode.textNode)
                 textSelectionNode.frame = self.textNode.textNode.frame
                 textSelectionNode.highlightAreaNode.frame = self.textNode.textNode.frame
+                // Above everything in this node, the container included.
+                self.view.addSubview(textSelectionKnobSurface)
+                self.updateTextSelectionKnobSurfaceFrame()
             }
         } else {
             if let textSelectionNode = self.textSelectionNode {
@@ -1770,6 +1945,7 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
                     textSelectionNode?.highlightAreaNode.removeFromSupernode()
                     textSelectionNode?.removeFromSupernode()
                 })
+                self.removeTextSelectionKnobSurface()
             }
             
             if self.displayContentsUnderSpoilers.value {
@@ -1806,18 +1982,50 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
         return self.statusNode
     }
 
+    /// How far above or below its place in the bubble a sent text's node starts its flight, so that it takes over from
+    /// the input field's text (`sourceFrame`, the field's visible text view scrolled by `scrollOffset`) where that was.
+    /// `scrollOffset` only matters to a crossfade, which keeps the first lines together.
+    public static func sendTransitionTextOffsetY(sourceFrame: CGRect, scrollOffset: CGFloat, textFrame: CGRect, crossfadesFromSource: Bool) -> CGFloat {
+        if crossfadesFromSource {
+            // The input's copy flies along, so the two first lines are kept together.
+            return sourceFrame.minY - (textFrame.minY - 3.0) - scrollOffset
+        } else {
+            // The bubble wraps the text at its greater width into fewer lines than the input field. Starting from the
+            // input's first line would leave its last line several lines above the input's, an empty band under it
+            // that the text then slides down to close over the whole flight; the bubble lands bottom-first, so the
+            // bottoms are kept together instead. The field's bottom is that of its last line when it is scrolled to
+            // its end, as it is while typing (sent with the caret further up, it shows other lines, and the text
+            // starts at its end all the same). The field's text is inset there by 5.5 at the default sizes
+            // (`chatTextInputFieldVerticalInsets`), the bubble's by its text node's 5.0: the last lines agree to
+            // within a point or two.
+            return sourceFrame.maxY - textFrame.maxY
+        }
+    }
+
     public func animateFrom(sourceView: UIView, scrollOffset: CGFloat, widthDifference: CGFloat, transition: CombinedTransition) {
         self.containerNode.clipsToBounds = false
-        self.containerNode.view.addSubview(sourceView)
 
-        sourceView.layer.animateAlpha(from: 1.0, to: 0.0, duration: 0.1, removeOnCompletion: false, completion: { [weak sourceView] _ in
-            sourceView?.removeFromSuperview()
-        })
-        self.textNode.textNode.layer.animateAlpha(from: 0.0, to: 1.0, duration: 0.08)
+        // The input field wraps the text at its own width and the bubble at another, so past the first line the two
+        // copies are laid out differently, and crossfading them shows the text drawn over itself. A text of more than
+        // one line in the bubble takes over from the input field's copy at once; a single line crossfades as before
+        // (also when the narrower input field had wrapped it onto a second line).
+        let crossfadesFromSource = (self.textNode.textNode.cachedLayout?.numberOfLines ?? 0) <= 1
+        if crossfadesFromSource {
+            self.containerNode.view.addSubview(sourceView)
+
+            sourceView.layer.animateAlpha(from: 1.0, to: 0.0, duration: 0.1, removeOnCompletion: false, completion: { [weak sourceView] _ in
+                sourceView?.removeFromSuperview()
+            })
+            self.textNode.textNode.layer.animateAlpha(from: 0.0, to: 1.0, duration: 0.08)
+        } else {
+            // The text is otherwise drawn off the main thread after this frame: with no copy to cover for it, the
+            // bubble would fly with no text in it.
+            self.textNode.textNode.displayContentsImmediately()
+        }
 
         let offset = CGPoint(
             x: sourceView.frame.minX - (self.textNode.textNode.frame.minX - 0.0),
-            y: sourceView.frame.minY - (self.textNode.textNode.frame.minY - 3.0) - scrollOffset
+            y: ChatMessageTextBubbleContentNode.sendTransitionTextOffsetY(sourceFrame: sourceView.frame, scrollOffset: scrollOffset, textFrame: self.textNode.textNode.frame, crossfadesFromSource: crossfadesFromSource)
         )
 
         transition.vertical.animatePositionAdditive(layer: self.textNode.textNode.layer, offset: offset, completion: { [weak self] _ in
@@ -1826,7 +2034,9 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
             }
             self.containerNode.clipsToBounds = true
         })
-        transition.updatePosition(layer: sourceView.layer, position: CGPoint(x: sourceView.layer.position.x - offset.x, y: sourceView.layer.position.y - offset.y))
+        if crossfadesFromSource {
+            transition.updatePosition(layer: sourceView.layer, position: CGPoint(x: sourceView.layer.position.x - offset.x, y: sourceView.layer.position.y - offset.y))
+        }
 
         if let statusNode = self.statusNode {
             statusNode.layer.animateAlpha(from: 0.0, to: 1.0, duration: 0.25)
@@ -1834,15 +2044,29 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
         }
     }
     
+    // MARK: NAGRAM — Restore the saved occurrence in the text that the selection node receives.
+    private func restoreReplyQuoteSelection(_ quote: ChatControllerSubject.MessageOptionsInfo.Quote, messageText: String) {
+        let display = self.nagramDisplayText
+        let expectedText = display?.text ?? messageText
+        guard (display?.source ?? messageText).utf16.elementsEqual(messageText.utf16),
+              let range = replyQuoteSelectionRange(messageText: messageText, quoteText: quote.text, offset: quote.offset, insertedUtf16Offsets: display?.insertedUtf16Offsets ?? []),
+              let renderedText = self.textNode.attributedString?.string,
+              range.upperBound <= renderedText.utf16.count,
+              // A formatted date can replace text before or inside the selection.
+              renderedText.utf16.prefix(range.upperBound).elementsEqual(expectedText.utf16.prefix(range.upperBound)) else {
+            return
+        }
+        self.beginTextSelection(range: range, displayMenu: true)
+    }
+
     public func beginTextSelection(range: NSRange?, displayMenu: Bool = true) {
         guard let textSelectionNode = self.textSelectionNode else {
             return
         }
-        guard let string = self.textNode.textNode.cachedLayout?.attributedString else {
+        guard let string = self.textNode.attributedString else { // MARK: NAGRAM — setSelection expects expanded text offsets.
             return
         }
-        let nsString = string.string as NSString
-        let range = range ?? NSRange(location: 0, length: nsString.length)
+        let range = range ?? NSRange(location: 0, length: string.length) // MARK: NAGRAM
         textSelectionNode.setSelection(range: range, displayMenu: displayMenu)
     }
     
@@ -1887,15 +2111,16 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
         }
 
         // MARK: NAGRAM — quote must match the underlying message text.
-        // Receiving pangu inserts display-only spaces; map selection back before quoting.
+        // Map the displayed Chinese script and Pangu spaces back before quoting.
         var range = displayRange
         var substring = (string.string as NSString).substring(with: displayRange)
         var offset = displayRange.location
         var entitySource: [MessageTextEntity]? = item.message.textEntitiesAttribute?.entities
 
-        if !self.nagramPanguInsertedUtf16Offsets.isEmpty, let sourceText = self.nagramPanguSourceText {
+        if let display = self.nagramDisplayText {
+            let sourceText = display.source
             let sourceNSString = sourceText as NSString
-            let mapped = NagramPangu.reverseTransformRange(displayRange, insertedUtf16Offsets: self.nagramPanguInsertedUtf16Offsets, originalLength: sourceNSString.length)
+            let mapped = NagramPangu.reverseTransformRange(displayRange, insertedUtf16Offsets: display.insertedUtf16Offsets, originalLength: sourceNSString.length)
             let mappedRange = normalizedSelectionRange(mapped, length: sourceNSString.length)
             guard mappedRange.length > 0 else {
                 return nil
@@ -1934,5 +2159,22 @@ public class ChatMessageTextBubbleContentNode: ChatMessageBubbleContentNode {
             }
             self.containerNode.clipsToBounds = true
         })
+    }
+}
+
+extension ChatMessageTextBubbleContentNode: ChatMessageQuoteSourceContentNode {
+    public var hasTextSelection: Bool {
+        return self.getCurrentTextSelection() != nil
+    }
+
+    public func currentReplyQuote(maxLength: Int) -> EngineMessageReplyQuote? {
+        guard let textSelection = self.getCurrentTextSelection() else {
+            return nil
+        }
+        let trimmedText = trimStringWithEntities(string: textSelection.text, entities: textSelection.entities, maxLength: maxLength)
+        if trimmedText.string.isEmpty {
+            return nil
+        }
+        return EngineMessageReplyQuote(text: trimmedText.string, offset: textSelection.offset, entities: trimmedText.entities, media: nil)
     }
 }

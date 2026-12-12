@@ -1,6 +1,7 @@
 import Foundation
 import UIKit
 import Display
+import ComponentFlow
 import AsyncDisplayKit
 import SwiftSignalKit
 import TelegramPresentationData
@@ -19,7 +20,21 @@ public enum ItemListPeerActionItemColor {
     case disabled
 }
 
+/// The title's width: from `leftInset` (the icon column, the row's left inset included) to 12pt before the row's right
+/// inset (a card's edge, a safe area, iPhone Duo's strip), where `ItemListPeerItem`'s titles end; a longer title truncates.
+func itemListPeerActionTitleConstrainedWidth(params: ListViewItemLayoutParams, leftInset: CGFloat, editingOffset: CGFloat) -> CGFloat {
+    return params.width - leftInset - editingOffset - params.rightInset - 12.0
+}
+
 public class ItemListPeerActionItem: ListViewItem, ItemListItem {
+    /// The title's and the icon's colour (and the separators', the background's) animate as layer properties: the title
+    /// white, its layer tinted (its emoji in an untinted twin), the icon white and tinted. The icon must be one colour, the
+    /// title's: it is whitened whole and takes the title's tint. The host sets the change's transition on the node
+    /// (`pendingTintTransition`) before updating it, and should pass an icon that does not change between its themes (it
+    /// is whitened again for a new image). For a theme update that must not cross-fade (Profile v2's look switch). Off:
+    /// the item draws as it always has.
+    public var tintsText = false
+
     let presentationData: ItemListPresentationData
     let style: ItemListStyle
     let systemStyle: ItemListSystemStyle
@@ -128,6 +143,15 @@ public final class ItemListPeerActionItemNode: ListViewItemNode, ItemListItemNod
     
     private let iconNode: ASImageNode
     private let titleNode: TextNode
+    /// `tintsText`: the title's tint and emoji twin (`TextNodeTint`).
+    private let titleTint = TextNodeTint()
+    /// The transition the next update applies a change of the tints with (`ItemListPeerActionItem.tintsText`); used once.
+    public var pendingTintTransition: ComponentTransition?
+    /// `tintsText`: the icon drawn white, for the source image it came from.
+    private var whiteIcon: (source: UIImage, white: UIImage)?
+    /// `tintsText`: whether the icon's layer holds a tint set here (a layer's multiply colour is opaque white until set,
+    /// never nil, and white is a real tint).
+    private var iconHasTint = false
     private var additionalLabelBadgeNode: ASImageNode?
     
     private let activateArea: AccessibilityAreaNode
@@ -198,7 +222,8 @@ public final class ItemListPeerActionItemNode: ListViewItemNode, ItemListItemNod
     
     public func asyncLayout() -> (_ item: ItemListPeerActionItem, _ params: ListViewItemLayoutParams, _ neighbors: ItemListNeighbors) -> (ListViewItemNodeLayout, (Bool) -> Void) {
         let makeTitleLayout = TextNode.asyncLayout(self.titleNode)
-        
+        let makeTitleEmojiLayout = TextNode.asyncLayout(self.titleTint.twin as? TextNode)
+
         let currentItem = self.item
         
         return { [weak self] item, params, neighbors in
@@ -254,7 +279,10 @@ public final class ItemListPeerActionItemNode: ListViewItemNode, ItemListItemNod
                     textColor = item.presentationData.theme.list.itemDisabledTextColor
             }
             
-            let (titleLayout, titleApply) = makeTitleLayout(TextNodeLayoutArguments(attributedString: NSAttributedString(string: item.title, font: titleFont, textColor: textColor), backgroundColor: nil, maximumNumberOfLines: 1, truncationType: .end, constrainedSize: CGSize(width: params.width - leftInset - editingOffset, height: CGFloat.greatestFiniteMagnitude), alignment: .natural, cutout: nil, insets: UIEdgeInsets()))
+            // `tintsText`: the title white, its colour the layer's tint.
+            let titleArguments = TextNodeLayoutArguments(attributedString: NSAttributedString(string: item.title, font: titleFont, textColor: item.tintsText ? .white : textColor), backgroundColor: nil, maximumNumberOfLines: 1, truncationType: .end, constrainedSize: CGSize(width: itemListPeerActionTitleConstrainedWidth(params: params, leftInset: leftInset, editingOffset: editingOffset), height: CGFloat.greatestFiniteMagnitude), alignment: .natural, cutout: nil, insets: UIEdgeInsets())
+            let (titleLayout, titleApply) = makeTitleLayout(titleArguments)
+            let titleEmojiApply = item.tintsText && titleLayout.hasEmojiContent ? makeTitleEmojiLayout(TextNodeTint.twinArguments(titleArguments)).1 : nil
             
             let separatorHeight = UIScreenPixel
             let separatorRightInset: CGFloat = item.systemStyle == .glass ? 16.0 : 0.0
@@ -275,8 +303,22 @@ public final class ItemListPeerActionItemNode: ListViewItemNode, ItemListItemNod
                     
                     strongSelf.activateArea.frame = CGRect(origin: CGPoint(x: params.leftInset, y: 0.0), size: CGSize(width: params.width - params.leftInset - params.rightInset, height: layout.contentSize.height))
                     strongSelf.activateArea.accessibilityLabel = item.title
+                    strongSelf.activateArea.accessibilityTraits = item.action == nil ? [.button, .notEnabled] : .button
                     
-                    if let _ = updatedTheme {
+                    let tintTransition = strongSelf.pendingTintTransition ?? .immediate
+                    strongSelf.pendingTintTransition = nil
+                    if item.tintsText {
+                        // The separators and backgrounds through the tint transition (first colours at once).
+                        let separatorColor = item.style == .blocks ? item.presentationData.theme.list.itemBlocksSeparatorColor : item.presentationData.theme.list.itemPlainSeparatorColor
+                        var colored: [(CALayer, UIColor)] = [(strongSelf.topStripeNode.layer, separatorColor), (strongSelf.bottomStripeNode.layer, separatorColor), (strongSelf.highlightedBackgroundNode.layer, item.presentationData.theme.list.itemHighlightedBackgroundColor)]
+                        if !item.alwaysPlain {
+                            colored.append((strongSelf.backgroundNode.layer, item.style == .blocks ? item.presentationData.theme.list.itemBlocksBackgroundColor : item.presentationData.theme.list.plainBackgroundColor))
+                        }
+                        for (layer, color) in colored {
+                            (layer.backgroundColor == nil ? .immediate : tintTransition).setBackgroundColor(layer: layer, color: color)
+                        }
+                        strongSelf.highlightNode.backgroundColor = item.presentationData.theme.list.itemSearchHighlightColor
+                    } else if let _ = updatedTheme {
                         switch item.style {
                         case .blocks:
                             strongSelf.topStripeNode.backgroundColor = item.presentationData.theme.list.itemBlocksSeparatorColor
@@ -297,7 +339,9 @@ public final class ItemListPeerActionItemNode: ListViewItemNode, ItemListItemNod
                     }
                     
                     let _ = titleApply()
-                    
+                    let titleTwin = titleEmojiApply?()
+                    strongSelf.titleTint.apply(node: strongSelf.titleNode, twin: titleTwin, twinTextNode: titleTwin, enabled: item.tintsText, tint: item.tintsText ? textColor : nil, size: titleLayout.size, transition: tintTransition)
+
                     let transition: ContainedViewLayoutTransition
                     if animated {
                         transition = ContainedViewLayoutTransition.animated(duration: 0.4, curve: .spring)
@@ -305,7 +349,26 @@ public final class ItemListPeerActionItemNode: ListViewItemNode, ItemListItemNod
                         transition = .immediate
                     }
                     
-                    strongSelf.iconNode.image = item.icon
+                    if item.tintsText, let icon = item.icon {
+                        // The icon (drawn in the title's colour) white, its colour the layer's tint.
+                        let white: UIImage
+                        if let current = strongSelf.whiteIcon, current.source === icon {
+                            white = current.white
+                        } else {
+                            white = generateTintedImage(image: icon, color: .white) ?? icon
+                            strongSelf.whiteIcon = (icon, white)
+                        }
+                        strongSelf.iconNode.image = white
+                        (strongSelf.iconHasTint ? tintTransition : .immediate).setTintColor(layer: strongSelf.iconNode.layer, color: textColor)
+                        strongSelf.iconHasTint = true
+                    } else {
+                        strongSelf.iconNode.image = item.icon
+                        if strongSelf.iconHasTint {
+                            strongSelf.iconNode.layer.removeAnimation(forKey: "contentsMultiplyColor")
+                            strongSelf.iconNode.layer.layerTintColor = nil
+                            strongSelf.iconHasTint = false
+                        }
+                    }
                     if let image = item.icon {
                         transition.updateFrame(node: strongSelf.iconNode, frame: CGRect(origin: CGPoint(x: params.leftInset + editingOffset + floor((leftInset - params.leftInset - image.size.width) / 2.0) + iconOffset, y: floorToScreenPixels((contentSize.height - image.size.height) / 2.0)), size: image.size))
                     } else if let iconSignal = item.iconSignal {
@@ -333,7 +396,7 @@ public final class ItemListPeerActionItemNode: ListViewItemNode, ItemListItemNod
                         if strongSelf.maskNode.supernode != nil {
                             strongSelf.maskNode.removeFromSupernode()
                         }
-                        strongSelf.bottomStripeNode.frame = CGRect(origin: CGPoint(x: leftInset, y: contentSize.height - separatorHeight), size: CGSize(width: params.width - leftInset - separatorRightInset, height: separatorHeight))
+                        strongSelf.bottomStripeNode.frame = CGRect(origin: CGPoint(x: leftInset, y: contentSize.height - separatorHeight), size: CGSize(width: params.width - leftInset - params.rightInset - separatorRightInset, height: separatorHeight))
                     case .blocks:
                         if strongSelf.backgroundNode.supernode == nil {
                             strongSelf.insertSubnode(strongSelf.backgroundNode, at: 0)
@@ -377,7 +440,9 @@ public final class ItemListPeerActionItemNode: ListViewItemNode, ItemListItemNod
                         
                         strongSelf.backgroundNode.frame = CGRect(origin: CGPoint(x: 0.0, y: -min(insets.top, separatorHeight)), size: CGSize(width: params.width, height: contentSize.height + min(insets.top, separatorHeight) + min(insets.bottom, separatorHeight)))
                         strongSelf.highlightNode.frame = CGRect(origin: CGPoint(x: 0.0, y: -min(insets.top, separatorHeight)), size: CGSize(width: params.width, height: contentSize.height + min(insets.top, separatorHeight) + min(insets.bottom, separatorHeight)))
-                        strongSelf.maskNode.frame = strongSelf.backgroundNode.frame.insetBy(dx: params.leftInset, dy: 0.0)
+                        // Per side: the margins differ beside iPhone Duo's strip; equal margins give the symmetric frame.
+                        let backgroundFrame = strongSelf.backgroundNode.frame
+                        strongSelf.maskNode.frame = CGRect(x: backgroundFrame.minX + params.leftInset, y: backgroundFrame.minY, width: backgroundFrame.width - params.leftInset - params.rightInset, height: backgroundFrame.height)
                         strongSelf.topStripeNode.frame = CGRect(origin: CGPoint(x: 0.0, y: -min(insets.top, separatorHeight)), size: CGSize(width: layoutSize.width, height: separatorHeight))
                         transition.updateFrame(node: strongSelf.bottomStripeNode, frame: CGRect(origin: CGPoint(x: bottomStripeInset, y: contentSize.height + bottomStripeOffset), size: CGSize(width: layoutSize.width - bottomStripeInset - separatorRightInset - params.rightInset, height: separatorHeight)))
                     }
@@ -385,7 +450,11 @@ public final class ItemListPeerActionItemNode: ListViewItemNode, ItemListItemNod
                     let titleFrame = CGRect(origin: CGPoint(x: leftInset + editingOffset, y: floorToScreenPixels((contentSize.height - titleLayout.size.height) / 2.0) + 1.0), size: titleLayout.size)
                     transition.updateFrame(node: strongSelf.titleNode, frame: titleFrame)
                     
-                    strongSelf.highlightedBackgroundNode.frame = CGRect(origin: CGPoint(x: 0.0, y: -UIScreenPixel), size: CGSize(width: params.width, height: layout.contentSize.height + UIScreenPixel + UIScreenPixel))
+                    // Plain style: the highlight spans the full-width separator's extent (ChatListItem's rule), out of the
+                    // side safe areas and ending where the separators end when there is a right inset (iPhone Duo's strip).
+                    let highlightLeftInset: CGFloat = item.style == .plain ? params.leftInset : 0.0
+                    let highlightRightInset: CGFloat = item.style == .plain && !params.rightInset.isZero ? params.rightInset + separatorRightInset : 0.0
+                    strongSelf.highlightedBackgroundNode.frame = CGRect(origin: CGPoint(x: highlightLeftInset, y: -UIScreenPixel), size: CGSize(width: params.width - highlightLeftInset - highlightRightInset, height: layout.contentSize.height + UIScreenPixel + UIScreenPixel))
                     
                     if let additionalBadgeIcon = item.additionalBadgeIcon {
                         let additionalLabelBadgeNode: ASImageNode

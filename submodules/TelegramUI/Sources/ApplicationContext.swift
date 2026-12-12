@@ -4,7 +4,6 @@ import Intents
 import TelegramPresentationData
 import TelegramUIPreferences
 import SwiftSignalKit
-import Postbox
 import TelegramCore
 import Display
 import LegacyComponents
@@ -33,77 +32,9 @@ import PhoneNumberFormat
 import AttachmentUI
 import MinimizedContainer
 import BrowserUI
+import NewsFeedSupport
 import NagramSettings
 import NagramSettingsSignal
-
-// MARK: NAGRAM — 从桌面角标中扣除被消息屏蔽规则隐藏的未读消息。
-private func nagramFilteredUnreadBadgeAdjustment(transaction: Transaction, accountPeerId: PeerId, seedConfiguration: SeedConfiguration, inAppSettings: InAppNotificationSettings) -> Int32 {
-    var unreadPeerIds = Set(transaction.getUnreadChatListPeerIds(groupId: .root, filterPredicate: nil, additionalFilter: nil, stopOnFirstMatch: false))
-    unreadPeerIds.formUnion(transaction.getUnreadChatListPeerIds(groupId: Namespaces.PeerGroup.archive, filterPredicate: nil, additionalFilter: nil, stopOnFirstMatch: false))
-    
-    let globalNotificationSettings = transaction.getGlobalNotificationSettings()
-    var hiddenMessageCount: Int32 = 0
-    var hiddenChatCount: Int32 = 0
-    
-    for peerId in unreadPeerIds {
-        guard let readState = transaction.getCombinedPeerReadState(peerId), readState.count > 0 else {
-            continue
-        }
-        guard let peer = transaction.getPeer(peerId) else {
-            continue
-        }
-        
-        let peerTags = seedConfiguration.peerSummaryCounterTags(peer, transaction.isPeerContact(peerId: peerId))
-        guard !peerTags.isDisjoint(with: inAppSettings.totalUnreadCountIncludeTags) else {
-            continue
-        }
-        
-        let notificationPeerId: PeerId
-        if let associatedPeerId = peer.associatedPeerId, peer.associatedPeerOverridesIdentity {
-            notificationPeerId = associatedPeerId
-        } else {
-            notificationPeerId = peerId
-        }
-        guard !resolvedIsRemovedFromTotalUnreadCount(globalSettings: globalNotificationSettings, peer: peer, peerSettings: transaction.getPeerNotificationSettings(id: notificationPeerId)) else {
-            continue
-        }
-        guard let matcher = NagramSettings.shared.regexFilterMatcher(peerId: peerId.toInt64(), isOutgoing: false) else {
-            continue
-        }
-        
-        let historyView = transaction.getMessagesHistoryViewState(
-            input: .single(peerId: peerId, threadId: nil),
-            ignoreMessagesInTimestampRange: nil,
-            ignoreMessageIds: Set(),
-            count: Int(readState.count) + 10,
-            clipHoles: true,
-            anchor: .upperBound,
-            namespaces: .not(Namespaces.Message.allNonRegular)
-        )
-        var peerHiddenMessageCount: Int32 = 0
-        for entry in historyView.entries {
-            let message = entry.message
-            guard !entry.isRead, message.id.peerId == peerId, message.effectivelyIncoming(accountPeerId) else {
-                continue
-            }
-            if matcher.isHidden(text: message.text, authorPeerId: message.author?.id.id._internalGetInt64Value()) {
-                peerHiddenMessageCount += 1
-            }
-        }
-        
-        hiddenMessageCount += peerHiddenMessageCount
-        if peerHiddenMessageCount >= readState.count {
-            hiddenChatCount += 1
-        }
-    }
-    
-    switch inAppSettings.totalUnreadCountDisplayCategory {
-    case .messages:
-        return hiddenMessageCount
-    case .chats:
-        return hiddenChatCount
-    }
-}
 
 final class UnauthorizedApplicationContext {
     let sharedContext: SharedAccountContextImpl
@@ -214,15 +145,11 @@ final class AuthorizedApplicationContext {
             accountManager.sharedData(keys: [ApplicationSpecificSharedDataKeys.inAppNotificationSettings]),
             nagramRegexFiltersSignal()
         )
-        |> mapToSignal { [context = self.context] renderedCount, sharedData, _ -> Signal<Int32, NoError> in
+        |> mapToSignal { [context = self.context, nagramFilteredUnreadCache = self.nagramFilteredUnreadCache] renderedCount, sharedData, _ -> Signal<Int32, NoError> in
             let inAppSettings = sharedData.entries[ApplicationSpecificSharedDataKeys.inAppNotificationSettings]?.get(InAppNotificationSettings.self) ?? .defaultSettings
-            return context.account.postbox.transaction { transaction -> Int32 in
-                let adjustment = nagramFilteredUnreadBadgeAdjustment(
-                    transaction: transaction,
-                    accountPeerId: context.account.peerId,
-                    seedConfiguration: context.account.postbox.seedConfiguration,
-                    inAppSettings: inAppSettings
-                )
+            // MARK: NAGRAM — 从桌面角标中扣除被消息屏蔽规则隐藏的未读消息。
+            return context.engine.messages.nagramFilteredUnreadBadgeAdjustment(cache: nagramFilteredUnreadCache, includeTags: inAppSettings.totalUnreadCountIncludeTags, countsChats: inAppSettings.totalUnreadCountDisplayCategory == .chats)
+            |> map { adjustment -> Int32 in
                 return max(0, renderedCount.0 - adjustment)
             }
         }
@@ -239,8 +166,12 @@ final class AuthorizedApplicationContext {
     
     private var showCallsTab: Bool
     private var showCallsTabDisposable: Disposable?
+    private var showNewsTab: Bool
+    private var showNewsTabDisposable: Disposable?
     private var enablePostboxTransactionsDiposable: Disposable?
-    
+    private var nagramAutoReadFilteredDisposable: Disposable? // MARK: NAGRAM
+    private let nagramFilteredUnreadCache = NagramFilteredUnreadCache() // MARK: NAGRAM
+
     init(sharedApplicationContext: SharedApplicationContext, mainWindow: Window1, context: AccountContextImpl, accountManager: AccountManager<TelegramAccountManagerTypes>, showCallsTab: Bool, reinitializedNotificationSettings: @escaping () -> Void) {
         self.sharedApplicationContext = sharedApplicationContext
         
@@ -251,8 +182,15 @@ final class AuthorizedApplicationContext {
         self.lockedCoveringView = LockedWindowCoveringView(theme: presentationData.theme)
         
         self.context = context
-        
+
         self.showCallsTab = showCallsTab
+        // `context.isPremium` is the stored account peer's from the context's creation (`AccountInitialData.premium`), so
+        // under `news_feed = premium` a Premium account's tab bar is built with News, not given it once the peer is read.
+        self.showNewsTab = isNewsFeedEnabled(appConfiguration: context.currentAppConfiguration.with { $0 }, isPremium: context.isPremium)
+        // Before the root controller: its chat list comes from the factory, which follows this decision.
+        let _ = context.sharedContextImpl.latchChatListV2(appConfiguration: context.currentAppConfiguration.with { $0 }, accountId: context.account.id)
+        // Before the root controller too: its Settings tab follows this decision.
+        let _ = context.sharedContextImpl.latchSettingsV2(appConfiguration: context.currentAppConfiguration.with { $0 }, accountId: context.account.id)
         
         self.notificationController = NotificationContainerController(context: context)
         
@@ -335,7 +273,7 @@ final class AuthorizedApplicationContext {
         }
         
         if self.rootController.rootTabController == nil {
-            self.rootController.addRootControllers(showCallsTab: self.showCallsTab)
+            self.rootController.addRootControllers(showCallsTab: self.showCallsTab, showNewsTab: self.showNewsTab)
         }
         if let tabsController = self.rootController.viewControllers.first as? TabBarController, !tabsController.controllers.isEmpty, tabsController.selectedIndex >= 0 {
             let controller = tabsController.controllers[tabsController.selectedIndex]
@@ -378,7 +316,7 @@ final class AuthorizedApplicationContext {
 
         let engine = context.engine
         self.notificationMessagesDisposable.set((context.account.stateManager.notificationMessages
-        |> mapToSignal { messageList -> Signal<[([Message], PeerGroupId, Bool, MessageHistoryThreadData?)], NoError> in
+        |> mapToSignal { messageList in
             return engine.data.get(EngineDataMap(
                 messageList.compactMap { item -> TelegramEngine.EngineData.Item.Messages.ChatListIndex? in
                     if let message = item.0.first {
@@ -388,7 +326,7 @@ final class AuthorizedApplicationContext {
                     }
                 }
             ))
-            |> map { chatListIndexMap -> [([Message], PeerGroupId, Bool, MessageHistoryThreadData?)] in
+            |> map { chatListIndexMap in
                 return messageList.filter { item in
                     guard let message = item.0.first else {
                         return false
@@ -872,10 +810,10 @@ final class AuthorizedApplicationContext {
             }
         }
         self.context.account.importableContacts.set(optionalImportableContacts)
-        self.context.sharedContext.deviceContactPhoneNumbers.set(optionalImportableContacts
+        self.context.sharedContext.deviceContactPhoneNumbers.set(.single(Set()) |> then(optionalImportableContacts
         |> map { contacts in
             return Set(contacts.keys.map { cleanPhoneNumber($0.rawValue) })
-        })
+        }))
         
         let previousTheme = Atomic<PresentationTheme?>(value: nil)
         self.presentationDataDisposable = (context.sharedContext.presentationData
@@ -900,10 +838,59 @@ final class AuthorizedApplicationContext {
             if let strongSelf = self {
                 if strongSelf.showCallsTab != value {
                     strongSelf.showCallsTab = value
-                    strongSelf.rootController.updateRootControllers(showCallsTab: value)
+                    strongSelf.rootController.updateRootControllers(showCallsTab: value, showNewsTab: strongSelf.showNewsTab)
                 }
             }
         })
+
+        // `news_feed = premium` follows the account's Premium status too: the tab comes and goes with a subscription.
+        let isPremiumSignal = context.engine.data.subscribe(TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId))
+        |> map { peer -> Bool in
+            return peer?.isPremium ?? false
+        }
+        |> distinctUntilChanged
+        self.showNewsTabDisposable = (combineLatest(context.appConfiguration, isPremiumSignal)
+        |> map { appConfiguration, isPremium -> Bool in
+            return isNewsFeedEnabled(appConfiguration: appConfiguration, isPremium: isPremium)
+        }
+        |> distinctUntilChanged
+        |> deliverOnMainQueue).start(next: { [weak self] value in
+            guard let self, self.showNewsTab != value else {
+                return
+            }
+            self.showNewsTab = value
+            self.rootController.updateRootControllers(showCallsTab: self.showCallsTab, showNewsTab: value)
+        })
+
+        // MARK: NAGRAM — 被过滤的消息自动已读：未读变化或规则变化后（防抖避开冷启动高峰）分批扫描，只在开关打开且存在隐藏规则时运行。
+        // 扫描与角标共用缓存，只重读有变化的聊天。
+        let nagramEngine = self.context.engine
+        let nagramFilteredUnreadCache = self.nagramFilteredUnreadCache
+        self.nagramAutoReadFilteredDisposable = (combineLatest(
+            nagramBoolSignal("nagram.regexFilters.autoReadHidden", defaultValue: false),
+            nagramRegexFiltersSignal(),
+            nagramEngine.data.subscribe(TelegramEngine.EngineData.Item.Messages.TotalReadCounters())
+        )
+        |> mapToSignal { enabled, _, _ -> Signal<Int, NoError> in
+            guard enabled else {
+                return .complete()
+            }
+            let hasHideRules = NagramSettings.shared.regexFilterRules.contains(where: { rule in
+                guard rule.isEnabled else {
+                    return false
+                }
+                if rule.authorPeerId != nil {
+                    return true
+                }
+                return rule.action == .hide && !rule.pattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            })
+            guard hasHideRules else {
+                return .complete()
+            }
+            return .complete()
+            |> delay(2.0, queue: Queue.concurrentDefaultQueue())
+            |> then(nagramEngine.messages.nagramMarkFullyFilteredChatsAsRead(cache: nagramFilteredUnreadCache))
+        }).start()
         
         self.rootController.setForceInCallStatusBar((self.context.sharedContext as! SharedAccountContextImpl).currentCallStatusBarNode)
         if let groupCallController = self.context.sharedContext.currentGroupCallController as? VoiceChatController {
@@ -916,6 +903,8 @@ final class AuthorizedApplicationContext {
     
     deinit {
         self.context.account.postbox.clearCaches()
+        self.showNewsTabDisposable?.dispose()
+        self.nagramAutoReadFilteredDisposable?.dispose() // MARK: NAGRAM
         self.context.account.shouldKeepOnlinePresence.set(.single(false))
         self.context.account.shouldBeServiceTaskMaster.set(.single(.never))
         self.loggedOutDisposable.dispose()
@@ -938,7 +927,7 @@ final class AuthorizedApplicationContext {
         self.rootController.pushViewController(notificationsAndSoundsController(context: self.context, exceptionsList: nil))
     }
     
-    func startCall(peerId: PeerId, isVideo: Bool) {
+    func startCall(peerId: EnginePeer.Id, isVideo: Bool) {
         guard let appLockContext = self.context.sharedContext.appLockContext as? AppLockContextImpl else {
             return
         }
@@ -955,7 +944,10 @@ final class AuthorizedApplicationContext {
         }))
     }
     
-    func openChatWithPeerId(peerId: PeerId, threadId: Int64?, messageId: MessageId? = nil, activateInput: Bool = false, storyId: StoryId?, openAppIfAny: Bool = false, alwaysKeepMessageId: Bool = false) {
+    /// `completion` gets the controller the open put on the navigation stack (the chat, which may be the one already on
+    /// screen, or a forum's topic list), or nil when it opened nothing there. It may come before that controller is on
+    /// screen, and a few routes never report (a story, age verification, Saved Messages opening as a profile).
+    func openChatWithPeerId(peerId: EnginePeer.Id, threadId: Int64?, messageId: EngineMessage.Id? = nil, activateInput: Bool = false, storyId: EngineStoryId?, openAppIfAny: Bool = false, alwaysKeepMessageId: Bool = false, completion: @escaping (ViewController?) -> Void = { _ in }) {
         if let storyId {
             var controllers = self.rootController.viewControllers
             controllers = controllers.filter { c in
@@ -966,9 +958,13 @@ final class AuthorizedApplicationContext {
             }
             self.rootController.setViewControllers(controllers, animated: false)
             
-            self.rootController.chatListController?.openStoriesFromNotification(peerId: storyId.peerId, storyId: storyId.id)
+            if let chatListController = self.rootController.chatListController {
+                chatListController.openStoriesFromNotification(peerId: storyId.peerId, storyId: storyId.id)
+            } else {
+                completion(nil)
+            }
         } else {
-            var visiblePeerId: PeerId?
+            var visiblePeerId: EnginePeer.Id?
             if let controller = self.rootController.topViewController as? ChatControllerImpl, controller.chatLocation.peerId == peerId, controller.chatLocation.threadId == threadId {
                 visiblePeerId = peerId
             }
@@ -994,6 +990,7 @@ final class AuthorizedApplicationContext {
                     isOutgoingMessage
                 ).start(next: { peer, isOutgoingMessage in
                     guard let peer = peer else {
+                        completion(nil)
                         return
                     }
                     
@@ -1022,10 +1019,17 @@ final class AuthorizedApplicationContext {
                             payload: nil,
                             verifyAgeCompletion: nil
                         )
+                        completion(nil)
                     } else {
-                        self.context.sharedContext.navigateToChatController(NavigateToChatControllerParams(navigationController: self.rootController, context: self.context, chatLocation: chatLocation, subject: alwaysKeepMessageId || isOutgoingMessage ? messageId.flatMap { .message(id: .id($0), highlight: ChatControllerSubject.MessageHighlight(quote: nil), timecode: nil, setupReply: false) } : nil, activateInput: activateInput ? .text : nil))
+                        self.context.sharedContext.navigateToChatController(NavigateToChatControllerParams(navigationController: self.rootController, context: self.context, chatLocation: chatLocation, subject: alwaysKeepMessageId || isOutgoingMessage ? messageId.flatMap { .message(id: .id($0), highlight: ChatControllerSubject.MessageHighlight(quote: nil), timecode: nil, setupReply: false) } : nil, activateInput: activateInput ? .text : nil, completion: { controller in
+                            completion(controller)
+                        }, chatListCompletion: { controller in
+                            completion(controller)
+                        }))
                     }
                 })
+            } else {
+                completion(nil)
             }
         }
     }

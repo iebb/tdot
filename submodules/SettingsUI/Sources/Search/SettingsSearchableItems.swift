@@ -32,6 +32,7 @@ import PeerSelectionScreen
 import DeviceModel
 // MARK: NAGRAM — Nagram 设置项加入设置搜索
 import NagramSettingsUI
+import DebugSettingsUI
 
 enum SettingsSearchableItemIcon {
     case profile
@@ -1032,16 +1033,12 @@ private func myProfileSearchableItems(context: AccountContext) -> [SettingsSearc
                     guard let peer = peer else {
                         return
                     }
-                    let controller = context.sharedContext.makePeerInfoController(
-                        context: context,
-                        updatedPresentationData: nil,
-                        peer: peer,
-                        mode: .myProfile,
-                        avatarInitiallyExpanded: false,
-                        fromChat: false,
-                        requestsContext: nil
-                    )
-                    present(.push, controller)
+                    // Not on the main actor. No source: the search's screen isn't known here.
+                    Task { @MainActor in
+                        context.sharedContext.pushPeerInfoController(context: context, peer: peer, mode: .myProfile, push: { controller in
+                            present(.push, controller)
+                        })
+                    }
                 })
             }
         )
@@ -1058,21 +1055,18 @@ private func myProfileSearchableItems(context: AccountContext) -> [SettingsSearc
                     guard let peer = peer else {
                         return
                     }
-                    let controller = context.sharedContext.makePeerInfoController(
-                        context: context,
-                        updatedPresentationData: nil,
-                        peer: peer,
-                        mode: .myProfile,
-                        avatarInitiallyExpanded: false,
-                        fromChat: false,
-                        requestsContext: nil
-                    )
-                    present(.push, controller)
+                    // Not on the main actor. No source: the search's screen isn't known here. Edit mode starts after the
+                    // push, a turn later as before, in the same continuation.
+                    Task { @MainActor in
+                        context.sharedContext.pushPeerInfoController(context: context, peer: peer, mode: .myProfile, push: { controller in
+                            present(.push, controller)
 
-                    Queue.mainQueue().justDispatch {
-                        if let controller = controller as? PeerInfoScreen {
-                            controller.activateEdit()
-                        }
+                            Queue.mainQueue().justDispatch {
+                                if let controller = controller as? PeerInfoScreen {
+                                    controller.activateEdit()
+                                }
+                            }
+                        })
                     }
                 })
             }
@@ -1092,16 +1086,12 @@ private func myProfileSearchableItems(context: AccountContext) -> [SettingsSearc
                     guard let peer = peer else {
                         return
                     }
-                    let controller = context.sharedContext.makePeerInfoController(
-                        context: context,
-                        updatedPresentationData: nil,
-                        peer: peer,
-                        mode: .myProfileGifts,
-                        avatarInitiallyExpanded: false,
-                        fromChat: false,
-                        requestsContext: nil
-                    )
-                    present(.push, controller)
+                    // Not on the main actor. No source: the search's screen isn't known here.
+                    Task { @MainActor in
+                        context.sharedContext.pushPeerInfoController(context: context, peer: peer, mode: .myProfileGifts, push: { controller in
+                            present(.push, controller)
+                        })
+                    }
                 })
             }
         )
@@ -3224,7 +3214,7 @@ private func dataSearchableItems(context: AccountContext) -> [SettingsSearchable
                 }
             }
             
-            present(.push, DataUsageScreen(context: context, stats: stats, mediaAutoDownloadSettings: mediaAutoDownloadSettings, makeAutodownloadSettingsController: { isCellular in
+            present(.push, DataUsageScreen(context: context, stats: stats, mediaAutoDownloadSettings: mediaAutoDownloadSettings, showsCellularAutoDownloadSettings: currentDeviceHasCellularCapability(), makeAutodownloadSettingsController: { isCellular in
                 return autodownloadMediaConnectionTypeController(context: context, connectionType: isCellular ? .cellular : .wifi)
             }, focusOnItemTag: itemTag))
         })
@@ -3344,6 +3334,7 @@ private func dataSearchableItems(context: AccountContext) -> [SettingsSearchable
             alternate: synonyms(strings.SettingsSearch_Synonyms_Data_AutoDownloadUsingCellular),
             icon: icon,
             breadcrumbs: [strings.Settings_ChatSettings, strings.ChatSettings_AutoDownloadTitle.capitalized],
+            isVisible: currentDeviceHasCellularCapability(),
             present: { context, _, present in
                 presentAutodownloadMediaSettings(context, present, .cellular, nil)
             }
@@ -3587,14 +3578,17 @@ private func dataSearchableItems(context: AccountContext) -> [SettingsSearchable
                 presentSaveIncomingMediaSettings(context, present, .channels, .deleteExceptions)
             }
         ),
+        // "Use Less Data for Calls" is gone (no call engine read it); its link (tg://settings/data/less-data-calls)
+        // still opens Data and Storage, and search no longer lists it.
         SettingsSearchableItem(
             id: "data/less-data-calls",
             title: strings.CallSettings_UseLessData,
             alternate: synonyms(strings.SettingsSearch_Synonyms_Data_CallsUseLessData),
             icon: icon,
             breadcrumbs: [strings.Settings_ChatSettings, strings.Settings_CallSettings],
+            isVisible: false,
             present: { context, _, present in
-                presentDataSettings(context, present, .useLessVoiceData)
+                presentDataSettings(context, present, nil)
             }
         ),
         SettingsSearchableItem(
@@ -4094,6 +4088,19 @@ private func appearanceSearchableItems(context: AccountContext) -> [SettingsSear
             )
         )
     }
+    // Without bubbles Appearance hides Chat Themes and Chat Background, so search leaves out their screens too.
+    if !context.sharedContext.currentPresentationData.with({ $0 }).chatBubbleCorners.bubbleMode {
+        let hiddenIds: Set<AnyHashable> = [
+            "appearance/wallpapers",
+            "appearance/wallpapers/edit",
+            "appearance/wallpapers/set",
+            "appearance/wallpapers/choose-photo",
+            "appearance/themes",
+            "appearance/themes/edit",
+            "appearance/themes/create"
+        ]
+        items = items.filter { !hiddenIds.contains($0.id) }
+    }
     return items
 }
 
@@ -4398,6 +4405,16 @@ func settingsSearchableItems(
         let strings = context.sharedContext.currentPresentationData.with { $0 }.strings
         
         var allItems: [SettingsSearchableItem] = []
+
+        allItems.append(SettingsSearchableItem(
+            id: "debug/crash_reports",
+            title: "Crash Logs",
+            icon: .support,
+            breadcrumbs: ["Debug Settings"],
+            present: { context, _, present in
+                present(.push, crashReportsController(sharedContext: context.sharedContext, context: context))
+            }
+        ))
         
         let profileItems = profileSearchableItems(context: context, canAddAccount: canAddAccount)
         allItems.append(contentsOf: profileItems)

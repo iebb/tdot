@@ -1,6 +1,5 @@
 import Foundation
 import AsyncDisplayKit
-import Postbox
 import TelegramCore
 import SwiftSignalKit
 import Display
@@ -13,6 +12,7 @@ import TelegramUIPreferences
 import AccountContext
 import CallKit
 import PhoneNumberFormat
+import OverlayStatusController
 
 private func callKitIntegrationIfEnabled(_ integration: CallKitIntegration?, settings: VoiceCallSettings?) -> CallKitIntegration?  {
     let enabled = settings?.enableSystemIntegration ?? true
@@ -105,6 +105,9 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
     }
     
     private let startCallDisposable = MetaDisposable()
+    // A joined group call's kind, asked for when the cached call lacks it (`GroupCallMediaPath.resolvedStreamKind`).
+    // Kept apart from `startCallDisposable`: a known kind answers synchronously, inside the join that it then holds.
+    private let groupCallKindLookup = GroupCallKindLookup()
     
     private var proxyServer: ProxyServerSettings?
     private var proxyServerDisposable: Disposable?
@@ -198,24 +201,24 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
         }
         
         self.ringingStatesDisposable = (combineLatest(ringingStatesByAccount, enableCallKit, enabledMicrophoneAccess)
-        |> mapToSignal { ringingStatesByAccount, enableCallKit, enabledMicrophoneAccess -> Signal<([(AccountContext, Peer, CallSessionRingingState, Bool, NetworkType)], Bool), NoError> in
+        |> mapToSignal { ringingStatesByAccount, enableCallKit, enabledMicrophoneAccess -> Signal<([(AccountContext, EnginePeer, CallSessionRingingState, Bool, NetworkType)], Bool), NoError> in
             if ringingStatesByAccount.isEmpty {
                 return .single(([], enableCallKit && enabledMicrophoneAccess))
             } else {
-                return combineLatest(ringingStatesByAccount.map { context, state, networkType -> Signal<(AccountContext, Peer, CallSessionRingingState, Bool, NetworkType)?, NoError> in
+                return combineLatest(ringingStatesByAccount.map { context, state, networkType -> Signal<(AccountContext, EnginePeer, CallSessionRingingState, Bool, NetworkType)?, NoError> in
                     return context.engine.data.get(
                         TelegramEngine.EngineData.Item.Peer.Peer(id: state.peerId),
                         TelegramEngine.EngineData.Item.Peer.IsContact(id: state.peerId)
                     )
-                    |> map { peer, isContact -> (AccountContext, Peer, CallSessionRingingState, Bool, NetworkType)? in
+                    |> map { peer, isContact -> (AccountContext, EnginePeer, CallSessionRingingState, Bool, NetworkType)? in
                         if let peer = peer {
-                            return (context, peer._asPeer(), state, isContact, networkType)
+                            return (context, peer, state, isContact, networkType)
                         } else {
                             return nil
                         }
                     }
                 })
-                |> map { ringingStatesByAccount -> ([(AccountContext, Peer, CallSessionRingingState, Bool, NetworkType)], Bool) in
+                |> map { ringingStatesByAccount -> ([(AccountContext, EnginePeer, CallSessionRingingState, Bool, NetworkType)], Bool) in
                     return (ringingStatesByAccount.compactMap({ $0 }), enableCallKit && enabledMicrophoneAccess)
                 }
             }
@@ -229,11 +232,11 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
                 return .single(false)
             }
             
-            var peerId: PeerId?
+            var peerId: EnginePeer.Id?
             if let maybePeerId = maybePeerId {
                 peerId = maybePeerId
             } else if let userId = Int64(handle) {
-                peerId = PeerId(namespace: Namespaces.Peer.CloudUser, id: PeerId.Id._internalFromInt64Value(userId))
+                peerId = EnginePeer.Id(namespace: Namespaces.Peer.CloudUser, id: EnginePeer.Id.Id._internalFromInt64Value(userId))
             }
             guard let peerId = peerId else {
                 return .single(false)
@@ -317,7 +320,7 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
         self.isConferenceReadyDisposable?.dispose()
     }
     
-    private func ringingStatesUpdated(_ ringingStates: [(AccountContext, Peer, CallSessionRingingState, Bool, NetworkType)], enableCallKit: Bool) {
+    private func ringingStatesUpdated(_ ringingStates: [(AccountContext, EnginePeer, CallSessionRingingState, Bool, NetworkType)], enableCallKit: Bool) {
         if let firstState = ringingStates.first {
             if self.currentCall == nil && self.currentGroupCall == nil {
                 self.currentCallDisposable.set((combineLatest(
@@ -325,7 +328,7 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
                         TelegramEngine.EngineData.Item.Configuration.ApplicationSpecificPreference(key: PreferencesKeys.voipConfiguration),
                         TelegramEngine.EngineData.Item.Configuration.ApplicationSpecificPreference(key: PreferencesKeys.appConfiguration)
                     ) |> take(1),
-                    accountManager.sharedData(keys: [SharedDataKeys.autodownloadSettings, ApplicationSpecificSharedDataKeys.experimentalUISettings]) |> take(1)
+                    accountManager.sharedData(keys: [ApplicationSpecificSharedDataKeys.experimentalUISettings]) |> take(1)
                 )
                 |> deliverOnMainQueue).start(next: { [weak self] preferences, sharedData in
                     guard let strongSelf = self else {
@@ -336,7 +339,6 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
                     }
 
                     let configuration = preferences.0?.get(VoipConfiguration.self) ?? .defaultValue
-                    let autodownloadSettings = sharedData.entries[SharedDataKeys.autodownloadSettings]?.get(AutodownloadSettings.self) ?? .defaultSettings
                     let experimentalSettings = sharedData.entries[ApplicationSpecificSharedDataKeys.experimentalUISettings]?.get(ExperimentalUISettings.self) ?? .defaultSettings
                     let appConfiguration = preferences.1?.get(AppConfiguration.self) ?? AppConfiguration.defaultValue
 
@@ -346,14 +348,13 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
                         callSessionManager: firstState.0.account.callSessionManager,
                         callKitIntegration: enableCallKit ? callKitIntegrationIfEnabled(strongSelf.callKitIntegration, settings: strongSelf.callSettings) : nil,
                         serializedData: configuration.serializedData,
-                        dataSaving: effectiveDataSaving(for: strongSelf.callSettings, autodownloadSettings: autodownloadSettings),
                         getDeviceAccessData: strongSelf.getDeviceAccessData,
                         initialState: nil,
                         internalId: firstState.2.id,
                         peerId: firstState.2.peerId,
                         isOutgoing: false,
                         incomingConferenceSource: firstState.2.conferenceSource,
-                        peer: EnginePeer(firstState.1),
+                        peer: firstState.1,
                         proxyServer: strongSelf.proxyServer,
                         auxiliaryServers: [],
                         currentNetworkType: firstState.4,
@@ -374,7 +375,7 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
                         TelegramEngine.EngineData.Item.Configuration.ApplicationSpecificPreference(key: PreferencesKeys.voipConfiguration),
                         TelegramEngine.EngineData.Item.Configuration.ApplicationSpecificPreference(key: PreferencesKeys.appConfiguration)
                     ) |> take(1),
-                    accountManager.sharedData(keys: [SharedDataKeys.autodownloadSettings, ApplicationSpecificSharedDataKeys.experimentalUISettings]) |> take(1)
+                    accountManager.sharedData(keys: [ApplicationSpecificSharedDataKeys.experimentalUISettings]) |> take(1)
                 )
                 |> deliverOnMainQueue).start(next: { [weak self] preferences, sharedData in
                     guard let strongSelf = self else {
@@ -385,7 +386,6 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
                     }
 
                     let configuration = preferences.0?.get(VoipConfiguration.self) ?? .defaultValue
-                    let autodownloadSettings = sharedData.entries[SharedDataKeys.autodownloadSettings]?.get(AutodownloadSettings.self) ?? .defaultSettings
                     let experimentalSettings = sharedData.entries[ApplicationSpecificSharedDataKeys.experimentalUISettings]?.get(ExperimentalUISettings.self) ?? .defaultSettings
                     let appConfiguration = preferences.1?.get(AppConfiguration.self) ?? AppConfiguration.defaultValue
                     
@@ -395,14 +395,13 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
                         callSessionManager: firstState.0.account.callSessionManager,
                         callKitIntegration: enableCallKit ? callKitIntegrationIfEnabled(strongSelf.callKitIntegration, settings: strongSelf.callSettings) : nil,
                         serializedData: configuration.serializedData,
-                        dataSaving: effectiveDataSaving(for: strongSelf.callSettings, autodownloadSettings: autodownloadSettings),
                         getDeviceAccessData: strongSelf.getDeviceAccessData,
                         initialState: nil,
                         internalId: firstState.2.id,
                         peerId: firstState.2.peerId,
                         isOutgoing: false,
                         incomingConferenceSource: firstState.2.conferenceSource,
-                        peer: EnginePeer(firstState.1),
+                        peer: firstState.1,
                         proxyServer: strongSelf.proxyServer,
                         auxiliaryServers: [],
                         currentNetworkType: firstState.4,
@@ -428,7 +427,7 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
         }
     }
     
-    public func requestCall(context: AccountContext, peerId: PeerId, isVideo: Bool, endCurrentIfAny: Bool) -> RequestCallResult {
+    public func requestCall(context: AccountContext, peerId: EnginePeer.Id, isVideo: Bool, endCurrentIfAny: Bool) -> RequestCallResult {
         var alreadyInCallType: CallAlreadyInProgressType?
         
         if let call = self.currentCall {
@@ -454,6 +453,7 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
                 guard let strongSelf = self else {
                     return
                 }
+                strongSelf.cancelPendingGroupCallJoin()
                 let (presentationData, present, openSettings) = strongSelf.getDeviceAccessData()
                 
                 let accessEnabledSignal: Signal<Bool, NoError> = Signal { subscriber in
@@ -481,11 +481,11 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
                 |> runOn(Queue.mainQueue())
                 let postbox = context.account.postbox
                 strongSelf.startCallDisposable.set((accessEnabledSignal
-                |> mapToSignal { accessEnabled -> Signal<(Peer?, String?), NoError> in
+                |> mapToSignal { accessEnabled -> Signal<(EnginePeer?, String?), NoError> in
                     if !accessEnabled {
                         return .single((nil, nil))
                     }
-                    return postbox.transaction { transaction -> (Peer?, String?) in
+                    return postbox.transaction { transaction -> (EnginePeer?, String?) in
                         var foundLocalId: String?
                         transaction.enumerateDeviceContactImportInfoItems({ _, value in
                             if let value = value as? TelegramDeviceContactImportedData {
@@ -502,7 +502,7 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
                             return true
                         })
                         
-                        return (transaction.getPeer(peerId), foundLocalId)
+                        return (transaction.getPeer(peerId).flatMap(EnginePeer.init), foundLocalId)
                     }
                 }
                 |> deliverOnMainQueue).start(next: { peer, localContactId in
@@ -510,7 +510,7 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
                         return
                     }
                     var phoneNumber: String?
-                    if let peer = peer as? TelegramUser, let phone = peer.phone {
+                    if case let .user(peer) = peer, let phone = peer.phone {
                         phoneNumber = formatPhoneNumber(context: context, number: phone)
                     }
                     strongSelf.callKitIntegration?.startCall(context: context, peerId: peerId, phoneNumber: phoneNumber, localContactId: localContactId, isVideo: isVideo, displayTitle: peer.debugDisplayTitle, completion: { [weak self] error in
@@ -558,6 +558,7 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
                 guard let strongSelf = self else {
                     return
                 }
+                strongSelf.cancelPendingGroupCallJoin()
                 let _ = strongSelf.startCall(context: context, peerId: peerId, isVideo: isVideo).start()
             }
             if let currentCall = self.currentCall {
@@ -591,7 +592,7 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
     
     private func startCall(
         context: AccountContext,
-        peerId: PeerId,
+        peerId: EnginePeer.Id,
         isVideo: Bool,
         internalId: CallSessionInternalId = CallSessionInternalId()
     ) -> Signal<Bool, NoError> {
@@ -650,7 +651,7 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
                     TelegramEngine.EngineData.Item.Configuration.ApplicationSpecificPreference(key: PreferencesKeys.voipConfiguration),
                     TelegramEngine.EngineData.Item.Configuration.ApplicationSpecificPreference(key: PreferencesKeys.appConfiguration)
                 ) |> take(1),
-                accountManager.sharedData(keys: [SharedDataKeys.autodownloadSettings, ApplicationSpecificSharedDataKeys.experimentalUISettings]) |> take(1),
+                accountManager.sharedData(keys: [ApplicationSpecificSharedDataKeys.experimentalUISettings]) |> take(1),
                 areVideoCallsAvailable
             )
             |> deliverOnMainQueue
@@ -661,7 +662,6 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
                     }
 
                     let configuration = preferences.0?.get(VoipConfiguration.self) ?? .defaultValue
-                    let autodownloadSettings = sharedData.entries[SharedDataKeys.autodownloadSettings]?.get(AutodownloadSettings.self) ?? .defaultSettings
                     let appConfiguration = preferences.1?.get(AppConfiguration.self) ?? AppConfiguration.defaultValue
                     
                     let isVideoPossible: Bool = areVideoCallsAvailable
@@ -677,7 +677,6 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
                             settings: strongSelf.callSettings
                         ),
                         serializedData: configuration.serializedData,
-                        dataSaving: effectiveDataSaving(for: strongSelf.callSettings, autodownloadSettings: autodownloadSettings),
                         getDeviceAccessData: strongSelf.getDeviceAccessData,
                         initialState: nil,
                         internalId: internalId,
@@ -705,6 +704,9 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
     }
     
     private func updateCurrentCall(_ value: PresentationCallImpl?) {
+        if value != nil {
+            self.cancelPendingGroupCallJoin()
+        }
         let wasEmpty = self.currentCallValue == nil
         let isEmpty = value == nil
         if wasEmpty && !isEmpty {
@@ -761,6 +763,9 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
     }
     
     private func updateCurrentGroupCall(_ value: VideoChatCall?) {
+        if value != nil {
+            self.cancelPendingGroupCallJoin()
+        }
         let wasEmpty = self.currentGroupCallValue == nil
         let isEmpty = value == nil
         if wasEmpty && !isEmpty {
@@ -846,7 +851,7 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
         }
     }
     
-    private func requestScheduleGroupCall(accountContext: AccountContext, peerId: PeerId, internalId: CallSessionInternalId = CallSessionInternalId(), parentController: ViewController) -> Signal<Bool, NoError> {
+    private func requestScheduleGroupCall(accountContext: AccountContext, peerId: EnginePeer.Id, internalId: CallSessionInternalId = CallSessionInternalId(), parentController: ViewController) -> Signal<Bool, NoError> {
         let (presentationData, present, openSettings) = self.getDeviceAccessData()
         
         let isVideo = false
@@ -932,8 +937,9 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
         }
     }
     
-    public func scheduleGroupCall(context: AccountContext, peerId: PeerId, endCurrentIfAny: Bool, parentController: ViewController) -> RequestScheduleGroupCallResult {
+    public func scheduleGroupCall(context: AccountContext, peerId: EnginePeer.Id, endCurrentIfAny: Bool, parentController: ViewController) -> RequestScheduleGroupCallResult {
         let begin: () -> Void = { [weak self, weak parentController] in
+            self?.cancelPendingGroupCallJoin()
             guard let parentController else {
                 return
             }
@@ -982,21 +988,61 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
         return .success
     }
     
-    public func joinGroupCall(context: AccountContext, peerId: PeerId, invite: String?, requestJoinAsPeerId: ((@escaping (PeerId?) -> Void) -> Void)?, initialCall: EngineGroupCallDescription, endCurrentIfAny: Bool) -> JoinGroupCallManagerResult {
+    // Another call starting, or becoming current, ends a group call join that is still asking for the call's kind.
+    private func cancelPendingGroupCallJoin() {
+        self.groupCallKindLookup.cancel()
+    }
+    
+    public func joinGroupCall(context: AccountContext, peerId: EnginePeer.Id, invite: String?, requestJoinAsPeerId: ((@escaping (EnginePeer.Id?) -> Void) -> Void)?, initialCall: EngineGroupCallDescription, endCurrentIfAny: Bool) -> JoinGroupCallManagerResult {
         let begin: () -> Void = { [weak self] in
-            if let requestJoinAsPeerId = requestJoinAsPeerId, (initialCall.isStream == nil || initialCall.isStream == false) {
-                requestJoinAsPeerId({ joinAsPeerId in
-                    guard let self else {
-                        return
+            guard let self else {
+                return
+            }
+            // The call's media path is chosen at creation from its kind, so an unknown kind is asked for first.
+            self.groupCallKindLookup.start(GroupCallMediaPath.resolvedStreamKind(cached: initialCall.isStream, lookup: {
+                // With the peer, the answer also refreshes the cached call, so the next join knows the kind.
+                return context.engine.calls.getCurrentGroupCall(reference: .id(id: initialCall.id, accessHash: initialCall.accessHash), peerId: peerId)
+                |> map { summary -> Bool? in
+                    return summary?.info.isStream
+                }
+                |> `catch` { _ -> Signal<Bool?, NoError> in
+                    return .single(nil)
+                }
+            }), progressDelay: 0.35, showProgress: { [weak self] cancel in
+                guard let self else {
+                    return EmptyDisposable
+                }
+                let (presentationData, present, _) = self.getDeviceAccessData()
+                let controller = OverlayStatusController(theme: presentationData.theme, type: .loading(cancelled: cancel))
+                present(controller, nil)
+                return ActionDisposable { [weak controller] in
+                    Queue.mainQueue().async {
+                        controller?.dismiss()
                     }
-                    self.startCallDisposable.set(self.startGroupCall(accountContext: context, peerId: peerId, invite: invite, joinAsPeerId: joinAsPeerId, initialCall: initialCall).startStrict())
-                })
-            } else {
+                }
+            }, completion: { [weak self] isStream in
                 guard let self else {
                     return
                 }
-                self.startCallDisposable.set(self.startGroupCall(accountContext: context, peerId: peerId, invite: invite, joinAsPeerId: nil, initialCall: initialCall).startStrict())
-            }
+                let resolvedCall = EngineGroupCallDescription(
+                    id: initialCall.id,
+                    accessHash: initialCall.accessHash,
+                    title: initialCall.title,
+                    scheduleTimestamp: initialCall.scheduleTimestamp,
+                    subscribedToScheduled: initialCall.subscribedToScheduled,
+                    isStream: isStream
+                )
+                if let requestJoinAsPeerId = requestJoinAsPeerId, !isStream {
+                    requestJoinAsPeerId({ [weak self] joinAsPeerId in
+                        guard let self else {
+                            return
+                        }
+                        self.startCallDisposable.set(self.startGroupCall(accountContext: context, peerId: peerId, invite: invite, joinAsPeerId: joinAsPeerId, initialCall: resolvedCall).startStrict())
+                    })
+                } else {
+                    self.startCallDisposable.set(self.startGroupCall(accountContext: context, peerId: peerId, invite: invite, joinAsPeerId: nil, initialCall: resolvedCall).startStrict())
+                }
+            })
         }
         
         if let currentGroupCall = self.currentGroupCallValue {
@@ -1043,58 +1089,18 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
     
     private func startGroupCall(
         accountContext: AccountContext,
-        peerId: PeerId,
+        peerId: EnginePeer.Id,
         invite: String?,
-        joinAsPeerId: PeerId?,
+        joinAsPeerId: EnginePeer.Id?,
         initialCall: EngineGroupCallDescription,
         internalId: CallSessionInternalId = CallSessionInternalId()
     ) -> Signal<Bool, NoError> {
-        let (presentationData, present, openSettings) = self.getDeviceAccessData()
-        
-        let isVideo = false
-        
-        let accessEnabledSignal: Signal<Bool, NoError> = Signal { subscriber in
-            if let isStream = initialCall.isStream, isStream {
-                subscriber.putNext(true)
-                subscriber.putCompletion()
-                
-                return EmptyDisposable
-            }
-            
-            DeviceAccess.authorizeAccess(to: .microphone(.voiceCall), presentationData: presentationData, present: { c, a in
-                present(c, a)
-            }, openSettings: {
-                openSettings()
-            }, { value in
-                if isVideo && value {
-                    DeviceAccess.authorizeAccess(to: .camera(.videoCall), presentationData: presentationData, present: { c, a in
-                        present(c, a)
-                    }, openSettings: {
-                        openSettings()
-                    }, { value in
-                        subscriber.putNext(value)
-                        subscriber.putCompletion()
-                    })
-                } else {
-                    subscriber.putNext(value)
-                    subscriber.putCompletion()
-                }
-            })
-            return EmptyDisposable
-        }
-        |> runOn(Queue.mainQueue())
-        
-        return combineLatest(queue: .mainQueue(),
-            accessEnabledSignal,
-            accountContext.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: peerId))
-        )
+        // Joining must not require the microphone: a video chat is joined muted and a live stream never records.
+        // Asking for it belongs to unmuting, so a denied or undetermined microphone does not stop the join here.
+        return accountContext.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: peerId))
         |> deliverOnMainQueue
-        |> mapToSignal { [weak self] accessEnabled, peer -> Signal<Bool, NoError> in
+        |> mapToSignal { [weak self] peer -> Signal<Bool, NoError> in
             guard let strongSelf = self else {
-                return .single(false)
-            }
-            
-            if !accessEnabled {
                 return .single(false)
             }
 
@@ -1143,7 +1149,8 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
             conferenceSourceId: nil,
             isConference: false,
             beginWithVideo: false,
-            sharedAudioContext: nil
+            sharedAudioContext: nil,
+            isRtmpStream: initialCall.isStream ?? false
         )
         self.updateCurrentGroupCall(.group(call))
     }
@@ -1157,7 +1164,7 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
         endCurrentIfAny: Bool,
         unmuteByDefault: Bool
     ) -> JoinGroupCallManagerResult {
-        let begin: () -> Void = { [weak self] in
+        let createCall: (Bool) -> Void = { [weak self] unmuteByDefault in
             guard let self else {
                 return
             }
@@ -1192,6 +1199,37 @@ public final class PresentationCallManagerImpl: PresentationCallManager {
                 let _ = call.invitePeer(peerId, isVideo: beginWithVideo)
             }
             self.updateCurrentGroupCall(.group(call))
+        }
+        let begin: () -> Void = { [weak self] in
+            guard let self else {
+                return
+            }
+            self.cancelPendingGroupCallJoin()
+            // Joining with the microphone on asks for access before the call's audio starts; without it the call still
+            // joins, muted. A grant here keeps the microphone on, as the call was started with it on; only a grant asked
+            // for mid-call leaves the call muted (GroupCallMicrophoneAccessGate). A newer start (startCallDisposable)
+            // supersedes a pending request.
+            if unmuteByDefault && DeviceAccess.isMicrophoneAccessAuthorized() != true {
+                let (presentationData, present, openSettings) = self.getDeviceAccessData()
+                let accessEnabledSignal: Signal<Bool, NoError> = Signal { subscriber in
+                    DeviceAccess.authorizeAccess(to: .microphone(.voiceCall), presentationData: presentationData, present: { c, a in
+                        present(c, a)
+                    }, openSettings: {
+                        openSettings()
+                    }, { value in
+                        subscriber.putNext(value)
+                        subscriber.putCompletion()
+                    })
+                    return EmptyDisposable
+                }
+                |> runOn(Queue.mainQueue())
+                self.startCallDisposable.set((accessEnabledSignal
+                |> deliverOnMainQueue).startStrict(next: { value in
+                    createCall(value)
+                }))
+            } else {
+                createCall(unmuteByDefault)
+            }
         }
         
         if let currentGroupCall = self.currentGroupCallValue {

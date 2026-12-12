@@ -24,7 +24,7 @@ final class ChatSendMessageRichTextPreview: ChatSendMessageContextScreenRichText
         return self.pageView
     }
 
-    init(context: AccountContext, instantPage: InstantPage) {
+    init(context: AccountContext, peerId: EnginePeer.Id?, instantPage: InstantPage) { // MARK: NAGRAM
         self.context = context
         self.instantPage = instantPage
 
@@ -54,7 +54,7 @@ final class ChatSendMessageRichTextPreview: ChatSendMessageContextScreenRichText
         let renderContext = InstantPageV2RenderContext(
             context: context,
             webpage: webpage,
-            sourceLocation: InstantPageSourceLocation(userLocation: .other, peerType: .channel),
+            sourceLocation: InstantPageSourceLocation(userLocation: .other, peerType: .channel, sensitiveMediaPeerId: peerId), // MARK: NAGRAM
             imageReference: { image in
                 return ImageMediaReference.standalone(media: image)
             },
@@ -83,9 +83,9 @@ final class ChatSendMessageRichTextPreview: ChatSendMessageContextScreenRichText
         let messageTheme = presentationData.theme.chat.message.outgoing
         let mainColor = messageTheme.accentTextColor
 
-        if isDark {
-        } else {
-        }
+        // Matches the bubble this previews: the highlighted-table-cell fill, not an accent tint, and in a dark theme
+        // (a coloured bubble with a white accent) the darker fill.
+        let codeBlockBackgroundColor = isDark ? UIColor(white: 0.0, alpha: 0.2) : messageTheme.accentControlColor.withMultipliedAlpha(0.1)
 
         let textCategories = InstantPageTextCategories.chatMessage(
             primaryText: messageTheme.primaryTextColor,
@@ -96,8 +96,7 @@ final class ChatSendMessageRichTextPreview: ChatSendMessageContextScreenRichText
             pageBackgroundColor: .clear,
             textCategories: textCategories,
             serif: false,
-            // Matches the bubble this previews: the highlighted-table-cell fill, not an accent tint.
-            codeBlockBackgroundColor: messageTheme.accentControlColor.withMultipliedAlpha(0.1),
+            codeBlockBackgroundColor: codeBlockBackgroundColor,
             linkColor: messageTheme.linkTextColor,
             textHighlightColor: messageTheme.accentTextColor.withMultipliedAlpha(0.1),
             linkHighlightColor: messageTheme.linkTextColor.withMultipliedAlpha(0.1),

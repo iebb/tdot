@@ -1015,7 +1015,7 @@ struct WalletStreamingPresentationOverlay {
         var pendingByRecipient: [String: [WalletContext.PendingTransfer]] = [:]
         for pending in pendingTransfers where pending.streamingTraceId == traceId
             && pending.collectibleAddress == nil && pending.amount > 0 {
-            guard let recipient = walletAddressMappingKey(pending.recipient) else {
+            guard let recipient = walletAddressMappingKey(pending.submittedRecipient) else {
                 continue
             }
             pendingByRecipient[recipient, default: []].append(pending)
@@ -1069,7 +1069,9 @@ struct WalletStreamingPresentationOverlay {
                 currency: transaction.currency,
                 collectible: transaction.collectible,
                 status: transaction.status,
-                kind: transaction.kind
+                kind: transaction.kind,
+                onchainGiftAction: transaction.onchainGiftAction,
+                stakingAction: transaction.stakingAction
             )
         }
         return result
@@ -1080,6 +1082,9 @@ struct WalletStreamingPresentationOverlay {
         peerByAddress: [String: EnginePeer],
         presentationIdByTraceId: [String: String],
         presentationIdByTransactionHash: [String: String],
+        collectibleByPendingId: [String: WalletContext.Collectible] = [:],
+        giftDepositPendingIds: Set<String> = [],
+        stakingTraceIds: Set<String> = [],
         log: ((String) -> Void)? = nil
     ) -> WalletContext.State {
         let balance: WalletContext.Resource<Int64>
@@ -1100,12 +1105,20 @@ struct WalletStreamingPresentationOverlay {
             )
         }
         let localTransactions = state.pendingTransfers.compactMap { pending -> WalletContext.Transaction? in
-            if let traceId = pending.streamingTraceId, self.traces[traceId] != nil {
+            if pending.stakingOperation == nil, let traceId = pending.streamingTraceId, self.traces[traceId] != nil {
                 return nil
             }
-            return walletPendingTransferTransaction(pending)
+            return walletPendingTransferTransaction(pending, collectible: collectibleByPendingId[pending.id], isGiftDeposit: giftDepositPendingIds.contains(pending.id))
         }
-        let streamingTransactions = self.traces.sorted(by: { $0.key < $1.key }).flatMap { traceId, trace in
+        let stakingRows = state.transactions.items.filter { $0.stakingAction != nil }
+        let streamingTransactions = self.traces.sorted(by: { $0.key < $1.key }).flatMap { traceId, trace -> [WalletContext.Transaction] in
+            if stakingTraceIds.contains(traceId) {
+                return []
+            }
+            if !stakingRows.isEmpty, presentationIdByTraceId[traceId] == nil,
+               trace.transactions.allSatisfy({ walletStreamingTransactionIsPartOfStakingRow($0, rows: stakingRows) }) {
+                return []
+            }
             let transactions = self.transactionsWithPendingDetails(
                 trace.transactions,
                 traceId: traceId,
@@ -1130,9 +1143,14 @@ struct WalletStreamingPresentationOverlay {
                 )
             }
         }
-        let overlayTransactions = streamingTransactions + localTransactions
-        let presentedTransactions = transactionsWithStreamingOverlay(
+        let (collectibleAuthoritative, collectibleLocal) = walletTransactionsMergingPendingCollectibleTransfers(
             authoritative: authoritativeTransactions,
+            local: localTransactions,
+            pendingTransfers: state.pendingTransfers
+        )
+        let overlayTransactions = streamingTransactions + collectibleLocal
+        let presentedTransactions = transactionsWithStreamingOverlay(
+            authoritative: collectibleAuthoritative,
             streaming: overlayTransactions,
             peerByAddress: peerByAddress,
             log: log
@@ -1158,9 +1176,64 @@ struct WalletStreamingPresentationOverlay {
             pendingTransfers: state.pendingTransfers,
             activeOperation: state.activeOperation,
             fiat: state.fiat,
-            gaslessInfo: state.gaslessInfo
+            gaslessInfo: state.gaslessInfo,
+            cardStickers: state.cardStickers,
+            cardStickerChangesPending: state.cardStickerChangesPending,
+            isSavingCardStickers: state.isSavingCardStickers,
+            cardStickerSaveError: state.cardStickerSaveError
         )
     }
+}
+
+@available(macOS 10.15, *)
+func walletTransactionMatchesPendingCollectibleTransfer(_ transaction: WalletContext.Transaction, pending: WalletContext.PendingTransfer) -> Bool {
+    guard let collectibleAddress = pending.collectibleAddress, let collectible = transaction.collectible,
+          walletEngineAddressesEqual(collectible.address, collectibleAddress) else {
+        return false
+    }
+    if let messageHash = pending.sentTransfer?.msgHash, walletTransactionMatchesMessageHash(transaction, messageHash) {
+        return true
+    }
+    return transaction.timestamp >= pending.createdAt - 60
+}
+
+@available(macOS 10.15, *)
+func walletTransactionsMergingPendingCollectibleTransfers(
+    authoritative: [WalletContext.Transaction],
+    local: [WalletContext.Transaction],
+    pendingTransfers: [WalletContext.PendingTransfer]
+) -> (authoritative: [WalletContext.Transaction], local: [WalletContext.Transaction]) {
+    var authoritative = authoritative
+    var local = local
+    var claimed = Set<String>()
+    for pending in pendingTransfers {
+        guard let collectibleAddress = pending.collectibleAddress else {
+            continue
+        }
+        let presentationId = "pending:\(pending.id)"
+        let messageHash = pending.sentTransfer?.msgHash
+        func matches(_ transaction: WalletContext.Transaction) -> Bool {
+            guard transaction.direction == .outgoing, transaction.status != .pending,
+                  !transaction.presentationId.hasPrefix("pending:") || transaction.presentationId == presentationId,
+                  !claimed.contains(transaction.id),
+                  let collectible = transaction.collectible,
+                  walletEngineAddressesEqual(collectible.address, collectibleAddress) else {
+                return false
+            }
+            if let messageHash, walletTransactionMatchesMessageHash(transaction, messageHash) {
+                return true
+            }
+            return transaction.timestamp >= pending.createdAt - 60
+        }
+        guard let index = authoritative.firstIndex(where: matches) else {
+            continue
+        }
+        let replacement = walletTransactionWithPresentationId(authoritative[index], presentationId: presentationId)
+        authoritative[index] = replacement
+        claimed.insert(replacement.id)
+        local.removeAll { $0.presentationId == presentationId }
+    }
+    return (authoritative, local)
 }
 
 @available(macOS 10.15, *)
@@ -1412,12 +1485,23 @@ private func walletStreamingHash(_ hash: String?) -> Data? {
 
 @available(macOS 10.15, *)
 func walletHistoryTransactionForPending(_ pending: WalletContext.PendingTransfer, transactions: [WalletContext.Transaction]) -> WalletContext.Transaction? {
-    let matches = transactions.filter {
-        ($0.presentationId == "pending:\(pending.id)" || (pending.transactionHash != nil && $0.transactionHash == pending.transactionHash))
-            && !$0.id.isEmpty
-            && ($0.status == .failed || $0.status == .completed)
-            && $0.direction == .outgoing
-            && $0.peer.address.map { walletEngineAddressesEqual($0, pending.recipient) } == true
+    let matches = transactions.filter { transaction in
+        // An on-chain gift operation names no counterparty address and may be an incoming row (a refund), so it is
+        // told by identity alone: the pending's row, its transaction, or the hash of the message it sent.
+        if walletOnchainGiftOperationConfirmation(transaction, pending: pending) {
+            if transaction.presentationId == "pending:\(pending.id)" || (pending.transactionHash != nil && transaction.transactionHash == pending.transactionHash) {
+                return true
+            }
+            if let msgHash = pending.sentTransfer?.msgHash, walletTransactionMatchesMessageHash(transaction, msgHash) {
+                return true
+            }
+        }
+        return (transaction.presentationId == "pending:\(pending.id)" || (pending.transactionHash != nil && transaction.transactionHash == pending.transactionHash)
+            || walletTransactionMatchesPendingCollectibleTransfer(transaction, pending: pending))
+            && !transaction.id.isEmpty
+            && (transaction.status == .failed || transaction.status == .completed)
+            && transaction.direction == .outgoing
+            && (transaction.peer.address.map { walletEngineAddressesEqual($0, pending.submittedRecipient) } ?? (pending.collectibleAddress != nil))
     }
     return matches.count == 1 ? matches.first : nil
 }
@@ -1428,6 +1512,7 @@ struct WalletStreamingTransferIdentity {
     let recipient: String
     let normalBodyHash: String?
     let gaslessBodyHash: String?
+    let gaslessRecipient: String
 
     init?(pending: WalletContext.PendingTransfer) {
         guard pending.collectibleAddress == nil, let data = pending.streamingData else { return nil }
@@ -1435,6 +1520,7 @@ struct WalletStreamingTransferIdentity {
         self.recipient = pending.recipient
         self.normalBodyHash = data.normalBodyHash
         self.gaslessBodyHash = data.gaslessBodyHash
+        self.gaslessRecipient = data.gaslessRecipient ?? pending.recipient
     }
 
     init(record: WalletTransferSubmissionRecord) {
@@ -1442,6 +1528,7 @@ struct WalletStreamingTransferIdentity {
         self.recipient = record.recipient
         self.normalBodyHash = record.normalBodyHash
         self.gaslessBodyHash = record.gaslessBodyHash
+        self.gaslessRecipient = record.gaslessRecipient ?? record.recipient
     }
 }
 
@@ -1456,9 +1543,9 @@ func walletTransferBodyMatches(
               walletEngineAddressesEqual(walletAddress, evidence.walletAddress),
               evidence.transaction.direction == .outgoing,
               evidence.transaction.status != .failed,
-              let recipient = evidence.transaction.peer.address,
-              walletEngineAddressesEqual(identity.recipient, recipient) else { return false }
-        return [identity.normalBodyHash, identity.gaslessBodyHash].contains { walletStreamingHash($0) == bodyHash }
+              let recipient = evidence.transaction.peer.address else { return false }
+        return (walletStreamingHash(identity.normalBodyHash) == bodyHash && walletEngineAddressesEqual(identity.recipient, recipient))
+            || (walletStreamingHash(identity.gaslessBodyHash) == bodyHash && walletEngineAddressesEqual(identity.gaslessRecipient, recipient))
     }
     var result: [String: WalletStreamingTransferEvidence] = [:]
     for identity in identities {
@@ -1503,7 +1590,8 @@ func walletPendingTransferMatchingBody(
         pendingMessage: transfer.pendingMessage,
         streamingData: streamingData, fee: transfer.fee,
         transactionHash: match.transaction.transactionHash, transactionLt: match.transaction.logicalTime,
-        uiExpiresAt: transfer.uiExpiresAt, createdAt: transfer.createdAt, status: .confirmed
+        uiExpiresAt: transfer.uiExpiresAt, createdAt: transfer.createdAt, status: .confirmed,
+        stakingOperation: transfer.stakingOperation
     )
 }
 
@@ -1521,12 +1609,28 @@ func walletPendingTransfersReconciledWithHistory(
             removedPendingCount: 0
         )
     }
+    // An on-chain gift operation comes with the hash of the message that started it, not with the hash of the
+    // wallet's own transaction a pending knows (see `walletOnchainGiftOperationHistoryTransaction`).
+    let onchainGiftOperationHashes = Set(transactions.lazy.filter { $0.onchainGiftAction != nil || $0.stakingAction != nil }.compactMap(\.transactionHash))
     var remaining: [WalletContext.PendingTransfer] = []
     remaining.reserveCapacity(pendingTransfers.count)
     var resolvedStreamingTraceIds = Set<String>()
     for pending in pendingTransfers {
         if let transactionHash = pending.transactionHash,
            authoritativeHashes.contains(transactionHash) {
+            if let traceId = pending.streamingTraceId {
+                resolvedStreamingTraceIds.insert(traceId)
+            }
+            continue
+        }
+        if pending.collectibleAddress == nil, let msgHash = pending.sentTransfer?.msgHash,
+           onchainGiftOperationHashes.contains(msgHash) {
+            if let traceId = pending.streamingTraceId {
+                resolvedStreamingTraceIds.insert(traceId)
+            }
+            continue
+        }
+        if transactions.contains(where: { walletStakingRowResolvesPending($0, pending: pending) }) {
             if let traceId = pending.streamingTraceId {
                 resolvedStreamingTraceIds.insert(traceId)
             }
@@ -1608,6 +1712,11 @@ extension WalletContextImpl {
     ) async {
         let events = await client.events(rawAddress: rawAddress)
         for await event in events {
+            var presentationEvent = event
+            if case let .transactionsChanged(traceId, finality, transactions, _, balanceEvidence) = event {
+                let transactions = await self.streamingTransactionsForPresentation(transactions)
+                presentationEvent = .transactionsChanged(traceId: traceId, finality: finality, transactions: transactions, balanceEvidence: balanceEvidence)
+            }
             guard !Task.isCancelled,
                   !self.isShutdown,
                   self.streamingGeneration == generation,
@@ -1653,7 +1762,7 @@ extension WalletContextImpl {
                 if self.streamingRefreshTracker.requiresRefresh(event) {
                     self.scheduleStreamingRefresh(generation: generation, rawAddress: rawAddress)
                 }
-            case let .transactionsChanged(traceId, finality, transactions, evidence, balanceEvidence):
+            case let .transactionsChanged(traceId, finality, _, evidence, balanceEvidence):
                 if finality == .pending,
                    self.expiredPendingStreamingTraceIds.contains(traceId) {
                     continue
@@ -1664,18 +1773,15 @@ extension WalletContextImpl {
                 if self.streamingRefreshTracker.hasFinalizedTrace(traceId) {
                     self.streamingPresentationOverlay.rememberBalanceTransactions(balanceEvidence, traceId: traceId, finality: finality)
                     let changed = pending != self.currentState.pendingTransfers
-                        && self.streamingPresentationOverlay.apply(event, updatedAt: currentWalletTimestamp())
+                        && self.streamingPresentationOverlay.apply(presentationEvent, updatedAt: currentWalletTimestamp())
                     self.applyStreamingPendingTransfers(pending, overlayChanged: changed)
                     continue
                 }
                 if finality != .pending {
                     self.expiredPendingStreamingTraceIds.remove(traceId)
                 }
-                let filteredTransactions = transactions.filter {
-                    $0.direction != .incoming || $0.amount >= self.transferMinAmount
-                }
                 let changed = self.streamingPresentationOverlay.apply(
-                    .transactionsChanged(traceId: traceId, finality: finality, transactions: filteredTransactions, balanceEvidence: balanceEvidence),
+                    presentationEvent,
                     updatedAt: currentWalletTimestamp()
                 )
                 self.applyStreamingPendingTransfers(pending, overlayChanged: changed)
@@ -1708,6 +1814,67 @@ extension WalletContextImpl {
             self.streamingConnectionState = .inactive
             self.streamingHasSubscribed = false
             self.evaluatePollingDemand()
+        }
+    }
+
+    private func streamingTransactionsForPresentation(_ transactions: [Transaction]) async -> [Transaction] {
+        let transactions = transactions.filter {
+            $0.direction != .incoming || $0.amount >= self.transferMinAmount
+        }
+        var addresses = Set<String>()
+        for transaction in transactions {
+            guard case let .address(address, _) = transaction.peer,
+                  let key = walletAddressMappingKey(address),
+                  self.peerByWalletAddress[key] == nil else { continue }
+            addresses.insert(address)
+            addresses.insert(key)
+            for bounceable in [false, true] {
+                if let friendlyAddress = try? convertTonAddress(value: address, format: .userFriendly(bounceable: bounceable, testnet: false)) {
+                    addresses.insert(friendlyAddress)
+                }
+            }
+        }
+        let cachedPeers: [WalletTransactionPeer]
+        if addresses.isEmpty {
+            cachedPeers = []
+        } else {
+            cachedPeers = (try? await WalletSignalRequestContext<[WalletTransactionPeer]>().run(
+                self.engine.wallet.getCachedUserAddressPeers(addresses: Array(addresses))
+                |> castError(WalletError.self)
+            )) ?? []
+        }
+        var peerByAddress = self.peerByWalletAddress
+        // Addresses the cache maps to a peer kind the streaming model cannot present
+        // (channel, onramp): their rows wait for authoritative history.
+        // An address with no cached mapping is shown as a plain address.
+        var richPeerAddresses = Set<String>()
+        for peer in cachedPeers {
+            switch peer {
+            case let .user(peer, address, _):
+                if let key = walletAddressMappingKey(address), peerByAddress[key] == nil {
+                    peerByAddress[key] = peer
+                }
+            case let .channel(_, address, _), let .onramp(address, _, _):
+                if let key = walletAddressMappingKey(address) {
+                    richPeerAddresses.insert(key)
+                }
+            case .address, .telegramGift, .unsupported:
+                break
+            }
+        }
+        return transactions.compactMap { transaction in
+            let transaction = transactionWithResolvedPeer(transaction, peerByAddress: peerByAddress)
+            switch transaction.peer {
+            case .user, .channel:
+                return transaction
+            case let .address(address, _):
+                if let key = walletAddressMappingKey(address), richPeerAddresses.contains(key) {
+                    return nil
+                }
+                return transaction
+            case .telegramGift, .onramp, .unsupported:
+                return nil
+            }
         }
     }
 

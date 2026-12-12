@@ -430,6 +430,12 @@ public final class LegacyPaintEntityRenderer: NSObject, TGPhotoPaintEntityRender
     
     private let isAvatar: Bool
     
+    /// For an account, without its caller reaching Postbox: the stickers and texts on the painting read the account's
+    /// media (Settings v2's accepted legacy video).
+    public convenience init(account: Account, adjustments: TGMediaEditAdjustments) {
+        self.init(postbox: account.postbox, adjustments: adjustments)
+    }
+
     public init(postbox: Postbox?, adjustments: TGMediaEditAdjustments) {
         self.postbox = postbox
         self.originalSize = adjustments.originalSize
@@ -601,7 +607,7 @@ private final class LegacyMediaPickerSendActionMenuReferenceContentSource: Conte
         guard let sourceView = self.sourceView else {
             return nil
         }
-        return ContextControllerReferenceViewInfo(referenceView: sourceView, contentAreaInScreenSpace: UIScreen.main.bounds, actionsPosition: .top)
+        return ContextControllerReferenceViewInfo(referenceView: sourceView, contentAreaInScreenSpace: mainWindowScreenBounds, actionsPosition: .top)
     }
 }
 

@@ -2,7 +2,7 @@ import Foundation
 import NagramSettings // MARK: NEXTGRAM
 import Postbox
 import SwiftSignalKit
-import TelegramApi
+internal import TelegramApi
 import MtProtoKit
 import CryptoUtils
 
@@ -126,25 +126,20 @@ func managedConsumePersonalMessagesActions(postbox: Postbox, network: Network, s
         let helper = Atomic<ManagedConsumePersonalMessagesActionsHelper>(value: ManagedConsumePersonalMessagesActionsHelper())
         
         let actionsKey = PostboxViewKey.pendingMessageActions(type: .consumeUnseenPersonalMessage)
-        let invalidateKey = PostboxViewKey.invalidatedMessageHistoryTagSummaries(peerId: nil, threadId: nil, tagMask: .unseenPersonalMessage, namespace: Namespaces.Message.Cloud)
-        let disposable = postbox.combinedView(keys: [actionsKey, invalidateKey]).start(next: { view in
+        let disposable = postbox.combinedView(keys: [actionsKey]).start(next: { view in
             var entries: [PendingMessageActionsEntry] = []
-            var invalidateEntries = Set<InvalidatedMessageHistoryTagsSummaryEntry>()
             if let v = view.views[actionsKey] as? PendingMessageActionsView {
                 entries = v.entries
             }
-            if let v = view.views[invalidateKey] as? InvalidatedMessageHistoryTagSummariesView {
-                invalidateEntries = v.entries
+
+            let (disposeOperations, beginOperations, _) = helper.with { helper -> (disposeOperations: [Disposable], beginOperations: [(PendingMessageActionsEntry, MetaDisposable)], beginValidateOperations: [(InvalidatedMessageHistoryTagsSummaryEntry, MetaDisposable)]) in
+                return helper.update(entries: entries, invalidateEntries: [])
             }
-            
-            let (disposeOperations, beginOperations, beginValidateOperations) = helper.with { helper -> (disposeOperations: [Disposable], beginOperations: [(PendingMessageActionsEntry, MetaDisposable)], beginValidateOperations: [(InvalidatedMessageHistoryTagsSummaryEntry, MetaDisposable)]) in
-                return helper.update(entries: entries, invalidateEntries: invalidateEntries)
-            }
-            
+
             for disposable in disposeOperations {
                 disposable.dispose()
             }
-            
+
             for (entry, disposable) in beginOperations {
                 let signal = withTakenAction(postbox: postbox, type: .consumeUnseenPersonalMessage, actionType: ConsumePersonalMessageAction.self, id: entry.id, { transaction, entry -> Signal<Void, NoError> in
                     if let entry = entry {
@@ -163,13 +158,6 @@ func managedConsumePersonalMessagesActions(postbox: Postbox, network: Network, s
                 disposable.set(signal.start())
             }
             
-            for (entry, disposable) in beginValidateOperations {
-                let signal = synchronizeUnseenPersonalMentionsTag(postbox: postbox, network: network, entry: entry)
-                |> then(postbox.transaction { transaction -> Void in
-                    transaction.removeInvalidatedMessageHistoryTagsSummaryEntry(entry)
-                })
-                disposable.set(signal.start())
-            }
         })
         
         return ActionDisposable {
@@ -189,24 +177,14 @@ func managedReadReactionOrPollVoteActions(postbox: Postbox, network: Network, st
         let helper = Atomic<ManagedConsumePersonalMessagesActionsHelper>(value: ManagedConsumePersonalMessagesActionsHelper())
         
         let actionsKey = PostboxViewKey.pendingMessageActions(type: .readReactionOrPollVote)
-        let invalidateReactionsKey = PostboxViewKey.invalidatedMessageHistoryTagSummaries(peerId: nil, threadId: nil, tagMask: .unseenReaction, namespace: Namespaces.Message.Cloud)
-        let invalidatePollVotesKey = PostboxViewKey.invalidatedMessageHistoryTagSummaries(peerId: nil, threadId: nil, tagMask: .unseenPollVote, namespace: Namespaces.Message.Cloud)
-        let disposable = postbox.combinedView(keys: [actionsKey, invalidateReactionsKey, invalidatePollVotesKey]).start(next: { view in
+        let disposable = postbox.combinedView(keys: [actionsKey]).start(next: { view in
             var entries: [PendingMessageActionsEntry] = []
-            var invalidateReactionEntries = Set<InvalidatedMessageHistoryTagsSummaryEntry>()
-            var invalidatePollVoteEntries = Set<InvalidatedMessageHistoryTagsSummaryEntry>()
             if let v = view.views[actionsKey] as? PendingMessageActionsView {
                 entries = v.entries
             }
-            if let v = view.views[invalidateReactionsKey] as? InvalidatedMessageHistoryTagSummariesView {
-                invalidateReactionEntries = v.entries
-            }
-            if let v = view.views[invalidatePollVotesKey] as? InvalidatedMessageHistoryTagSummariesView {
-                invalidatePollVoteEntries = v.entries
-            }
-            
-            let (disposeOperations, beginOperations, beginValidateOperations) = helper.with { helper -> (disposeOperations: [Disposable], beginOperations: [(PendingMessageActionsEntry, MetaDisposable)], beginValidateOperations: [(InvalidatedMessageHistoryTagsSummaryEntry, MetaDisposable)]) in
-                return helper.update(entries: entries, invalidateEntries: invalidateReactionEntries.union(invalidatePollVoteEntries))
+
+            let (disposeOperations, beginOperations, _) = helper.with { helper -> (disposeOperations: [Disposable], beginOperations: [(PendingMessageActionsEntry, MetaDisposable)], beginValidateOperations: [(InvalidatedMessageHistoryTagsSummaryEntry, MetaDisposable)]) in
+                return helper.update(entries: entries, invalidateEntries: [])
             }
             
             for disposable in disposeOperations {
@@ -231,13 +209,6 @@ func managedReadReactionOrPollVoteActions(postbox: Postbox, network: Network, st
                 disposable.set(signal.start())
             }
             
-            for (entry, disposable) in beginValidateOperations {
-                let signal = synchronizeUnseenReactionsAndPollVotesTag(postbox: postbox, network: network, entry: entry)
-                |> then(postbox.transaction { transaction -> Void in
-                    transaction.removeInvalidatedMessageHistoryTagsSummaryEntry(entry)
-                })
-                disposable.set(signal.start())
-            }
         })
         
         return ActionDisposable {
@@ -258,21 +229,19 @@ private func synchronizeConsumeMessageContents(transaction: Transaction, postbox
         return postbox.transaction { transaction -> Void in
             transaction.setPendingMessageAction(type: .consumeUnseenPersonalMessage, id: id, action: nil)
             transaction.updateMessage(id, update: { message in
-                var tags = message.tags
-                tags.remove(.unseenPersonalMessage)
                 let attributes: [MessageAttribute] = message.attributes.map { attribute in
                     if attribute is ConsumablePersonalMentionMessageAttribute {
                         return ConsumablePersonalMentionMessageAttribute(consumed: true, pending: false)
                     }
                     return attribute
                 }
-                return .update(StoreMessage(id: message.id, customStableId: nil, globallyUniqueId: message.globallyUniqueId, groupingKey: message.groupingKey, threadId: message.threadId, timestamp: message.timestamp, flags: StoreMessageFlags(message.flags), tags: tags, globalTags: message.globalTags, localTags: message.localTags, forwardInfo: message.forwardInfo.flatMap(StoreMessageForwardInfo.init), authorId: message.author?.id, text: message.text, attributes: attributes, media: message.media))
+                return .update(StoreMessage(id: message.id, customStableId: nil, globallyUniqueId: message.globallyUniqueId, groupingKey: message.groupingKey, threadId: message.threadId, timestamp: message.timestamp, flags: StoreMessageFlags(message.flags), tags: message.tags, globalTags: message.globalTags, localTags: message.localTags, forwardInfo: message.forwardInfo.flatMap(StoreMessageForwardInfo.init), authorId: message.author?.id, text: message.text, attributes: attributes, media: message.media))
             })
         }
     }
 
     if id.peerId.namespace == Namespaces.Peer.CloudUser || id.peerId.namespace == Namespaces.Peer.CloudGroup {
-        return network.request(Api.functions.messages.readMessageContents(id: [id.id]))
+        return requestRetryingTransientErrors(network.request(Api.functions.messages.readMessageContents(id: [id.id])), logTag: "ConsumePersonalMessagesActions", describe: { "messages.readMessageContents" })
             |> map(Optional.init)
             |> `catch` { _ -> Signal<Api.messages.AffectedMessages?, NoError> in
                 return .single(nil)
@@ -286,6 +255,7 @@ private func synchronizeConsumeMessageContents(transaction: Transaction, postbox
                     }
                 }
                 return postbox.transaction { transaction -> Void in
+                    acknowledgeMessageCounterRead(transaction: transaction, id: id)
                     transaction.setPendingMessageAction(type: .consumeUnseenPersonalMessage, id: id, action: nil)
                     transaction.updateMessage(id, update: { currentMessage in
                         var storeForwardInfo: StoreMessageForwardInfo?
@@ -299,19 +269,19 @@ private func synchronizeConsumeMessageContents(transaction: Transaction, postbox
                                 break loop
                             }
                         }
-                        var updatedTags = currentMessage.tags
-                        updatedTags.remove(.unseenPersonalMessage)
+                        let updatedTags = currentMessage.tags
                         return .update(StoreMessage(id: currentMessage.id, customStableId: nil, globallyUniqueId: currentMessage.globallyUniqueId, groupingKey: currentMessage.groupingKey, threadId: currentMessage.threadId, timestamp: currentMessage.timestamp, flags: StoreMessageFlags(currentMessage.flags), tags: updatedTags, globalTags: currentMessage.globalTags, localTags: currentMessage.localTags, forwardInfo: storeForwardInfo, authorId: currentMessage.author?.id, text: currentMessage.text, attributes: attributes, media: currentMessage.media))
                     })
                 }
             }
     } else if id.peerId.namespace == Namespaces.Peer.CloudChannel {
         if let peer = transaction.getPeer(id.peerId), let inputChannel = apiInputChannel(peer) {
-            return network.request(Api.functions.channels.readMessageContents(channel: inputChannel, id: [id.id]))
+            return requestRetryingTransientErrors(network.request(Api.functions.channels.readMessageContents(channel: inputChannel, id: [id.id])), logTag: "ConsumePersonalMessagesActions", describe: { "channels.readMessageContents" })
                 |> `catch` { _ -> Signal<Api.Bool, NoError> in
                     return .single(.boolFalse)
                 } |> mapToSignal { result -> Signal<Void, NoError> in
                     return postbox.transaction { transaction -> Void in
+                        acknowledgeMessageCounterRead(transaction: transaction, id: id)
                         transaction.setPendingMessageAction(type: .consumeUnseenPersonalMessage, id: id, action: nil)
                         transaction.updateMessage(id, update: { currentMessage in
                             var storeForwardInfo: StoreMessageForwardInfo?
@@ -325,8 +295,7 @@ private func synchronizeConsumeMessageContents(transaction: Transaction, postbox
                                     break loop
                                 }
                             }
-                            var updatedTags = currentMessage.tags
-                            updatedTags.remove(.unseenPersonalMessage)
+                            let updatedTags = currentMessage.tags
                             return .update(StoreMessage(id: currentMessage.id, customStableId: nil, globallyUniqueId: currentMessage.globallyUniqueId, groupingKey: currentMessage.groupingKey, threadId: currentMessage.threadId, timestamp: currentMessage.timestamp, flags: StoreMessageFlags(currentMessage.flags), tags: updatedTags, globalTags: currentMessage.globalTags, localTags: currentMessage.localTags, forwardInfo: storeForwardInfo, authorId: currentMessage.author?.id, text: currentMessage.text, attributes: attributes, media: currentMessage.media))
                         })
                     }
@@ -345,7 +314,7 @@ private func synchronizeReadMessageReactionsOrPollVotes(transaction: Transaction
         return .complete()
     }
     if id.peerId.namespace == Namespaces.Peer.CloudUser || id.peerId.namespace == Namespaces.Peer.CloudGroup {
-        return network.request(Api.functions.messages.readMessageContents(id: [id.id]))
+        return requestRetryingTransientErrors(network.request(Api.functions.messages.readMessageContents(id: [id.id])), logTag: "ConsumePersonalMessagesActions", describe: { "messages.readMessageContents" })
         |> map(Optional.init)
         |> `catch` { _ -> Signal<Api.messages.AffectedMessages?, NoError> in
             return .single(nil)
@@ -359,6 +328,7 @@ private func synchronizeReadMessageReactionsOrPollVotes(transaction: Transaction
                 }
             }
             return postbox.transaction { transaction -> Void in
+                acknowledgeMessageCounterRead(transaction: transaction, id: id)
                 transaction.setPendingMessageAction(type: .readReactionOrPollVote, id: id, action: nil)
                 transaction.updateMessage(id, update: { currentMessage in
                     var storeForwardInfo: StoreMessageForwardInfo?
@@ -379,21 +349,20 @@ private func synchronizeReadMessageReactionsOrPollVotes(transaction: Transaction
                         }
                     }
                     
-                    var updatedTags = currentMessage.tags
-                    updatedTags.remove(.unseenReaction)
-                    updatedTags.remove(.unseenPollVote)
+                    let updatedTags = currentMessage.tags
                     return .update(StoreMessage(id: currentMessage.id, customStableId: nil, globallyUniqueId: currentMessage.globallyUniqueId, groupingKey: currentMessage.groupingKey, threadId: currentMessage.threadId, timestamp: currentMessage.timestamp, flags: StoreMessageFlags(currentMessage.flags), tags: updatedTags, globalTags: currentMessage.globalTags, localTags: currentMessage.localTags, forwardInfo: storeForwardInfo, authorId: currentMessage.author?.id, text: currentMessage.text, attributes: attributes, media: media))
                 })
             }
         }
     } else if id.peerId.namespace == Namespaces.Peer.CloudChannel {
         if let peer = transaction.getPeer(id.peerId), let inputChannel = apiInputChannel(peer) {
-            return network.request(Api.functions.channels.readMessageContents(channel: inputChannel, id: [id.id]))
+            return requestRetryingTransientErrors(network.request(Api.functions.channels.readMessageContents(channel: inputChannel, id: [id.id])), logTag: "ConsumePersonalMessagesActions", describe: { "channels.readMessageContents" })
             |> `catch` { _ -> Signal<Api.Bool, NoError> in
                 return .single(.boolFalse)
             }
             |> mapToSignal { result -> Signal<Void, NoError> in
                 return postbox.transaction { transaction -> Void in
+                    acknowledgeMessageCounterRead(transaction: transaction, id: id)
                     transaction.setPendingMessageAction(type: .readReactionOrPollVote, id: id, action: nil)
                     transaction.updateMessage(id, update: { currentMessage in
                         var storeForwardInfo: StoreMessageForwardInfo?
@@ -413,9 +382,7 @@ private func synchronizeReadMessageReactionsOrPollVotes(transaction: Transaction
                                 media[j] = poll.withoutUnreadResults()
                             }
                         }
-                        var updatedTags = currentMessage.tags
-                        updatedTags.remove(.unseenReaction)
-                        updatedTags.remove(.unseenPollVote)
+                        let updatedTags = currentMessage.tags
                         return .update(StoreMessage(id: currentMessage.id, customStableId: nil, globallyUniqueId: currentMessage.globallyUniqueId, groupingKey: currentMessage.groupingKey, threadId: currentMessage.threadId, timestamp: currentMessage.timestamp, flags: StoreMessageFlags(currentMessage.flags), tags: updatedTags, globalTags: currentMessage.globalTags, localTags: currentMessage.localTags, forwardInfo: storeForwardInfo, authorId: currentMessage.author?.id, text: currentMessage.text, attributes: attributes, media: media))
                     })
                 }
@@ -426,101 +393,6 @@ private func synchronizeReadMessageReactionsOrPollVotes(transaction: Transaction
     } else {
         return .complete()
     }
-}
-
-private func synchronizeUnseenPersonalMentionsTag(postbox: Postbox, network: Network, entry: InvalidatedMessageHistoryTagsSummaryEntry) -> Signal<Void, NoError> {
-    return postbox.transaction { transaction -> Signal<Void, NoError> in
-        if let peer = transaction.getPeer(entry.key.peerId), let inputPeer = apiInputPeer(peer) {
-            return network.request(Api.functions.messages.getPeerDialogs(peers: [.inputDialogPeer(.init(peer: inputPeer))]))
-                |> map(Optional.init)
-                |> `catch` { _ -> Signal<Api.messages.PeerDialogs?, NoError> in
-                    return .single(nil)
-                }
-                |> mapToSignal { result -> Signal<Void, NoError> in
-                    if let result = result {
-                        switch result {
-                            case let .peerDialogs(peerDialogsData):
-                                let dialogs = peerDialogsData.dialogs
-                                if let dialog = dialogs.filter({ $0.peerId == entry.key.peerId }).first {
-                                    let apiTopMessage: Int32
-                                    let apiUnreadMentionsCount: Int32
-                                    switch dialog {
-                                        case let .dialog(dialogData):
-                                            let (topMessage, unreadMentionsCount) = (dialogData.topMessage, dialogData.unreadMentionsCount)
-                                            apiTopMessage = topMessage
-                                            apiUnreadMentionsCount = unreadMentionsCount
-
-                                        case .dialogCommunity:
-                                            return .complete()
-                                        case .dialogFolder:
-                                            assertionFailure()
-                                            return .complete()
-                                    }
-
-                                    return postbox.transaction { transaction -> Void in
-                                        transaction.replaceMessageTagSummary(peerId: entry.key.peerId, threadId: nil, tagMask: entry.key.tagMask, namespace: entry.key.namespace, customTag: nil, count: apiUnreadMentionsCount, maxId: apiTopMessage)
-                                    }
-                                } else {
-                                    return .complete()
-                                }
-                        }
-                    } else {
-                        return .complete()
-                    }
-                }
-        } else {
-            return .complete()
-        }
-    } |> switchToLatest
-}
-
-private func synchronizeUnseenReactionsAndPollVotesTag(postbox: Postbox, network: Network, entry: InvalidatedMessageHistoryTagsSummaryEntry) -> Signal<Void, NoError> {
-    return postbox.transaction { transaction -> Signal<Void, NoError> in
-        if let peer = transaction.getPeer(entry.key.peerId), let inputPeer = apiInputPeer(peer) {
-            return network.request(Api.functions.messages.getPeerDialogs(peers: [.inputDialogPeer(.init(peer: inputPeer))]))
-                |> map(Optional.init)
-                |> `catch` { _ -> Signal<Api.messages.PeerDialogs?, NoError> in
-                    return .single(nil)
-                }
-                |> mapToSignal { result -> Signal<Void, NoError> in
-                    if let result = result {
-                        switch result {
-                            case let .peerDialogs(peerDialogsData):
-                                let dialogs = peerDialogsData.dialogs
-                                if let dialog = dialogs.filter({ $0.peerId == entry.key.peerId }).first {
-                                    let apiTopMessage: Int32
-                                    let apiUnreadReactionsCount: Int32
-                                    let apiUnreadPollVoteCount: Int32
-                                    switch dialog {
-                                        case let .dialog(dialogData):
-                                        let (topMessage, unreadReactionsCount, unreadPollVoteCount) = (dialogData.topMessage, dialogData.unreadReactionsCount, dialogData.unreadPollVotesCount)
-                                            apiTopMessage = topMessage
-                                            apiUnreadReactionsCount = unreadReactionsCount
-                                            apiUnreadPollVoteCount = unreadPollVoteCount
-
-                                        case .dialogCommunity:
-                                            return .complete()
-                                        case .dialogFolder:
-                                            assertionFailure()
-                                            return .complete()
-                                    }
-
-                                    return postbox.transaction { transaction -> Void in
-                                        transaction.replaceMessageTagSummary(peerId: entry.key.peerId, threadId: nil, tagMask: .unseenReaction, namespace: entry.key.namespace, customTag: nil, count: apiUnreadReactionsCount, maxId: apiTopMessage)
-                                        transaction.replaceMessageTagSummary(peerId: entry.key.peerId, threadId: nil, tagMask: .unseenPollVote, namespace: entry.key.namespace, customTag: nil, count: apiUnreadPollVoteCount, maxId: apiTopMessage)
-                                    }
-                                } else {
-                                    return .complete()
-                                }
-                        }
-                    } else {
-                        return .complete()
-                    }
-                }
-        } else {
-            return .complete()
-        }
-    } |> switchToLatest
 }
 
 func managedSynchronizeMessageHistoryTagSummaries(postbox: Postbox, network: Network, stateManager: AccountStateManager, peerId: PeerId, threadId: Int64?) -> Signal<Void, NoError> {

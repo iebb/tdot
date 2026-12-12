@@ -10,6 +10,7 @@ swift_library(
         "-warnings-as-errors",
     ],
     deps = [
+        "//submodules/TelegramUI/Components/OpenUserGeneratedUrl:OpenUserGeneratedUrl",
         "//submodules/UrlWhitelist",
         "//submodules/AccountContext",
         "//submodules/AlertUI",
@@ -55,6 +56,8 @@ swift_library(
         "//submodules/TelegramUI/Components/GlassBackgroundComponent",
         "//submodules/TelegramUI/Components/AdminUserActionsSheet",
         "//submodules/BrowserUI",
+        "//Nagram/SettingsSignal:NagramSettingsSignal", # MARK: NAGRAM — 忽略对话自定义主题和壁纸
+        "//submodules/TelegramUI/Components/AlertComponent",
     ],
     visibility = [
         "//visibility:public",

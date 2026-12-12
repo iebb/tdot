@@ -1,4 +1,5 @@
 import Foundation
+import NagramSettingsSignal // MARK: NAGRAM
 import UIKit
 import SwiftSignalKit
 import Display
@@ -24,7 +25,7 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
     private let filter: ChatListNodePeersFilter
     private let forumPeerId: (id: EnginePeer.Id, isMonoforum: Bool)?
     private let selectForumThreads: Bool
-    private let suggestedPeers: [EnginePeer]
+    private let topPeers: [ChatListNodeTopPeer]
     private let excludedPeerIds: Set<EnginePeer.Id>
     
     private let attemptSelection: ((EnginePeer, Int64?, ChatListDisabledPeerReason) -> Void)?
@@ -47,6 +48,7 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
     }
     
     public var customDismiss: (() -> Void)?
+    public var didDisappear: (() -> Void)?
     
     private var peerSelectionNode: PeerSelectionControllerNode {
         return super.displayNode as! PeerSelectionControllerNode
@@ -97,6 +99,10 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
     
     private var validLayout: ContainerViewLayout?
     
+    /// `PeerSelectionControllerNode.pinnedHeaderDisplayFractionUpdated`'s last value, and the bar's colour made of it.
+    private var pinnedHeaderDisplayFraction: CGFloat = 0.0
+    private var navigationBarEdgeEffectColor: UIColor?
+    
     public init(_ params: PeerSelectionControllerParams) {
         self.context = params.context
         self.filter = params.filter
@@ -119,10 +125,15 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
         self.immediatelySwitchToContacts = params.immediatelySwitchToContacts
         self.immediatelyActivateMultipleSelection = params.immediatelyActivateMultipleSelection
         self.multipleSelectionLimit = params.multipleSelectionLimit
-        self.suggestedPeers = params.suggestedPeers
+        var topPeers: [ChatListNodeTopPeer] = []
+        if let (channel, monoforum) = params.channelDirectMessages {
+            topPeers.append(.channelDirectMessages(channel: channel, monoforum: monoforum))
+        }
+        topPeers.append(contentsOf: params.suggestedPeers.map(ChatListNodeTopPeer.peer))
+        self.topPeers = topPeers
         self.excludedPeerIds = params.excludedPeerIds
         
-        super.init(navigationBarPresentationData: NavigationBarPresentationData(presentationData: self.presentationData, style: .glass))
+        super.init(navigationBarPresentationData: NavigationBarPresentationData(presentationData: self.presentationData))
         
         self._hasGlassStyle = true
         
@@ -220,7 +231,7 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
                     strongSelf.tabContainerNode?.cancelAnimations()
                 }
                 if let tabContainerNode = strongSelf.tabContainerNode {
-                    tabContainerNode.update(size: CGSize(width: layout.size.width, height: 44.0), sideInset: layout.safeInsets.left, filters: tabContainerData.0, selectedFilter: filter, isReordering: false, isEditing: false, canReorderAllChats: false, filtersLimit: tabContainerData.2, transitionFraction: fraction, presentationData: strongSelf.presentationData, transition: transition)
+                    tabContainerNode.update(size: CGSize(width: peerSelectionTabBand(layout).width, height: 44.0), sideInset: peerSelectionTabBand(layout).sideInset, filters: tabContainerData.0, selectedFilter: filter, isReordering: false, isEditing: false, canReorderAllChats: false, filtersLimit: tabContainerData.2, transitionFraction: fraction, presentationData: strongSelf.presentationData, transition: transition)
                 }
             }
             
@@ -260,11 +271,23 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
     
     private func updateThemeAndStrings() {
         self.statusBar.statusBarStyle = self.presentationData.theme.rootController.statusBarStyle.style
-        self.navigationBar?.updatePresentationData(NavigationBarPresentationData(presentationData: self.presentationData, style: .glass), transition: .immediate)
+        self.updateNavigationBarPresentationData(force: true, transition: .immediate)
         self.searchContentNode?.updateThemeAndPlaceholder(theme: self.presentationData.theme, placeholder: self.presentationData.strings.Common_Search)
         self.title = self.customTitle ?? self.presentationData.strings.Conversation_ForwardTitle
         self.navigationItem.backBarButtonItem = UIBarButtonItem(title: self.presentationData.strings.Common_Back, style: .plain, target: nil, action: nil)
         self.peerSelectionNode.updatePresentationData(self.presentationData)
+    }
+
+    /// The bar takes the pinned chats' colour while they are under it, as the chat list's header does
+    /// (`ChatListNavigationBar`): a forward picker lists chats as the chat list's rows, pinned ones on their own background.
+    private func updateNavigationBarPresentationData(force: Bool, transition: ContainedViewLayoutTransition) {
+        let theme = self.presentationData.theme
+        let edgeEffectColor = theme.list.plainBackgroundColor.mixedWith(theme.chatList.pinnedItemBackgroundColor, alpha: self.pinnedHeaderDisplayFraction)
+        if !force, let navigationBarEdgeEffectColor = self.navigationBarEdgeEffectColor, navigationBarEdgeEffectColor.isEqual(edgeEffectColor) {
+            return
+        }
+        self.navigationBarEdgeEffectColor = edgeEffectColor
+        self.navigationBar?.updatePresentationData(NavigationBarPresentationData(presentationData: self.presentationData, hideBackground: false, hideBadge: false, edgeEffectColor: edgeEffectColor), transition: transition)
     }
 
     private func openPeerForSelection(_ peer: EnginePeer, threadId: Int64?) {
@@ -312,7 +335,9 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
                     return
                 }
 
-                if !mainChannel.isMonoForum || mainChannel.hasPermission(.manageDirect) {
+                // A forum lists its topics; a channel's direct messages list their threads only for the channel's
+                // admins (`mainChannel` is then the channel), anyone else writes to the chat itself.
+                if !peer.isMonoForum || mainChannel.hasPermission(.manageDirect) {
                     let displayPeer = EnginePeer(mainChannel)
 
                     let controller = PeerSelectionControllerImpl(
@@ -325,7 +350,7 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
                             hasChatListSelector: false,
                             hasContactSelector: false,
                             hasGlobalSearch: false,
-                            title: displayPeer.compactDisplayTitle,
+                            title: displayPeer.nagramPeerRemark(accountPeerId: self.context.account.peerId) ?? displayPeer.compactDisplayTitle, // MARK: NAGRAM
                             attemptSelection: self.attemptSelection,
                             createNewGroup: nil,
                             pretendPresentedInModal: false,
@@ -372,7 +397,7 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
             showPeerTypeRequirements: self.showPeerTypeRequirements,
             hasCreation: self.hasCreation,
             createNewGroup: self.createNewGroup,
-            suggestedPeers: self.suggestedPeers,
+            topPeers: self.topPeers,
             excludedPeerIds: self.excludedPeerIds,
             present: { [weak self] c, a in
                 self?.present(c, in: .window(.root), with: a)
@@ -386,6 +411,14 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
         )
         
         self.peerSelectionNode.navigationBar = self.navigationBar
+        
+        self.peerSelectionNode.pinnedHeaderDisplayFractionUpdated = { [weak self] fraction, transition in
+            guard let self else {
+                return
+            }
+            self.pinnedHeaderDisplayFraction = fraction
+            self.updateNavigationBarPresentationData(force: false, transition: transition)
+        }
         
         self.peerSelectionNode.requestSend = { [weak self] peers, peerMap, text, mode, forwardOptionsState, messageEffect in
             self?.multiplePeersSelected?(peers, peerMap, text, mode, forwardOptionsState, messageEffect)
@@ -450,6 +483,12 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
         }
     }
     
+    public override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        
+        self.didDisappear?()
+    }
+    
     public override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         
@@ -466,8 +505,8 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
         if let tabContainerNode = self.tabContainerNode, let mainContainerNode = self.peerSelectionNode.mainContainerNode {
             let tabContainerOffset: CGFloat = 0.0
             let navigationBarHeight = self.navigationBar?.frame.maxY ?? 0.0
-            transition.updateFrame(node: tabContainerNode, frame: CGRect(origin: CGPoint(x: 0.0, y: navigationBarHeight - self.additionalNavigationBarHeight - 44.0 - 8.0 + tabContainerOffset), size: CGSize(width: layout.size.width, height: 44.0)))
-            tabContainerNode.update(size: CGSize(width: layout.size.width, height: 44.0), sideInset: layout.safeInsets.left, filters: self.tabContainerData?.0 ?? [], selectedFilter: mainContainerNode.currentItemFilter, isReordering: false, isEditing: false, canReorderAllChats: false, filtersLimit: self.tabContainerData?.2, transitionFraction: mainContainerNode.transitionFraction, presentationData: self.presentationData, transition: .animated(duration: 0.4, curve: .spring))
+            transition.updateFrame(node: tabContainerNode, frame: CGRect(origin: CGPoint(x: peerSelectionTabBand(layout).x, y: navigationBarHeight - self.additionalNavigationBarHeight - 44.0 - 8.0 + tabContainerOffset), size: CGSize(width: peerSelectionTabBand(layout).width, height: 44.0)))
+            tabContainerNode.update(size: CGSize(width: peerSelectionTabBand(layout).width, height: 44.0), sideInset: peerSelectionTabBand(layout).sideInset, filters: self.tabContainerData?.0 ?? [], selectedFilter: mainContainerNode.currentItemFilter, isReordering: false, isEditing: false, canReorderAllChats: false, filtersLimit: self.tabContainerData?.2, transitionFraction: mainContainerNode.transitionFraction, presentationData: self.presentationData, transition: .animated(duration: 0.4, curve: .spring))
         }
     }
     
@@ -619,7 +658,7 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
                 if wasEmpty != isEmpty {
                     strongSelf.containerLayoutUpdated(layout, transition: .immediate)
                 } else if let tabContainerNode = strongSelf.tabContainerNode {
-                    tabContainerNode.update(size: CGSize(width: layout.size.width, height: 44.0), sideInset: layout.safeInsets.left, filters: resolvedItems, selectedFilter: selectedEntryId, isReordering: false, isEditing: false, canReorderAllChats: false, filtersLimit: filtersLimit, transitionFraction: 0.0, presentationData: strongSelf.presentationData, transition: .animated(duration: 0.4, curve: .spring))
+                    tabContainerNode.update(size: CGSize(width: peerSelectionTabBand(layout).width, height: 44.0), sideInset: peerSelectionTabBand(layout).sideInset, filters: resolvedItems, selectedFilter: selectedEntryId, isReordering: false, isEditing: false, canReorderAllChats: false, filtersLimit: filtersLimit, transitionFraction: 0.0, presentationData: strongSelf.presentationData, transition: .animated(duration: 0.4, curve: .spring))
                 }
             }
             
@@ -679,4 +718,13 @@ public final class PeerSelectionControllerImpl: ViewController, PeerSelectionCon
         }
         navigationController.setViewControllers(viewControllers, animated: true)
     }
+}
+
+/// Where the folder tabs go: across the full width with the side safe inset as their inset, or, when the insets
+/// differ (iPhone Duo's side strip, whose top corner holds the status corner), in the band between them.
+private func peerSelectionTabBand(_ layout: ContainerViewLayout) -> (x: CGFloat, width: CGFloat, sideInset: CGFloat) {
+    if layout.safeInsets.left == layout.safeInsets.right {
+        return (0.0, layout.size.width, layout.safeInsets.left)
+    }
+    return (layout.safeInsets.left, layout.size.width - layout.safeInsets.left - layout.safeInsets.right, 0.0)
 }

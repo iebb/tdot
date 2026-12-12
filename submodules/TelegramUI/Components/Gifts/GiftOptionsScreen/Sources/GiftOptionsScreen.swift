@@ -28,6 +28,7 @@ import GiftViewScreen
 import UndoUI
 import EdgeEffect
 import GlassBarButtonComponent
+import AlertComponent
 
 final class GiftOptionsScreenComponent: Component {
     typealias EnvironmentType = ViewControllerComponentContainer.Environment
@@ -38,6 +39,7 @@ final class GiftOptionsScreenComponent: Component {
     let peerId: EnginePeer.Id
     let premiumOptions: [CachedPremiumGiftOption]
     let hasBirthday: Bool
+    let opensCollectibles: Bool
     let completion: (() -> Void)?
     
     init(
@@ -47,6 +49,7 @@ final class GiftOptionsScreenComponent: Component {
         peerId: EnginePeer.Id,
         premiumOptions: [CachedPremiumGiftOption],
         hasBirthday: Bool,
+        opensCollectibles: Bool,
         completion: (() -> Void)?
     ) {
         self.context = context
@@ -55,6 +58,7 @@ final class GiftOptionsScreenComponent: Component {
         self.peerId = peerId
         self.premiumOptions = premiumOptions
         self.hasBirthday = hasBirthday
+        self.opensCollectibles = opensCollectibles
         self.completion = completion
     }
 
@@ -75,6 +79,51 @@ final class GiftOptionsScreenComponent: Component {
     }
     
     private final class ScrollView: UIScrollView {
+        /// VoiceOver: the section titles, drawn outside the scroll view (they stick under the navigation bar), are read
+        /// in their place among the content, as headings.
+        var accessibilityHeadingViews: (() -> [UIView])?
+        /// The heading elements, kept so the accessibility client's references stay valid between queries.
+        private var accessibilityHeadingElements: [UIAccessibilityElement] = []
+        
+        override var accessibilityElements: [Any]? {
+            get {
+                guard let accessibilityHeadingViews = self.accessibilityHeadingViews else {
+                    return super.accessibilityElements
+                }
+                var items: [(frame: CGRect, element: Any)] = []
+                for subview in self.subviews {
+                    if subview.isHidden || subview.alpha < 0.01 || subview.accessibilityElementsHidden {
+                        continue
+                    }
+                    items.append((subview.frame, subview))
+                }
+                let headingViews = accessibilityHeadingViews()
+                while self.accessibilityHeadingElements.count < headingViews.count {
+                    self.accessibilityHeadingElements.append(UIAccessibilityElement(accessibilityContainer: self))
+                }
+                for (index, headingView) in headingViews.enumerated() {
+                    guard headingView.superview != nil, !headingView.isHidden, headingView.alpha >= 0.01, let label = headingView.accessibilityLabel, !label.isEmpty else {
+                        continue
+                    }
+                    let element = self.accessibilityHeadingElements[index]
+                    element.accessibilityLabel = label
+                    element.accessibilityTraits = .header
+                    let frame = headingView.convert(headingView.bounds, to: self)
+                    element.accessibilityFrameInContainerSpace = frame
+                    items.append((frame, element))
+                }
+                // Top to bottom, then leading to trailing within a row of tiles.
+                return items.sorted(by: { lhs, rhs in
+                    if abs(lhs.frame.minY - rhs.frame.minY) > 0.5 {
+                        return lhs.frame.minY < rhs.frame.minY
+                    }
+                    return lhs.frame.minX < rhs.frame.minX
+                }).map(\.element)
+            } set(value) {
+                super.accessibilityElements = value
+            }
+        }
+        
         override func touchesShouldCancel(in view: UIView) -> Bool {
             return true
         }
@@ -271,6 +320,22 @@ final class GiftOptionsScreenComponent: Component {
             self.addSubview(self.scrollView)
             
             self.scrollView.layer.addSublayer(self.topOverscrollLayer)
+            
+            self.scrollView.accessibilityHeadingViews = { [weak self] in
+                guard let self else {
+                    return []
+                }
+                return [self.premiumTitle.view, self.starsTitle.view].compactMap { $0 }
+            }
+        }
+        
+        /// VoiceOver: the bar items (Close, the balance) before the content.
+        override var accessibilityElements: [Any]? {
+            get {
+                let visible = self.subviews.filter { !$0.isHidden && $0.alpha >= 0.01 && !$0.accessibilityElementsHidden }
+                return visible.filter { $0 !== self.scrollView } + [self.scrollView]
+            } set(value) {
+            }
         }
         
         required init?(coder: NSCoder) {
@@ -308,7 +373,7 @@ final class GiftOptionsScreenComponent: Component {
                     mainController = controller
                 }
                 if case let .generic(gift) = gift {
-                    if let lockedUntilDate = gift.lockedUntilDate, currentTime < lockedUntilDate {
+                    if !skipDateCheck, let lockedUntilDate = gift.lockedUntilDate, currentTime < lockedUntilDate {
                         self.loadingGiftId = gift.id
                         Queue.mainQueue().after(0.25) {
                             if self.loadingGiftId != nil {
@@ -328,25 +393,22 @@ final class GiftOptionsScreenComponent: Component {
                             case .available:
                                 self.openGift(gift: starGift, skipDateCheck: true)
                             case let .unavailable(text, entities):
-                                let theme = AlertControllerTheme(presentationData: component.context.sharedContext.currentPresentationData.with { $0 })
-                                let font = Font.regular(floor(theme.baseFontSize * 13.0 / 17.0))
-                                let boldFont = Font.semibold(floor(theme.baseFontSize * 13.0 / 17.0))
-                                let attributedText = stringWithAppliedEntities(text, entities: entities, baseColor: theme.primaryColor, linkColor: theme.accentColor, baseFont: font, linkFont: font, boldFont: boldFont, italicFont: font, boldItalicFont: font, fixedFont: font, blockQuoteFont: font, message: nil, paragraphAlignment: .center)
-                                
-                                var dismissImpl: (() -> Void)?
-                                let alertController = textAlertController(theme: theme, title: NSAttributedString(string: strings.Gift_Options_GiftLocked_Title, font: Font.semibold(theme.baseFontSize), textColor: theme.primaryColor, paragraphAlignment: .center), text: attributedText, actions: [TextAlertAction(type: .defaultAction, title: strings.Common_OK, action: {
-                                    dismissImpl?()
-                                })], actionLayout: .horizontal, dismissOnOutsideTap: true, linkAction: { [weak controller] attributes, _ in
-                                    if let value = attributes[NSAttributedString.Key(rawValue: TelegramTextAttributes.URL)] as? String {
-                                        dismissImpl?()
-                                        if let navigationController = controller?.navigationController as? NavigationController {
-                                            context.sharedContext.openExternalUrl(context: context, urlContext: .generic, url: value, forceExternal: false, presentationData: context.sharedContext.currentPresentationData.with { $0 }, navigationController: navigationController, dismissInput: {})
-                                        }
-                                    }
-                                })
-                                dismissImpl = { [weak alertController] in
-                                    alertController?.dismissAnimated()
-                                }
+                                let alertController = AlertScreen(
+                                    context: context,
+                                    content: [
+                                        AnyComponentWithIdentity(id: "title", component: AnyComponent(AlertTitleComponent(title: strings.Gift_Options_GiftLocked_Title))),
+                                        AnyComponentWithIdentity(id: "text", component: AnyComponent(AlertTextComponent(content: .textWithEntities(context, text, entities), action: { [weak controller] attributes in
+                                            if let value = attributes[NSAttributedString.Key(rawValue: TelegramTextAttributes.URL)] as? String {
+                                                if let navigationController = controller?.navigationController as? NavigationController {
+                                                    context.sharedContext.openExternalUrl(context: context, urlContext: .generic, url: value, forceExternal: false, presentationData: context.sharedContext.currentPresentationData.with { $0 }, navigationController: navigationController, dismissInput: {})
+                                                }
+                                            }
+                                        })))
+                                    ],
+                                    actions: [
+                                        .init(title: strings.Common_OK, type: .default)
+                                    ]
+                                )
                                 controller.present(alertController, in: .window(.root))
                             case .failed:
                                 break
@@ -400,6 +462,10 @@ final class GiftOptionsScreenComponent: Component {
                                         }
                                         
                                         let alertController = giftAuctionTransferController(context: context, fromPeer: fromPeer, toPeer: toPeer, commit: {
+                                            if component.peerId == context.account.peerId {
+                                                buyStarGiftForSelf(context: context, gift: gift, forceUnique: nil, controller: mainController)
+                                                return
+                                            }
                                             let controller = GiftSetupScreen(
                                                 context: context,
                                                 peerId: component.peerId,
@@ -434,6 +500,10 @@ final class GiftOptionsScreenComponent: Component {
                                                         navigationController.pushViewController(controller)
                                                     })
                                                     mainController?.push(controller)
+                                                } else if component.peerId == context.account.peerId {
+                                                    if let mainController {
+                                                        buyStarGiftForSelf(context: context, gift: gift, forceUnique: nil, auctionAcquiredGifts: acquiredGifts, controller: mainController)
+                                                    }
                                                 } else {
                                                     let controller = GiftSetupScreen(
                                                         context: context,
@@ -491,6 +561,10 @@ final class GiftOptionsScreenComponent: Component {
                                 }
                             }
                             
+                            if component.peerId == component.context.account.peerId {
+                                buyStarGiftForSelf(context: component.context, gift: gift, forceUnique: forceUnique, controller: mainController, completion: component.completion)
+                                return
+                            }
                             let giftController = GiftSetupScreen(
                                 context: component.context,
                                 peerId: component.peerId,
@@ -574,9 +648,12 @@ final class GiftOptionsScreenComponent: Component {
             let visibleBounds = self.scrollView.bounds.insetBy(dx: 0.0, dy: -10.0)
             if let starGifts = self.effectiveStarGifts {
                 let sideInset: CGFloat = 16.0 + environment.safeInsets.left
+                // iPhone Duo: the right margin is the right side's own (the side strip), as for the premium options in
+                // `update`, so the third column stays out of the strip. With equal insets this is the old width.
+                let rightSideInset: CGFloat = 16.0 + environment.safeInsets.right
                 
                 let optionSpacing: CGFloat = 10.0
-                let optionWidth = (availableWidth - sideInset * 2.0 - optionSpacing * 2.0) / 3.0
+                let optionWidth = (availableWidth - sideInset - rightSideInset - optionSpacing * 2.0) / 3.0
                 let starsOptionSize = CGSize(width: optionWidth, height: 154.0)
                 
                 var validIds: [AnyHashable] = []
@@ -913,31 +990,46 @@ final class GiftOptionsScreenComponent: Component {
                             dismissAlertImpl?()
                             
                             if peer.id.namespace == Namespaces.Peer.CloudChannel {
-                                var controllers = navigationController.viewControllers
-                                controllers = controllers.filter { !($0 is GiftSetupScreen) && !($0 is GiftOptionsScreenProtocol) }
+                                // The stack edit. When the channel's profile (its Gifts) is appended, it waits for the
+                                // profile: the stack is read again then (the edit filters it by type, as before), and nothing
+                                // happens if the gift screen is gone. The screen may sit in a container, so its being alive
+                                // is the test, not its place in the stack.
+                                func editStack(profileController: ViewController?) {
+                                    var controllers = navigationController.viewControllers
+                                    controllers = controllers.filter { !($0 is GiftSetupScreen) && !($0 is GiftOptionsScreenProtocol) }
+                                    if let profileController {
+                                        controllers.append(profileController)
+                                    }
+                                    navigationController.setViewControllers(controllers, animated: true)
+                                    if let completion = component.completion {
+                                        completion()
+                                    }
+                                }
                                 var foundController = false
-                                for controller in controllers.reversed() {
+                                for controller in navigationController.viewControllers.reversed() {
                                     if let controller = controller as? PeerInfoScreen, controller.peerId == component.peerId {
                                         foundController = true
                                         break
                                     }
                                 }
-                                if !foundController {
-                                    if let controller = context.sharedContext.makePeerInfoController(
-                                        context: context,
-                                        updatedPresentationData: nil,
-                                        peer: peer,
-                                        mode: .gifts,
-                                        avatarInitiallyExpanded: false,
-                                        fromChat: false,
-                                        requestsContext: nil
-                                    ) {
-                                        controllers.append(controller)
+                                if foundController {
+                                    editStack(profileController: nil)
+                                } else {
+                                    Task { @MainActor in
+                                        let profileController = await context.sharedContext.makePeerInfoController(
+                                            context: context,
+                                            updatedPresentationData: nil,
+                                            peer: peer,
+                                            mode: .gifts,
+                                            avatarInitiallyExpanded: false,
+                                            fromChat: false,
+                                            requestsContext: nil
+                                        )
+                                        guard mainController != nil else {
+                                            return
+                                        }
+                                        editStack(profileController: profileController)
                                     }
-                                }
-                                navigationController.setViewControllers(controllers, animated: true)
-                                if let completion = component.completion {
-                                    completion()
                                 }
                             } else {
                                 let navigateToChat = {
@@ -1039,6 +1131,9 @@ final class GiftOptionsScreenComponent: Component {
                 }
                 
                 self.resaleConfiguration = StarsSubscriptionConfiguration.with(appConfiguration: component.context.currentAppConfiguration.with { $0 })
+                if component.opensCollectibles {
+                    self.starsFilter = .resale
+                }
             }
             self.component = component
             
@@ -1071,8 +1166,16 @@ final class GiftOptionsScreenComponent: Component {
             let boldTextFont = Font.semibold(15.0)
             
             let bottomContentInset: CGFloat = 24.0
+            // iPhone Duo: one side's safe inset is the side strip; the right margin is its own and centered
+            // content is centered in the band between the insets. With equal insets these are the old values.
             let sideInset: CGFloat = 16.0 + environment.safeInsets.left
+            let rightSideInset: CGFloat = 16.0 + environment.safeInsets.right
+            let bandCenterX: CGFloat = environment.safeInsets.left + (availableSize.width - environment.safeInsets.left - environment.safeInsets.right) / 2.0
             let headerSideInset: CGFloat = 24.0 + environment.safeInsets.left
+            // The header texts are centred on the band (`bandCenterX`), so they are also measured within it: beside
+            // iPhone Duo's side strip a width of `W - 2 * headerSideInset` ran 18pt off the left edge. Equal insets
+            // give the same width as before.
+            let headerRightSideInset: CGFloat = 24.0 + environment.safeInsets.right
                         
             let premiumConfiguration = PremiumConfiguration.with(appConfiguration: component.context.currentAppConfiguration.with { $0 })
             
@@ -1157,6 +1260,7 @@ final class GiftOptionsScreenComponent: Component {
                 isGlass = true
             }
             
+            let cancelButtonFrame: CGRect
             if isGlass {
                 let barButtonSize = CGSize(width: 44.0, height: 44.0)
                 let cancelButtonSize = self.cancelButton.update(
@@ -1179,12 +1283,12 @@ final class GiftOptionsScreenComponent: Component {
                     environment: {},
                     containerSize: barButtonSize
                 )
-                let cancelButtonFrame = CGRect(origin: CGPoint(x: environment.safeInsets.left + 16.0, y: 16.0), size: cancelButtonSize)
-                if let cancelButtonView = self.cancelButton.view {
-                    if cancelButtonView.superview == nil {
-                        self.addSubview(cancelButtonView)
-                    }
-                    transition.setFrame(view: cancelButtonView, frame: cancelButtonFrame)
+                // iPhone Duo: with a side strip the screen's own Close leaves the header row for the strip, centred where a
+                // standard bar's back or close goes.
+                if let sideColumnButtonFrame = environment.sideColumnNavigationButtonFrame {
+                    cancelButtonFrame = CGRect(origin: CGPoint(x: floorToScreenPixels(sideColumnButtonFrame.midX - cancelButtonSize.width * 0.5), y: floorToScreenPixels(sideColumnButtonFrame.midY - cancelButtonSize.height * 0.5)), size: cancelButtonSize)
+                } else {
+                    cancelButtonFrame = CGRect(origin: CGPoint(x: environment.safeInsets.left + 16.0, y: 16.0), size: cancelButtonSize)
                 }
             } else {
                 let cancelButtonSize = self.cancelButton.update(
@@ -1207,15 +1311,12 @@ final class GiftOptionsScreenComponent: Component {
                     environment: {},
                     containerSize: CGSize(width: availableSize.width, height: 100.0)
                 )
-                let cancelButtonFrame = CGRect(origin: CGPoint(x: environment.safeInsets.left + 16.0, y: environment.statusBarHeight + (environment.navigationHeight - environment.statusBarHeight) / 2.0 - cancelButtonSize.height / 2.0), size: cancelButtonSize)
-                if let cancelButtonView = self.cancelButton.view {
-                    if cancelButtonView.superview == nil {
-                        self.addSubview(cancelButtonView)
-                    }
-                    transition.setFrame(view: cancelButtonView, frame: cancelButtonFrame)
-                }
+                cancelButtonFrame = CGRect(origin: CGPoint(x: environment.safeInsets.left + 16.0, y: environment.statusBarHeight + (environment.navigationHeight - environment.statusBarHeight) / 2.0 - cancelButtonSize.height / 2.0), size: cancelButtonSize)
             }
             
+            if let view = self.cancelButton.view, view.superview == nil {
+                self.addSubview(view)
+            }
             let balanceTitleSize = self.balanceTitle.update(
                 transition: .immediate,
                 component: AnyComponent(MultilineTextComponent(
@@ -1239,6 +1340,7 @@ final class GiftOptionsScreenComponent: Component {
             if let controller = controller(), controller._hasGlassStyle {
                 balanceInset += 6.0
             }
+            balanceInset += environment.navigationBarTrailingButtonsInset
             
             let balanceValueSize = self.balanceValue.update(
                 transition: .immediate,
@@ -1260,6 +1362,8 @@ final class GiftOptionsScreenComponent: Component {
                 if balanceTitleView.superview == nil {
                     self.addSubview(balanceTitleView)
                     self.addSubview(balanceValueView)
+                    // The Stars glyph beside the amount; "Balance" and the number are read.
+                    balanceIconView.accessibilityElementsHidden = true
                     self.addSubview(balanceIconView)
                 }
                 let navigationHeight = environment.navigationHeight - environment.statusBarHeight
@@ -1272,6 +1376,18 @@ final class GiftOptionsScreenComponent: Component {
                 balanceIconView.bounds = CGRect(origin: .zero, size: balanceIconSize)
             }
             
+            #if targetEnvironment(macCatalyst)
+            let balanceWidth = max(balanceTitleSize.width, balanceIconSize.width + 2.0 + balanceValueSize.width)
+            let balanceLeft = availableSize.width - environment.safeInsets.right - balanceInset - balanceWidth
+            let cancelButtonX = max(environment.safeInsets.left, balanceLeft - 12.0 - cancelButtonFrame.width)
+            let headerButtonFrame = CGRect(x: cancelButtonX, y: cancelButtonFrame.minY, width: cancelButtonFrame.width, height: cancelButtonFrame.height)
+            #else
+            let headerButtonFrame = cancelButtonFrame
+            #endif
+            if let view = self.cancelButton.view {
+                transition.setFrame(view: view, frame: headerButtonFrame)
+            }
+
             let premiumTitleString: String
             if isSelfGift {
                 premiumTitleString = strings.Gift_Options_GiftSelf_Title
@@ -1289,10 +1405,12 @@ final class GiftOptionsScreenComponent: Component {
                     horizontalAlignment: .center
                 )),
                 environment: {},
-                containerSize: CGSize(width: availableSize.width - headerSideInset * 2.0, height: 100.0)
+                containerSize: CGSize(width: availableSize.width - headerSideInset - headerRightSideInset, height: 100.0)
             )
             if let premiumTitleView = self.premiumTitle.view {
                 if premiumTitleView.superview == nil {
+                    // Read from the scroll view, in its place among the content.
+                    premiumTitleView.accessibilityElementsHidden = true
                     self.addSubview(premiumTitleView)
                 }
                 transition.setBounds(view: premiumTitleView, bounds: CGRect(origin: .zero, size: premiumTitleSize))
@@ -1365,9 +1483,9 @@ final class GiftOptionsScreenComponent: Component {
                     }
                 )),
                 environment: {},
-                containerSize: CGSize(width: availableSize.width - headerSideInset * 2.0, height: 1000.0)
+                containerSize: CGSize(width: availableSize.width - headerSideInset - headerRightSideInset, height: 1000.0)
             )
-            let premiumDescriptionFrame = CGRect(origin: CGPoint(x: floor((availableSize.width - premiumDescriptionSize.width) / 2.0), y: contentHeight), size: premiumDescriptionSize)
+            let premiumDescriptionFrame = CGRect(origin: CGPoint(x: floor(bandCenterX - premiumDescriptionSize.width / 2.0), y: contentHeight), size: premiumDescriptionSize)
             if let premiumDescriptionView = self.premiumDescription.view {
                 if premiumDescriptionView.superview == nil {
                     self.scrollView.addSubview(premiumDescriptionView)
@@ -1378,7 +1496,7 @@ final class GiftOptionsScreenComponent: Component {
             contentHeight += 11.0
             
             let optionSpacing: CGFloat = 10.0
-            let optionWidth = (availableSize.width - sideInset * 2.0 - optionSpacing * 2.0) / 3.0
+            let optionWidth = (availableSize.width - sideInset - rightSideInset - optionSpacing * 2.0) / 3.0
             
             let showStarPrice = (self.starsState?.balance.value ?? 0) > 10
             
@@ -1461,7 +1579,8 @@ final class GiftOptionsScreenComponent: Component {
                                     color: .purple
                                 )
                             },
-                            isLoading: false
+                            isLoading: false,
+                            showsLastAnimationFrame: true
                         )
                         
                         let _ = visibleItem.update(
@@ -1544,10 +1663,12 @@ final class GiftOptionsScreenComponent: Component {
                             horizontalAlignment: .center
                         )),
                         environment: {},
-                        containerSize: CGSize(width: availableSize.width - headerSideInset * 2.0, height: 100.0)
+                        containerSize: CGSize(width: availableSize.width - headerSideInset - headerRightSideInset, height: 100.0)
                     )
                     if let starsTitleView = self.starsTitle.view {
                         if starsTitleView.superview == nil {
+                            // Read from the scroll view, in its place among the content.
+                            starsTitleView.accessibilityElementsHidden = true
                             self.addSubview(starsTitleView)
                         }
                         transition.setBounds(view: starsTitleView, bounds: CGRect(origin: .zero, size: starsTitleSize))
@@ -1608,9 +1729,9 @@ final class GiftOptionsScreenComponent: Component {
                             }
                         )),
                         environment: {},
-                        containerSize: CGSize(width: availableSize.width - headerSideInset * 2.0, height: 1000.0)
+                        containerSize: CGSize(width: availableSize.width - headerSideInset - headerRightSideInset, height: 1000.0)
                     )
-                    let starsDescriptionFrame = CGRect(origin: CGPoint(x: floor((availableSize.width - starsDescriptionSize.width) / 2.0), y: contentHeight), size: starsDescriptionSize)
+                    let starsDescriptionFrame = CGRect(origin: CGPoint(x: floor(bandCenterX - starsDescriptionSize.width / 2.0), y: contentHeight), size: starsDescriptionSize)
                     if let starsDescriptionView = self.starsDescription.view {
                         if starsDescriptionView.superview == nil {
                             self.scrollView.addSubview(starsDescriptionView)
@@ -1697,7 +1818,7 @@ final class GiftOptionsScreenComponent: Component {
                     if tabSelectorView.superview == nil {
                         self.scrollView.addSubview(tabSelectorView)
                     }
-                    transition.setFrame(view: tabSelectorView, frame: CGRect(origin: CGPoint(x: floor((availableSize.width - tabSelectorSize.width) / 2.0), y: contentHeight), size: tabSelectorSize))
+                    transition.setFrame(view: tabSelectorView, frame: CGRect(origin: CGPoint(x: floor(bandCenterX - tabSelectorSize.width / 2.0), y: contentHeight), size: tabSelectorSize))
                 }
                 contentHeight += tabSelectorSize.height
                 contentHeight += 19.0
@@ -1948,6 +2069,7 @@ open class GiftOptionsScreen: ViewControllerComponentContainer, GiftOptionsScree
         peerId: EnginePeer.Id,
         premiumOptions: [CachedPremiumGiftOption],
         hasBirthday: Bool,
+        opensCollectibles: Bool = false,
         completion: (() -> Void)? = nil
     ) {
         self.context = context
@@ -1961,6 +2083,7 @@ open class GiftOptionsScreen: ViewControllerComponentContainer, GiftOptionsScree
             peerId: peerId,
             premiumOptions: premiumOptions,
             hasBirthday: hasBirthday,
+            opensCollectibles: opensCollectibles,
             completion: completion
         ), navigationBarAppearance: .none, theme: .default, updatedPresentationData: nil)
         

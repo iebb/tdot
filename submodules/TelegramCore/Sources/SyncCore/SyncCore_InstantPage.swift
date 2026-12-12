@@ -1618,28 +1618,44 @@ private final class MediaDictionary: PostboxCoding {
 
 public final class InstantPage: PostboxCoding, Equatable {
     public let blocks: [InstantPageBlock]
-    public let media: [MediaId: Media]
+    let rawMedia: [MediaId: Media]
     public let isComplete: Bool
     public let rtl: Bool
     public let url: String
     public let views: Int32?
+    /// The structural paths (`[i]` at the top level, the container's path plus `[i]` inside a quote or details, the
+    /// list's path plus `[item, i]` inside a list item) of the blocks that came from a `pageBlockGroup` with
+    /// `no_animate`. A group has no look of its own, so parsing splices its children in its place; this is all that is
+    /// left of it: a streamed reveal shows these blocks whole, unanimated. Not part of `==`, which compares content.
+    public let noAnimatePaths: Set<[Int]>
+    /// The page's media by id, wrapped once when the page is made. A page is read from several threads, so
+    /// this is a stored constant rather than a lazy property. `rawMedia` stays the coded form.
+    public let media: [EngineMedia.Id: EngineMedia]
     
-    public init(blocks: [InstantPageBlock], media: [MediaId: Media], isComplete: Bool, rtl: Bool, url: String, views: Int32?) {
+    public convenience init(blocks: [InstantPageBlock], media: [EngineMedia.Id: EngineMedia], isComplete: Bool, rtl: Bool, url: String, views: Int32?, noAnimatePaths: Set<[Int]> = []) {
+        self.init(blocks: blocks, rawMedia: media.mapValues { $0._asMedia() }, isComplete: isComplete, rtl: rtl, url: url, views: views, noAnimatePaths: noAnimatePaths)
+    }
+    
+    init(blocks: [InstantPageBlock], rawMedia: [MediaId: Media], isComplete: Bool, rtl: Bool, url: String, views: Int32?, noAnimatePaths: Set<[Int]> = []) {
         self.blocks = blocks
-        self.media = media
+        self.rawMedia = rawMedia
+        self.media = rawMedia.mapValues(EngineMedia.init)
         self.isComplete = isComplete
         self.rtl = rtl
         self.url = url
         self.views = views
+        self.noAnimatePaths = noAnimatePaths
     }
     
     public init(decoder: PostboxDecoder) {
         self.blocks = decoder.decodeObjectArrayWithDecoderForKey("b")
-        self.media = MediaDictionary(decoder: decoder).dict
+        self.rawMedia = MediaDictionary(decoder: decoder).dict
+        self.media = self.rawMedia.mapValues(EngineMedia.init)
         self.isComplete = decoder.decodeInt32ForKey("c", orElse: 0) != 0
         self.rtl = decoder.decodeInt32ForKey("r", orElse: 0) != 0
         self.url = decoder.decodeStringForKey("url", orElse: "")
         self.views = decoder.decodeOptionalInt32ForKey("v")
+        self.noAnimatePaths = instantPagePaths(coded: decoder.decodeInt32ArrayForKey("nap"))
         
         #if DEBUG && false
         var builder = FlatBufferBuilder(initialSize: 1024)
@@ -1655,7 +1671,7 @@ public final class InstantPage: PostboxCoding, Equatable {
     
     public func encode(_ encoder: PostboxEncoder) {
         encoder.encodeObjectArray(self.blocks, forKey: "b")
-        MediaDictionary(dict: self.media).encode(encoder)
+        MediaDictionary(dict: self.rawMedia).encode(encoder)
         encoder.encodeInt32(self.isComplete ? 1 : 0, forKey: "c")
         encoder.encodeInt32(self.rtl ? 1 : 0, forKey: "r")
         encoder.encodeString(self.url, forKey: "url")
@@ -1664,17 +1680,20 @@ public final class InstantPage: PostboxCoding, Equatable {
         } else {
             encoder.encodeNil(forKey: "v")
         }
+        if !self.noAnimatePaths.isEmpty {
+            encoder.encodeInt32Array(instantPagePathsCoded(self.noAnimatePaths), forKey: "nap")
+        }
     }
     
     public static func ==(lhs: InstantPage, rhs: InstantPage) -> Bool {
         if lhs.blocks != rhs.blocks {
             return false
         }
-        if lhs.media.count != rhs.media.count {
+        if lhs.rawMedia.count != rhs.rawMedia.count {
             return false
         } else {
-            for (lhsKey, lhsValue) in lhs.media {
-                if let media = rhs.media[lhsKey] {
+            for (lhsKey, lhsValue) in lhs.rawMedia {
+                if let media = rhs.rawMedia[lhsKey] {
                     if !lhsValue.isEqual(to: media) {
                         return false
                     }
@@ -1710,12 +1729,14 @@ public final class InstantPage: PostboxCoding, Equatable {
                 media[id] = parsedMedia
             }
         }
-        self.media = media
+        self.rawMedia = media
+        self.media = media.mapValues(EngineMedia.init)
         
         self.isComplete = flatBuffersObject.isComplete
         self.rtl = flatBuffersObject.rtl
         self.url = flatBuffersObject.url
         self.views = flatBuffersObject.views == Int32.min ? nil : flatBuffersObject.views
+        self.noAnimatePaths = instantPagePaths(coded: flatBuffersObject.noAnimatePaths)
     }
     
     public func encodeToFlatBuffers(builder: inout FlatBufferBuilder) -> Offset {
@@ -1725,7 +1746,7 @@ public final class InstantPage: PostboxCoding, Equatable {
         let blocksOffset = builder.createVector(ofOffsets: blocksOffsets, len: blocksOffsets.count)
         
         var mediaOffsets: [Offset] = []
-        for (_, media) in self.media.sorted(by: { $0.key < $1.key }) {
+        for (_, media) in self.rawMedia.sorted(by: { $0.key < $1.key }) {
             if let offset = TelegramMedia_serialize(media: media, flatBuffersBuilder: &builder) {
                 mediaOffsets.append(offset)
             }
@@ -1734,6 +1755,7 @@ public final class InstantPage: PostboxCoding, Equatable {
         let mediaOffset = builder.createVector(ofOffsets: mediaOffsets, len: mediaOffsets.count)
         
         let urlOffset = builder.create(string: self.url)
+        let noAnimatePathsOffset: Offset? = self.noAnimatePaths.isEmpty ? nil : builder.createVector(instantPagePathsCoded(self.noAnimatePaths))
         
         let start = TelegramCore_InstantPage.startInstantPage(&builder)
         
@@ -1743,9 +1765,37 @@ public final class InstantPage: PostboxCoding, Equatable {
         TelegramCore_InstantPage.add(rtl: self.rtl, &builder)
         TelegramCore_InstantPage.add(url: urlOffset, &builder)
         TelegramCore_InstantPage.add(views: self.views ?? Int32.min, &builder)
+        if let noAnimatePathsOffset {
+            TelegramCore_InstantPage.addVectorOf(noAnimatePaths: noAnimatePathsOffset, &builder)
+        }
         
         return TelegramCore_InstantPage.endInstantPage(&builder, start: start)
     }
+}
+
+/// `InstantPage.noAnimatePaths` as one Int32 array, for both codings: each path's length, then its indices.
+private func instantPagePathsCoded(_ paths: Set<[Int]>) -> [Int32] {
+    var result: [Int32] = []
+    for path in paths.sorted(by: { $0.lexicographicallyPrecedes($1) }) {
+        result.append(Int32(clamping: path.count))
+        result.append(contentsOf: path.map { Int32(clamping: $0) })
+    }
+    return result
+}
+
+private func instantPagePaths(coded: [Int32]) -> Set<[Int]> {
+    var result = Set<[Int]>()
+    var i = 0
+    while i < coded.count {
+        let count = Int(coded[i])
+        i += 1
+        guard count >= 0, count <= coded.count - i else {
+            break
+        }
+        result.insert(coded[i ..< i + count].map { Int($0) })
+        i += count
+    }
+    return result
 }
 
 public extension InstantPage {
@@ -1847,12 +1897,12 @@ private extension InstantPageBlock {
 
 public extension InstantPage {
     func allMedia() -> [Media] {
-        if self.media.isEmpty {
+        if self.rawMedia.isEmpty {
             return []
         }
         var result: [Media] = []
         for block in self.blocks {
-            result.append(contentsOf: block.allMedia(mediaDict: self.media))
+            result.append(contentsOf: block.allMedia(mediaDict: self.rawMedia))
         }
         return result
     }
@@ -1906,7 +1956,7 @@ public extension InstantPage.Accessor {
             self.accessor = accessor
             
             if let wrappedInstantPage = accessor._wrappedInstantPage {
-                self.wrappedInstantPageIterator = wrappedInstantPage.media.makeIterator()
+                self.wrappedInstantPageIterator = wrappedInstantPage.rawMedia.makeIterator()
             } else {
                 self.wrappedInstantPageIterator = nil
             }

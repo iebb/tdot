@@ -11,10 +11,8 @@ swift_library(
     ],
     deps = [
         "//submodules/SSignalKit/SwiftSignalKit",
-        "//submodules/LottieSettings:LottieSettings",
         "//submodules/AsyncDisplayKit",
         "//submodules/Display",
-        "//submodules/Postbox",
         "//submodules/TelegramCore",
     	"//submodules/TelegramPresentationData",
         "//submodules/TelegramUIPreferences",
@@ -47,6 +45,7 @@ swift_library(
         "//submodules/TelegramUI/Components/ChatControllerInteraction",
         "//submodules/ChatPresentationInterfaceState",
         "//submodules/UrlWhitelist",
+        "//submodules/TextSelectionNode",
         "//submodules/TelegramUI/Components/Chat/ChatHistorySearchContainerNode",
         "//submodules/SearchUI",
         "//submodules/SearchBarNode",
@@ -63,6 +62,7 @@ swift_library(
         "//submodules/TelegramUI/Components/GlassControls",
         "//submodules/UIKitRuntimeUtils",
         "//submodules/TelegramUI/Components/AuthConfirmationScreen",
+        "//submodules/WalletContext",
     ],
     visibility = [
         "//visibility:public",

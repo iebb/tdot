@@ -37,6 +37,8 @@ final class GiftPagerComponent: Component {
     let itemSpacing: CGFloat
     let isSwitching: Bool
     let updated: (CGFloat, Int) -> Void
+    /// The index of the page in the middle of the viewport, reported whenever the pager scrolls or its items change.
+    let centeredIndexUpdated: ((Int) -> Void)?
     
     public init(
         context: AccountContext,
@@ -44,7 +46,8 @@ final class GiftPagerComponent: Component {
         index: Int = 0,
         itemSpacing: CGFloat = 0.0,
         isSwitching: Bool = false,
-        updated: @escaping (CGFloat, Int) -> Void
+        updated: @escaping (CGFloat, Int) -> Void,
+        centeredIndexUpdated: ((Int) -> Void)? = nil
     ) {
         self.context = context
         self.items = items
@@ -52,6 +55,7 @@ final class GiftPagerComponent: Component {
         self.itemSpacing = itemSpacing
         self.isSwitching = isSwitching
         self.updated = updated
+        self.centeredIndexUpdated = centeredIndexUpdated
     }
     
     public static func ==(lhs: GiftPagerComponent, rhs: GiftPagerComponent) -> Bool {
@@ -127,12 +131,40 @@ final class GiftPagerComponent: Component {
         public func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
             if !decelerate {
                 self.isSwiping = false
+                self.scheduleInactiveItemsCleanup()
             }
         }
         
         public func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
             self.isSwiping = false
+            self.scheduleInactiveItemsCleanup()
         }
+        
+        private func scheduleInactiveItemsCleanup() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + self.swipeInactiveThreshold + 0.05, execute: { [weak self] in
+                guard let self, let component = self.component, let environment = self.environment, !self.isUpdating, !self.isSwiping else {
+                    return
+                }
+                guard CACurrentMediaTime() - self.lastScrollTime >= self.swipeInactiveThreshold else {
+                    return
+                }
+                let _ = self.update(component: component, availableSize: self.bounds.size, environment: environment, transition: .immediate)
+            })
+        }
+        
+        var centeredItemView: ComponentHostView<EnvironmentType>? {
+            guard let component = self.component, !component.items.isEmpty else {
+                return nil
+            }
+            let pageWidth = self.bounds.width + component.itemSpacing * 2.0
+            guard pageWidth > 0.0 else {
+                return nil
+            }
+            let index = max(0, min(component.items.count - 1, Int(round(self.scrollView.contentOffset.x / pageWidth))))
+            return self.itemViews[component.items[index].id]
+        }
+        
+        private var currentItemWidth: CGFloat?
         
         private var ignoreContentOffsetChange = false
         public func scrollViewDidScroll(_ scrollView: UIScrollView) {
@@ -147,7 +179,25 @@ final class GiftPagerComponent: Component {
             self.ignoreContentOffsetChange = true
             let _ = self.update(component: component, availableSize: self.bounds.size, environment: environment, transition: .immediate)
             component.updated(self.scrollView.contentOffset.x / (self.scrollView.contentSize.width - self.scrollView.frame.width), component.items.count)
+            self.reportCenteredIndex()
             self.ignoreContentOffsetChange = false
+        }
+        
+        // Index and item count: an appended page reports again, so a pager resting near the end can ask for more.
+        private var lastReportedCenteredIndex: (index: Int, count: Int)?
+        private func reportCenteredIndex() {
+            guard let component = self.component, !component.items.isEmpty, let itemWidth = self.currentItemWidth else {
+                return
+            }
+            let pageWidth = itemWidth + component.itemSpacing * 2.0
+            guard pageWidth > 0.0 else {
+                return
+            }
+            let index = max(0, min(component.items.count - 1, Int(round(self.scrollView.contentOffset.x / pageWidth))))
+            if self.lastReportedCenteredIndex?.index != index || self.lastReportedCenteredIndex?.count != component.items.count {
+                self.lastReportedCenteredIndex = (index, component.items.count)
+                component.centeredIndexUpdated?(index)
+            }
         }
         
         private var previousIsDisplaying: Bool = false
@@ -167,13 +217,38 @@ final class GiftPagerComponent: Component {
             self.component = component
             self.environment = environment
             
-            var countDecreased = false
-            if let previousComponent, previousComponent.items.count != component.items.count {
-                countDecreased = true
-            }
-            let firstTime = self.itemViews.isEmpty || countDecreased
-            
             let itemWidth = availableSize.width
+            
+            // The page in the middle of the viewport before this update, by the previous layout.
+            var previousCenteredIndex: Int?
+            if let previousComponent, !previousComponent.items.isEmpty, let currentItemWidth = self.currentItemWidth, currentItemWidth > 0.0 {
+                let pageIndex = Int(round(self.scrollView.contentOffset.x / (currentItemWidth + previousComponent.itemSpacing * 2.0)))
+                previousCenteredIndex = max(0, min(previousComponent.items.count - 1, pageIndex))
+            }
+            
+            // Items changed: the gift on screen stays on screen when the new list still has it (the next page of a
+            // paginated list was appended); otherwise the list was replaced and the pager starts over at `index`.
+            var itemsReplaced = false
+            var countDecreased = false
+            var preservedPageIndex: Int?
+            if let previousComponent, previousComponent.items.map(\.id) != component.items.map(\.id) {
+                if let previousCenteredIndex, let newIndex = component.items.firstIndex(where: { $0.id == previousComponent.items[previousCenteredIndex].id }) {
+                    // Pages appended after it leave the offset alone, so a swipe in progress is not interrupted.
+                    if newIndex != previousCenteredIndex {
+                        preservedPageIndex = newIndex
+                    }
+                } else {
+                    itemsReplaced = true
+                    countDecreased = previousComponent.items.count != component.items.count
+                }
+            }
+            let firstTime = self.itemViews.isEmpty || itemsReplaced
+            
+            if !firstTime, preservedPageIndex == nil, let currentItemWidth = self.currentItemWidth, currentItemWidth != itemWidth, let previousCenteredIndex {
+                preservedPageIndex = max(0, min(component.items.count - 1, previousCenteredIndex))
+            }
+            self.currentItemWidth = itemWidth
+            
             let totalWidth = itemWidth * CGFloat(component.items.count) + component.itemSpacing * 2.0 * CGFloat(max(0, component.items.count))
                     
             let contentSize = CGSize(width: totalWidth, height: availableSize.height)
@@ -183,6 +258,10 @@ final class GiftPagerComponent: Component {
             let scrollFrame = CGRect(origin: CGPoint(x: -component.itemSpacing / 2.0, y: 0.0), size: CGSize(width: availableSize.width + component.itemSpacing * 2.0, height: availableSize.height))
             if self.scrollView.frame != scrollFrame {
                 self.scrollView.frame = scrollFrame
+            }
+            
+            if let preservedPageIndex {
+                self.scrollView.contentOffset = CGPoint(x: CGFloat(preservedPageIndex) * (itemWidth + component.itemSpacing * 2.0), y: 0.0)
             }
             
             if firstTime {
@@ -280,6 +359,8 @@ final class GiftPagerComponent: Component {
                 self.animateOut()
             }
             self.previousIsDisplaying = viewEnvironment.isVisible
+            
+            self.reportCenteredIndex()
             
             return availableSize
         }

@@ -1,5 +1,4 @@
 import Foundation
-import LottieSettings
 import UIKit
 import Display
 import AsyncDisplayKit
@@ -988,6 +987,25 @@ private final class StickerPackContainer: ASDisplayNode {
         }
     }
         
+    #if targetEnvironment(macCatalyst)
+    private func headerTitleBand(layout: ContainerViewLayout) -> CGRect {
+        let strip = layout.safeInsets.left != layout.safeInsets.right
+        let leading = max(16.0 + (strip ? layout.safeInsets.left : 0.0), catalystWindowControlsInset(in: self.topContainerNode.view, rowTop: 16.0))
+        let trailing = layout.size.width - 16.0 - (strip ? layout.safeInsets.right : 0.0)
+        // Both 44 pt actions disappear while editing. Otherwise keep the inter-button gap and a title gap.
+        let end = self.isEditing ? trailing : trailing - 44.0 - 8.0 - 44.0 - 8.0
+        return CGRect(x: leading, y: 0, width: max(0.0, end - leading), height: 0)
+    }
+    #endif
+
+    private func headerTitleWidth(layout: ContainerViewLayout) -> CGFloat {
+        #if targetEnvironment(macCatalyst)
+        return self.headerTitleBand(layout: layout).width
+        #else
+        return layout.size.width - 44.0 * 2.0 - 40.0 - stickerPackHeaderStripInsets(layout: layout)
+        #endif
+    }
+
     func updatePresentationData(_ presentationData: PresentationData) {
         self.presentationData = presentationData
         
@@ -1034,12 +1052,20 @@ private final class StickerPackContainer: ASDisplayNode {
         self.titleNode.attributedText = stringWithAppliedEntities(title, entities: entities, baseColor: self.presentationData.theme.actionSheet.primaryTextColor, linkColor: self.presentationData.theme.actionSheet.controlAccentColor, baseFont: titleFont, linkFont: titleFont, boldFont: titleFont, italicFont: titleFont, boldItalicFont: titleFont, fixedFont: titleFont, blockQuoteFont: titleFont, message: nil)
         
         if let (layout, _, _, _) = self.validLayout {
-            let _ = self.titleNode.updateLayout(CGSize(width: layout.size.width - 44.0 * 2.0 - 40.0, height: .greatestFiniteMagnitude))
+            let _ = self.titleNode.updateLayout(CGSize(width: self.headerTitleWidth(layout: layout), height: .greatestFiniteMagnitude))
             self.updateLayout(layout: layout, transition: .immediate)
         }
     }
     
     private var isEditing = false
+    private func updateTitlePlaceholder(_ titlePlaceholderNode: ShimmerEffectNode, width: CGFloat) {
+        let fakeTitleSize = CGSize(width: width, height: 22.0)
+        let titlePlaceholderFrame = CGRect(origin: CGPoint(x: floor((-fakeTitleSize.width) / 2.0), y: floor((-fakeTitleSize.height) / 2.0)), size: fakeTitleSize)
+        titlePlaceholderNode.frame = titlePlaceholderFrame
+        let theme = self.presentationData.theme
+        titlePlaceholderNode.update(backgroundColor: theme.list.itemBlocksBackgroundColor, foregroundColor: theme.list.mediaPlaceholderColor, shimmeringColor: theme.list.itemBlocksBackgroundColor.withAlphaComponent(0.4), shapes: [.roundedRect(rect: CGRect(origin: CGPoint(), size: titlePlaceholderFrame.size), cornerRadius: 4.0)], size: titlePlaceholderFrame.size)
+    }
+
     func updateEntries(reload: Bool = false) {
         guard let controller = self.controller else {
             return
@@ -1114,7 +1140,7 @@ private final class StickerPackContainer: ASDisplayNode {
             
             if let strongSelf = self {
                 let parentNavigationController = strongSelf.controller?.parentNavigationController
-                let shareController = strongSelf.context.sharedContext.makeShareController(
+                let shareController = strongSelf.context.sharedContext.makeShareScreen(
                     context: strongSelf.context,
                     params: ShareControllerParams(
                         subject: shareSubject,
@@ -1207,7 +1233,7 @@ private final class StickerPackContainer: ASDisplayNode {
         
         let contextController = makeContextController(
             presentationData: presentationData,
-            source: .reference(StickerPackContextReferenceContentSource(controller: controller, sourceView: view)),
+            source: .reference(StickerPackContextReferenceContentSource(controller: controller, sourceView: (view as? GlassBarButtonComponent.View)?.menuSourceView ?? view)),
             items: .single(ContextController.Items(content: .list(items))),
             recognizer: nil,
             gesture: gesture
@@ -1440,7 +1466,7 @@ private final class StickerPackContainer: ASDisplayNode {
         }
         let context = self.context
         var dismissImpl: (() -> Void)?
-        let controller = stickerPackEditTitleController(context: context, title: self.presentationData.strings.StickerPack_EditName_Title, text: self.presentationData.strings.StickerPack_EditName_Text, placeholder: self.presentationData.strings.ImportStickerPack_NamePlaceholder, actionTitle: presentationData.strings.Common_Done, value: self.updatedTitle ?? info.title, maxLength: 64, apply: { [weak self] title in
+        let controller = stickerPackEditTitleAlertScreen(context: context, title: self.presentationData.strings.StickerPack_EditName_Title, text: self.presentationData.strings.StickerPack_EditName_Text, placeholder: self.presentationData.strings.ImportStickerPack_NamePlaceholder, actionTitle: presentationData.strings.Common_Done, value: self.updatedTitle ?? info.title, maxLength: 64, apply: { [weak self] title in
             guard let self, let title else {
                 return
             }
@@ -1780,11 +1806,12 @@ private final class StickerPackContainer: ASDisplayNode {
         self.currentEntries = entries
         
         if let titlePlaceholderNode = self.titlePlaceholderNode {
-            let fakeTitleSize = CGSize(width: 160.0, height: 22.0)
-            let titlePlaceholderFrame = CGRect(origin: CGPoint(x: floor((-fakeTitleSize.width) / 2.0), y: floor((-fakeTitleSize.height) / 2.0)), size: fakeTitleSize)
-            titlePlaceholderNode.frame = titlePlaceholderFrame
-            let theme = self.presentationData.theme
-            titlePlaceholderNode.update(backgroundColor: theme.list.itemBlocksBackgroundColor, foregroundColor: theme.list.mediaPlaceholderColor, shimmeringColor: theme.list.itemBlocksBackgroundColor.withAlphaComponent(0.4), shapes: [.roundedRect(rect: CGRect(origin: CGPoint(), size: titlePlaceholderFrame.size), cornerRadius: 4.0)], size: titlePlaceholderFrame.size)
+            #if targetEnvironment(macCatalyst)
+            let width = self.validLayout.map { min(160.0, self.headerTitleWidth(layout: $0.0)) } ?? 160.0
+            #else
+            let width: CGFloat = 160.0
+            #endif
+            self.updateTitlePlaceholder(titlePlaceholderNode, width: width)
             updateLayout = true
         }
         
@@ -1967,16 +1994,20 @@ private final class StickerPackContainer: ASDisplayNode {
         let buttonSideInset: CGFloat = 30.0
         let actionAreaHeight: CGFloat = buttonHeight + buttonInsets.bottom
         
-        transition.updateFrame(node: self.buttonNode, frame: CGRect(origin: CGPoint(x: layout.safeInsets.left + buttonSideInset, y: layout.size.height - actionAreaHeight), size: CGSize(width: layout.size.width - buttonSideInset * 2.0 - layout.safeInsets.left - layout.safeInsets.right, height: buttonHeight)))
+        // A bottom button spans iPhone Duo's side strip; it keeps clear only of a corner block at the bottom.
+        let buttonBottomInsets = layout.bottomEdgeSideInsets()
+        transition.updateFrame(node: self.buttonNode, frame: CGRect(origin: CGPoint(x: buttonBottomInsets.left + buttonSideInset, y: layout.size.height - actionAreaHeight), size: CGSize(width: layout.size.width - buttonSideInset * 2.0 - buttonBottomInsets.left - buttonBottomInsets.right, height: buttonHeight)))
 
         transition.updateFrame(node: self.bottomContainerNode, frame: CGRect(origin: CGPoint(x: 0.0, y: layout.size.height - actionAreaHeight), size: CGSize(width: layout.size.width, height: 90.0)))
         
         let gridFrame = CGRect(origin: CGPoint(x: 0.0, y: insets.top), size: CGSize(width: layout.size.width, height: layout.size.height - insets.top))
         
         let itemsPerRow = 5
-        let fillingWidth = horizontalContainerFillingSizeForLayout(layout: layout, sideInset: 0.0)
+        // Centered, or in the band beside a side strip (iPhone Duo).
+        let gridPlacement = horizontalContainerFillingPlacementForLayout(layout: layout, margin: 0.0, includesSafeInsets: false)
+        let fillingWidth = gridPlacement.width
         let itemWidth = floor(fillingWidth / CGFloat(itemsPerRow))
-        let gridLeftInset = floor((layout.size.width - fillingWidth) / 2.0)
+        let gridLeftInset = gridPlacement.left
         let contentHeight: CGFloat
         if !self.currentStickerPacks.isEmpty {
             var packsHeight = 0.0
@@ -2030,10 +2061,16 @@ private final class StickerPackContainer: ASDisplayNode {
         })
         
         if let titlePlaceholderNode = self.titlePlaceholderNode {
+            #if targetEnvironment(macCatalyst)
+            let width = min(160.0, self.headerTitleWidth(layout: layout))
+            if titlePlaceholderNode.frame.width != width {
+                self.updateTitlePlaceholder(titlePlaceholderNode, width: width)
+            }
+            #endif
             titlePlaceholderNode.updateAbsoluteRect(titlePlaceholderNode.frame.offsetBy(dx: self.titleContainer.frame.minX, dy: self.titleContainer.frame.minY - gridInsets.top - gridFrame.minY), within: gridFrame.size)
         }
         
-        let titleSize = self.titleNode.updateLayout(CGSize(width: layout.size.width - 44.0 * 2.0 - 40.0, height: .greatestFiniteMagnitude))
+        let titleSize = self.titleNode.updateLayout(CGSize(width: self.headerTitleWidth(layout: layout), height: .greatestFiniteMagnitude))
         self.titleNode.frame = CGRect(origin: CGPoint(x: floor((-titleSize.width) / 2.0), y: floor((-titleSize.height) / 2.0)), size: titleSize)
                 
         let cancelButtonSize = self.cancelButton.update(
@@ -2059,7 +2096,15 @@ private final class StickerPackContainer: ASDisplayNode {
             environment: {},
             containerSize: CGSize(width: 44.0, height: 44.0),
         )
-        let cancelButtonFrame = CGRect(origin: CGPoint(x: 16.0, y: 16.0), size: cancelButtonSize)
+        // Beside a side strip (iPhone Duo) the header buttons keep the side insets: the sheet rises under the strip's
+        // status corner (folded portrait: top right; landscape-right: top left). Equal insets keep the old positions.
+        let stripSideInsets: (left: CGFloat, right: CGFloat) = layout.safeInsets.left != layout.safeInsets.right ? (layout.safeInsets.left, layout.safeInsets.right) : (0.0, 0.0)
+        #if targetEnvironment(macCatalyst)
+        let cancelX = layout.size.width - 16.0 - stripSideInsets.right - 44.0 - 8.0 - cancelButtonSize.width
+        #else
+        let cancelX = 16.0 + stripSideInsets.left
+        #endif
+        let cancelButtonFrame = CGRect(origin: CGPoint(x: cancelX, y: 16.0), size: cancelButtonSize)
         if let cancelButtonView = self.cancelButton.view {
             if cancelButtonView.superview == nil {
                 self.topContainerNode.view.addSubview(cancelButtonView)
@@ -2082,8 +2127,7 @@ private final class StickerPackContainer: ASDisplayNode {
                         ),
                         color: self.presentationData.theme.chat.inputPanel.panelControlColor,
                         size: CGSize(width: 34.0, height: 34.0),
-                        playOnce: self.moreButtonPlayOnce,
-                        lottieSettings: self.context.lottieRenderingSettings
+                        playOnce: self.moreButtonPlayOnce
                     )
                 )),
                 action: { [weak self] view in
@@ -2097,7 +2141,7 @@ private final class StickerPackContainer: ASDisplayNode {
             environment: {},
             containerSize: CGSize(width: 44.0, height: 44.0),
         )
-        let moreButtonFrame = CGRect(origin: CGPoint(x: layout.size.width - 16.0 - moreButtonSize.width, y: 16.0), size: moreButtonSize)
+        let moreButtonFrame = CGRect(origin: CGPoint(x: layout.size.width - 16.0 - stripSideInsets.right - moreButtonSize.width, y: 16.0), size: moreButtonSize)
         if let moreButtonView = self.moreButton.view {
             if moreButtonView.superview == nil {
                 self.topContainerNode.view.addSubview(moreButtonView)
@@ -2163,6 +2207,9 @@ private final class StickerPackContainer: ASDisplayNode {
             buttonHasProgress = true
         }
         
+        // The bottom button spans iPhone Duo's side strip; it keeps clear only of a corner block at the bottom (folded
+        // landscape-left, where the strip's status block sits level with it).
+        let buttonStripInsets: (left: CGFloat, right: CGFloat) = layout.safeInsets.left != layout.safeInsets.right ? layout.bottomEdgeSideInsets() : (0.0, 0.0)
         let buttonSize = self.button.update(
             transition: .immediate,
             component: AnyComponent(
@@ -2184,9 +2231,9 @@ private final class StickerPackContainer: ASDisplayNode {
                 )
             ),
             environment: {},
-            containerSize: CGSize(width: layout.size.width - buttonInsets.left - buttonInsets.right, height: 52.0)
+            containerSize: CGSize(width: layout.size.width - buttonInsets.left - buttonInsets.right - buttonStripInsets.left - buttonStripInsets.right, height: 52.0)
         )
-        let buttonFrame = CGRect(origin: CGPoint(x: buttonInsets.left, y: 0.0), size: buttonSize)
+        let buttonFrame = CGRect(origin: CGPoint(x: buttonInsets.left + buttonStripInsets.left, y: 0.0), size: buttonSize)
         if let buttonView = self.button.view {
             if buttonView.superview == nil {
                 self.bottomContainerNode.view.addSubview(buttonView)
@@ -2255,11 +2302,20 @@ private final class StickerPackContainer: ASDisplayNode {
         
         var backgroundFrame = CGRect(origin: CGPoint(x: 0.0, y: max(minBackgroundY, unclippedBackgroundY)), size: CGSize(width: layout.size.width, height: layout.size.height))
         var titleContainerFrame: CGRect
+        // The title is centered in the band beside a side strip (iPhone Duo), between the header buttons.
+        #if targetEnvironment(macCatalyst)
+        let titleBand = self.headerTitleBand(layout: layout)
+        let halfTitleWidth = min(titleBand.width, self.titlePlaceholderNode?.frame.width ?? self.titleNode.frame.width) * 0.5
+        let titleCenterX = max(titleBand.minX + halfTitleWidth, min(backgroundFrame.width * 0.5, titleBand.maxX - halfTitleWidth))
+        let titleCenterOffset = floor(titleCenterX) - floor(backgroundFrame.width * 0.5)
+        #else
+        let titleCenterOffset: CGFloat = layout.safeInsets.left != layout.safeInsets.right ? floor((layout.safeInsets.left - layout.safeInsets.right) / 2.0) : 0.0
+        #endif
         if case .regular = layout.metrics.widthClass {
             backgroundFrame.origin.y = min(0.0, backgroundFrame.origin.y)
-            titleContainerFrame = CGRect(origin: CGPoint(x: backgroundFrame.minX + floor((backgroundFrame.width) / 2.0), y: floor((56.0) / 2.0) + 10.0), size: CGSize())
+            titleContainerFrame = CGRect(origin: CGPoint(x: backgroundFrame.minX + floor((backgroundFrame.width) / 2.0) + titleCenterOffset, y: floor((56.0) / 2.0) + 10.0), size: CGSize())
         } else {
-            titleContainerFrame = CGRect(origin: CGPoint(x: backgroundFrame.minX + floor((backgroundFrame.width) / 2.0), y: backgroundFrame.minY + floor((56.0) / 2.0) + 10.0), size: CGSize())
+            titleContainerFrame = CGRect(origin: CGPoint(x: backgroundFrame.minX + floor((backgroundFrame.width) / 2.0) + titleCenterOffset, y: backgroundFrame.minY + floor((56.0) / 2.0) + 10.0), size: CGSize())
         }
         transition.updateFrame(node: self.backgroundNode, frame: backgroundFrame)
         
@@ -2385,6 +2441,7 @@ private final class StickerPackScreenNode: ViewControllerTracingNode {
     private var relativeToSelectedStickerPackTransition: CGFloat = 0.0
     
     private var validLayout: ContainerViewLayout?
+    private var containerUsesCornerRadii = false
     private var isDismissed: Bool = false
     
     private let _ready = Promise<Bool>()
@@ -2498,7 +2555,7 @@ private final class StickerPackScreenNode: ViewControllerTracingNode {
                 self.arrowNode.isHidden = false
     
             } else {
-                let masterWidth = min(max(320.0, floor(layout.size.width / 3.0)), floor(layout.size.width / 2.0))
+                let masterWidth = splitMasterWidth(containerSize: layout.size, division: layout.division)
                 let detailWidth = layout.size.width - masterWidth
                 contentRect = CGRect(origin:  CGPoint(x: masterWidth + floor((detailWidth - size.width) / 2.0), y: floor((layout.size.height - size.height) / 2.0)), size: size)
                 self.arrowNode.isHidden = true
@@ -2545,7 +2602,19 @@ private final class StickerPackScreenNode: ViewControllerTracingNode {
             containerTransform = CATransform3DTranslate(containerTransform, 0.0, scaledTranslation, 0.0)
             containerTransform = CATransform3DScale(containerTransform, scale, scale, scale)
             transition.updateTransform(layer: self.containerContainingNode.layer, transform: containerTransform)
-            transition.updateCornerRadius(node: self.containerContainingNode, cornerRadius: scaledCornerRadius)
+            let screenCornerRadii = layout.screenCornerRadii
+            if !screenCornerRadii.isUniform, CALayer.cornerRadiiSupported {
+                // iPhone Duo's cover screen: the container fills the screen, so each corner follows its own screen
+                // corner (8pt on the hinge side, 59pt outside) rather than one radius.
+                self.containerUsesCornerRadii = true
+                self.containerContainingNode.layer.setCornerRadii(screenCornerRadii)
+            } else {
+                if self.containerUsesCornerRadii {
+                    self.containerUsesCornerRadii = false
+                    self.containerContainingNode.layer.setCornerRadii(CornerRadii(uniform: scaledCornerRadius))
+                }
+                transition.updateCornerRadius(node: self.containerContainingNode, cornerRadius: scaledCornerRadius)
+            }
         }
         
         let shadowFrame = containerContainingFrame.insetBy(dx: -60.0, dy: -60.0)
@@ -3103,6 +3172,8 @@ public final class StickerPackScreenImpl: ViewController, StickerPackScreen {
     
     private var validLayout: ContainerViewLayout?
     override public func containerLayoutUpdated(_ layout: ContainerViewLayout, transition: ContainedViewLayoutTransition) {
+        // On a device without floating panels (iPhone Duo) the pack is the phone sheet, also when wide.
+        let layout = layout.forOptionalFloatingPresentation
         let previousSize = self.validLayout?.size
         super.containerLayoutUpdated(layout, transition: transition)
         
@@ -3174,7 +3245,7 @@ private final class StickerPackContextReferenceContentSource: ContextReferenceCo
     }
     
     func transitionInfo() -> ContextControllerReferenceViewInfo? {
-        return ContextControllerReferenceViewInfo(referenceView: self.sourceView, contentAreaInScreenSpace: UIScreen.main.bounds)
+        return ContextControllerReferenceViewInfo(referenceView: self.sourceView, contentAreaInScreenSpace: mainWindowScreenBounds)
     }
 }
 
@@ -3448,4 +3519,13 @@ private final class ReorderingItemNode: ASDisplayNode {
             completion()
         }
     }
+}
+
+/// How much narrower the sticker pack sheet's title is beside a side strip (iPhone Duo), where both header buttons
+/// keep the side insets; nothing with equal insets.
+private func stickerPackHeaderStripInsets(layout: ContainerViewLayout) -> CGFloat {
+    if layout.safeInsets.left == layout.safeInsets.right {
+        return 0.0
+    }
+    return layout.safeInsets.left + layout.safeInsets.right
 }

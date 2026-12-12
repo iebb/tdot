@@ -114,6 +114,7 @@ final class WallpaperGalleryItemNode: GalleryItemNode {
     let cropNode: WallpaperCropNode
     
     private let topButtons: ComponentView<Empty>
+    private let sideColumnCloseButton = ComponentView<Empty>()
     private var topCanShare = false
     private var topCanSwitchTheme = false
     private var topCanEdit = false
@@ -278,6 +279,7 @@ final class WallpaperGalleryItemNode: GalleryItemNode {
         self.patternButtonNode.addTarget(self, action: #selector(self.togglePattern), forControlEvents: .touchUpInside)
         self.colorsButtonNode.addTarget(self, action: #selector(self.toggleColors), forControlEvents: .touchUpInside)
         self.playButtonNode.addTarget(self, action: #selector(self.togglePlay), forControlEvents: .touchUpInside)
+        self.playButtonNode.accessibilityTraits = .button
         
         sliderValueChangedImpl = { [weak self] value in
             if let self {
@@ -533,7 +535,7 @@ final class WallpaperGalleryItemNode: GalleryItemNode {
     private var originalImage: UIImage?
     public private(set) var editedImage: UIImage?
     public private(set) var editedFullSizeImage: UIImage?
-    private var currentAdjustments: TGMediaEditAdjustments?
+    private var currentAdjustments: Any?
     
     func beginTransitionToEditor() {
         self.cropNode.isHidden = true
@@ -659,8 +661,10 @@ final class WallpaperGalleryItemNode: GalleryItemNode {
 
                     if file.settings.colors.count >= 3 {
                         self.playButtonNode.setIcon(self.playButtonPlayImage)
+                        self.playButtonNode.accessibilityLabel = self.presentationData.strings.VoiceOver_Media_PlaybackPlay
                     } else {
                         self.playButtonNode.setIcon(self.playButtonRotateImage)
+                        self.playButtonNode.accessibilityLabel = self.presentationData.strings.VoiceOver_MediaEditor_Rotate
                     }
                     isColor = true
                 } else if case let .gradient(gradient) = wallpaper {
@@ -670,8 +674,10 @@ final class WallpaperGalleryItemNode: GalleryItemNode {
 
                     if gradient.colors.count >= 3 {
                         self.playButtonNode.setIcon(self.playButtonPlayImage)
+                        self.playButtonNode.accessibilityLabel = self.presentationData.strings.VoiceOver_Media_PlaybackPlay
                     } else {
                         self.playButtonNode.setIcon(self.playButtonRotateImage)
+                        self.playButtonNode.accessibilityLabel = self.presentationData.strings.VoiceOver_MediaEditor_Rotate
                     }
                     isColor = true
                 } else if case .color = wallpaper {
@@ -684,6 +690,7 @@ final class WallpaperGalleryItemNode: GalleryItemNode {
                     self.nativeNode.isHidden = true
                     self.patternButtonNode.isSelected = false
                     self.playButtonNode.setIcon(self.playButtonRotateImage)
+                    self.playButtonNode.accessibilityLabel = self.presentationData.strings.VoiceOver_MediaEditor_Rotate
                 }
                 
                 if let settings = wallpaper.settings {
@@ -705,10 +712,12 @@ final class WallpaperGalleryItemNode: GalleryItemNode {
                 self.nativeNode.isHidden = true
                 self.patternButtonNode.isSelected = false
                 self.playButtonNode.setIcon(self.playButtonRotateImage)
+                self.playButtonNode.accessibilityLabel = self.presentationData.strings.VoiceOver_MediaEditor_Rotate
             default:
                 self.nativeNode.isHidden = true
                 self.patternButtonNode.isSelected = false
                 self.playButtonNode.setIcon(self.playButtonRotateImage)
+                self.playButtonNode.accessibilityLabel = self.presentationData.strings.VoiceOver_MediaEditor_Rotate
             }
             
             self.patternButtonNode.backgroundNode.enableSaturation = isColor
@@ -717,7 +726,8 @@ final class WallpaperGalleryItemNode: GalleryItemNode {
             self.colorsButtonNode.backgroundNode.enableSaturation = isColor
             self.playButtonNode.enableSaturation = isColor
 
-            let controlsGlassIsDark = self.presentationData.theme.overallDarkAppearance //!isColor
+            // Over a wallpaper the controls are always the dark glass with white text and icons, whatever the theme.
+            let controlsGlassIsDark = true
             self.controlsGlassIsDark = controlsGlassIsDark
             self.patternButtonNode.backgroundNode.isDark = controlsGlassIsDark
             self.blurButtonNode.backgroundNode.isDark = controlsGlassIsDark
@@ -1380,9 +1390,13 @@ final class WallpaperGalleryItemNode: GalleryItemNode {
         
         let toolbarHeight = self.arguments.toolbarHeight
         
-        let leftButtonFrame = CGRect(origin: CGPoint(x: floor(layout.size.width / 2.0 - buttonSize.width - buttonSpacing) + offset.x, y: layout.size.height - toolbarHeight - layout.intrinsicInsets.bottom - 54.0 + offset.y + additionalYOffset), size: buttonSize)
-        let centerButtonFrame = CGRect(origin: CGPoint(x: floor((layout.size.width - buttonSize.width) / 2.0) + offset.x, y: layout.size.height - toolbarHeight - layout.intrinsicInsets.bottom - 54.0 + offset.y + additionalYOffset), size: buttonSize)
-        let rightButtonFrame = CGRect(origin: CGPoint(x: ceil(layout.size.width / 2.0 + buttonSpacing) + offset.x, y: layout.size.height - toolbarHeight - layout.intrinsicInsets.bottom - 54.0 + offset.y + additionalYOffset), size: buttonSize)
+        // The buttons center over the toolbar: in its band when the side insets differ (iPhone Duo's strip, which a
+        // bottom toolbar spans, keeping clear only of a corner block at the bottom), the screen's center otherwise.
+        let toolbarBottomInsets = layout.bottomEdgeSideInsets()
+        let buttonsCenterX: CGFloat = layout.safeInsets.left != layout.safeInsets.right ? toolbarBottomInsets.left + (layout.size.width - toolbarBottomInsets.left - toolbarBottomInsets.right) / 2.0 : layout.size.width / 2.0
+        let leftButtonFrame = CGRect(origin: CGPoint(x: floor(buttonsCenterX - buttonSize.width - buttonSpacing) + offset.x, y: layout.size.height - toolbarHeight - layout.intrinsicInsets.bottom - 54.0 + offset.y + additionalYOffset), size: buttonSize)
+        let centerButtonFrame = CGRect(origin: CGPoint(x: floor(buttonsCenterX - buttonSize.width / 2.0) + offset.x, y: layout.size.height - toolbarHeight - layout.intrinsicInsets.bottom - 54.0 + offset.y + additionalYOffset), size: buttonSize)
+        let rightButtonFrame = CGRect(origin: CGPoint(x: ceil(buttonsCenterX + buttonSpacing) + offset.x, y: layout.size.height - toolbarHeight - layout.intrinsicInsets.bottom - 54.0 + offset.y + additionalYOffset), size: buttonSize)
         
         var patternAlpha: CGFloat = 0.0
         var patternFrame = centerButtonFrame
@@ -1530,10 +1544,14 @@ final class WallpaperGalleryItemNode: GalleryItemNode {
         transition.updateTransformScale(node: self.sliderNode, scale: sliderScale)
         self.sliderNode.updateLayout(size: sliderFrame.size)
         
+        // The same glass as the option and apply buttons (`WallpaperControlsGlass`).
+        let controlsForegroundColor = WallpaperControlsGlass.foregroundColor(isDark: self.controlsGlassIsDark)
+        let controlsBackground: GlassControlGroupComponent.Background = .color(self.controlsGlassIsDark ? WallpaperControlsGlass.dimColor : .clear)
         let leftControlItems: [GlassControlGroupComponent.Item] = [
             GlassControlGroupComponent.Item(
                 id: AnyHashable("close"),
                 content: .icon("Navigation/Close"),
+                foregroundColor: controlsForegroundColor,
                 action: { [weak self] in
                     self?.cancelPressed()
                 }
@@ -1544,6 +1562,7 @@ final class WallpaperGalleryItemNode: GalleryItemNode {
             rightControlItems.append(GlassControlGroupComponent.Item(
                 id: AnyHashable("edit"),
                 content: .icon("Settings/WallpaperAdjustments"),
+                foregroundColor: controlsForegroundColor,
                 action: { [weak self] in
                     self?.editPressed()
                 }
@@ -1553,33 +1572,43 @@ final class WallpaperGalleryItemNode: GalleryItemNode {
             rightControlItems.append(GlassControlGroupComponent.Item(
                 id: AnyHashable("dayNight"),
                 content: .animation(self.isDarkAppearance ? "anim_sun_reverse" : "anim_sun"),
+                foregroundColor: controlsForegroundColor,
                 action: { [weak self] in
                     self?.dayNightPressed()
-                }
+                },
+                accessibilityLabel: self.presentationData.strings.Appearance_NightTheme
             ))
         } else if topCanShare {
             rightControlItems.append(GlassControlGroupComponent.Item(
                 id: AnyHashable("share"),
                 content: .icon("Navigation/Share"),
+                foregroundColor: controlsForegroundColor,
                 action: { [weak self] in
                     self?.actionPressed()
-                }
+                },
+                accessibilityLabel: self.presentationData.strings.Gallery_VoiceOver_Share
             ))
         }
+
+        // iPhone Duo: with a side strip the close button goes in the strip, as every screen's back / close does; the
+        // top row keeps the other controls.
+        let sideColumnCloseFrame = layout.sideColumnNavigationButtonFrame
 
         let topButtonSideInset: CGFloat = 16.0
         let topButtonsSize = self.topButtons.update(
             transition: ComponentTransition(transition),
             component: AnyComponent(GlassControlPanelComponent(
                 theme: self.controlsGlassIsDark ? defaultDarkPresentationTheme : self.presentationData.theme,
-                leftItem: GlassControlPanelComponent.Item(
+                preferClearGlass: WallpaperControlsGlass.isClear,
+                glassBlurRadius: WallpaperControlsGlass.blurRadius,
+                leftItem: sideColumnCloseFrame != nil ? nil : GlassControlPanelComponent.Item(
                     items: leftControlItems,
-                    background: .panel
+                    background: controlsBackground
                 ),
                 centralItem: nil,
                 rightItem: rightControlItems.isEmpty ? nil : GlassControlPanelComponent.Item(
                     items: rightControlItems,
-                    background: .panel
+                    background: controlsBackground
                 ),
                 centerAlignmentIfPossible: true,
                 isDark: self.controlsGlassIsDark
@@ -1593,6 +1622,35 @@ final class WallpaperGalleryItemNode: GalleryItemNode {
                 self.buttonsContainerNode.view.addSubview(topButtonsView)
             }
             transition.updateFrame(view: topButtonsView, frame: topButtonsFrame)
+        }
+
+        if let sideColumnCloseFrame {
+            let closeButtonSize = self.sideColumnCloseButton.update(
+                transition: ComponentTransition(transition),
+                component: AnyComponent(GlassControlPanelComponent(
+                    theme: self.controlsGlassIsDark ? defaultDarkPresentationTheme : self.presentationData.theme,
+                    preferClearGlass: WallpaperControlsGlass.isClear,
+                    glassBlurRadius: WallpaperControlsGlass.blurRadius,
+                    leftItem: GlassControlPanelComponent.Item(
+                        items: leftControlItems,
+                        background: controlsBackground
+                    ),
+                    centralItem: nil,
+                    rightItem: nil,
+                    isDark: self.controlsGlassIsDark
+                )),
+                environment: {},
+                containerSize: CGSize(width: 44.0, height: 44.0)
+            )
+            let closeButtonFrame = CGRect(origin: CGPoint(x: sideColumnCloseFrame.midX - closeButtonSize.width / 2.0 + offset.x, y: sideColumnCloseFrame.midY - closeButtonSize.height / 2.0), size: closeButtonSize)
+            if let closeButtonView = self.sideColumnCloseButton.view {
+                if closeButtonView.superview == nil {
+                    self.buttonsContainerNode.view.addSubview(closeButtonView)
+                }
+                transition.updateFrame(view: closeButtonView, frame: closeButtonFrame)
+            }
+        } else if let closeButtonView = self.sideColumnCloseButton.view, closeButtonView.superview != nil {
+            closeButtonView.removeFromSuperview()
         }
     }
     
@@ -1730,19 +1788,19 @@ final class WallpaperGalleryItemNode: GalleryItemNode {
                    
         if !bottomMessageText.isEmpty {
             let message1 = EngineRawMessage(stableId: 2, stableVersion: 0, id: EngineMessage.Id(peerId: peerId, namespace: 0, id: 2), globallyUniqueId: nil, groupingKey: nil, groupInfo: nil, threadId: nil, timestamp: 66001, flags: [], tags: [], globalTags: [], localTags: [], customTags: [], forwardInfo: nil, author: peers[otherPeerId], text: bottomMessageText, attributes: [], media: [], peers: peers, associatedMessages: messages, associatedMessageIds: [], associatedMedia: [:], associatedThreadInfo: nil, associatedStories: [:])
-            items.append(self.context.sharedContext.makeChatMessagePreviewItem(context: self.context, messages: [message1], theme: theme, strings: self.presentationData.strings, wallpaper: currentWallpaper, fontSize: self.presentationData.chatFontSize, chatBubbleCorners: self.presentationData.chatBubbleCorners, dateTimeFormat: self.presentationData.dateTimeFormat, nameOrder: self.presentationData.nameDisplayOrder, forcedResourceStatus: nil, tapMessage: nil, clickThroughMessage: nil, backgroundNode: self.nativeNode, availableReactions: nil, accountPeer: nil, isCentered: false, isPreview: true, isStandalone: false, rank: nil, rankRole: nil, isGiftMessageComposerPreview: false))
+            items.append(self.context.sharedContext.makeChatMessagePreviewItem(context: self.context, messages: [EngineMessage(message1)], theme: theme, strings: self.presentationData.strings, wallpaper: currentWallpaper, fontSize: self.presentationData.chatFontSize, chatBubbleCorners: self.presentationData.chatBubbleCorners, dateTimeFormat: self.presentationData.dateTimeFormat, nameOrder: self.presentationData.nameDisplayOrder, forcedResourceStatus: nil, tapMessage: nil, clickThroughMessage: nil, backgroundNode: self.nativeNode, availableReactions: nil, accountPeer: nil, isCentered: false, isPreview: true, isStandalone: false, rank: nil, rankRole: nil, isGiftMessageComposerPreview: false, activateGiftMessageInput: nil))
         }
     
         
         let message2 = EngineRawMessage(stableId: 1, stableVersion: 0, id: EngineMessage.Id(peerId: peerId, namespace: 0, id: 1), globallyUniqueId: nil, groupingKey: nil, groupInfo: nil, threadId: nil, timestamp: 66000, flags: [.Incoming], tags: [], globalTags: [], localTags: [], customTags: [], forwardInfo: nil, author: peers[peerId], text: topMessageText, attributes: messageAttributes, media: [], peers: peers, associatedMessages: messages, associatedMessageIds: [], associatedMedia: [:], associatedThreadInfo: nil, associatedStories: [:])
-        items.append(self.context.sharedContext.makeChatMessagePreviewItem(context: self.context, messages: [message2], theme: theme, strings: self.presentationData.strings, wallpaper: currentWallpaper, fontSize: self.presentationData.chatFontSize, chatBubbleCorners: self.presentationData.chatBubbleCorners, dateTimeFormat: self.presentationData.dateTimeFormat, nameOrder: self.presentationData.nameDisplayOrder, forcedResourceStatus: nil, tapMessage: nil, clickThroughMessage: nil, backgroundNode: self.nativeNode, availableReactions: nil, accountPeer: nil, isCentered: false, isPreview: true, isStandalone: false, rank: nil, rankRole: nil, isGiftMessageComposerPreview: false))
+        items.append(self.context.sharedContext.makeChatMessagePreviewItem(context: self.context, messages: [EngineMessage(message2)], theme: theme, strings: self.presentationData.strings, wallpaper: currentWallpaper, fontSize: self.presentationData.chatFontSize, chatBubbleCorners: self.presentationData.chatBubbleCorners, dateTimeFormat: self.presentationData.dateTimeFormat, nameOrder: self.presentationData.nameDisplayOrder, forcedResourceStatus: nil, tapMessage: nil, clickThroughMessage: nil, backgroundNode: self.nativeNode, availableReactions: nil, accountPeer: nil, isCentered: false, isPreview: true, isStandalone: false, rank: nil, rankRole: nil, isGiftMessageComposerPreview: false, activateGiftMessageInput: nil))
         
         if let serviceMessageText {
             let attributedText = convertMarkdownToAttributes(NSAttributedString(string: serviceMessageText))
             let entities = generateChatInputTextEntities(attributedText)
             
             let message3 = EngineRawMessage(stableId: 0, stableVersion: 0, id: EngineMessage.Id(peerId: peerId, namespace: 0, id: 0), globallyUniqueId: nil, groupingKey: nil, groupInfo: nil, threadId: nil, timestamp: 66002, flags: [.Incoming], tags: [], globalTags: [], localTags: [], customTags: [], forwardInfo: nil, author: peers[peerId], text: "", attributes: [], media: [TelegramMediaAction(action: .customText(text: attributedText.string, entities: entities, additionalAttributes: nil))], peers: peers, associatedMessages: messages, associatedMessageIds: [], associatedMedia: [:], associatedThreadInfo: nil, associatedStories: [:])
-            items.append(self.context.sharedContext.makeChatMessagePreviewItem(context: self.context, messages: [message3], theme: theme, strings: self.presentationData.strings, wallpaper: currentWallpaper, fontSize: self.presentationData.chatFontSize, chatBubbleCorners: self.presentationData.chatBubbleCorners, dateTimeFormat: self.presentationData.dateTimeFormat, nameOrder: self.presentationData.nameDisplayOrder, forcedResourceStatus: nil, tapMessage: nil, clickThroughMessage: nil, backgroundNode: self.nativeNode, availableReactions: nil, accountPeer: nil, isCentered: false, isPreview: true, isStandalone: false, rank: nil, rankRole: nil, isGiftMessageComposerPreview: false))
+            items.append(self.context.sharedContext.makeChatMessagePreviewItem(context: self.context, messages: [EngineMessage(message3)], theme: theme, strings: self.presentationData.strings, wallpaper: currentWallpaper, fontSize: self.presentationData.chatFontSize, chatBubbleCorners: self.presentationData.chatBubbleCorners, dateTimeFormat: self.presentationData.dateTimeFormat, nameOrder: self.presentationData.nameDisplayOrder, forcedResourceStatus: nil, tapMessage: nil, clickThroughMessage: nil, backgroundNode: self.nativeNode, availableReactions: nil, accountPeer: nil, isCentered: false, isPreview: true, isStandalone: false, rank: nil, rankRole: nil, isGiftMessageComposerPreview: false, activateGiftMessageInput: nil))
         }
         
         let params = ListViewItemLayoutParams(width: layout.size.width, leftInset: layout.safeInsets.left, rightInset: layout.safeInsets.right, availableHeight: layout.size.height)

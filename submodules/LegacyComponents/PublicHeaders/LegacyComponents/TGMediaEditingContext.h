@@ -132,6 +132,11 @@ typedef NS_ENUM(NSUInteger, TGMediaLivePhotoMode)
 - (SSignal *)highQualityPhoto;
 - (void)setHighQualityPhoto:(bool)highQualityPhoto;
 
+// MARK: NAGRAM
++ (NSUserDefaults *)highQualityPhotoDefaults;
++ (bool)savedHighQualityPhoto;
++ (void)setSavedHighQualityPhoto:(bool)highQualityPhoto;
+
 - (bool)isForceLivePhotoEnabled;
 - (SSignal *)forceLivePhotoEnabled;
 - (void)setForceLivePhotoEnabled:(bool)forceLivePhotoEnabled;

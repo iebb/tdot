@@ -7,6 +7,17 @@ import AnimationCache
 import MultiAnimationRenderer
 import Display
 
+public enum ShareScreenSubject {
+    case fromExternal(Int, ([EnginePeer.Id], [EnginePeer.Id: Int64], [EnginePeer.Id: StarsAmount], String, ShareControllerAccountContext, Bool) -> Signal<ShareControllerExternalStatus, ShareControllerError>)
+    case image([ImageRepresentationWithReference])
+    case media(AnyMediaReference)
+    case messages([EngineRawMessage])
+    case url(String)
+    case text(String)
+    case quote(text: String, url: String)
+    case mapMedia(TelegramMediaMap)
+}
+
 public enum StorySharingSubject {
     case messages([EngineRawMessage])
     case gift(StarGift.UniqueGift)
@@ -156,7 +167,6 @@ public final class ShareControllerParams {
     public let fromForeignApp: Bool
     public let segmentedValues: [ShareControllerSegmentedValue]?
     public let externalShare: Bool
-    public let immediateExternalShare: Bool
     public let immediatePeerId: EnginePeer.Id?
     public let updatedPresentationData: (initial: PresentationData, signal: Signal<PresentationData, NoError>)?
     public let forceTheme: PresentationTheme?
@@ -171,6 +181,8 @@ public final class ShareControllerParams {
     public let shareStory: (() -> Void)?
     public let debugAction: (() -> Void)?
     public let onMediaTimestampLinkCopied: ((Int32?) -> Void)?
+    /// The share screen hands the content to the system's share sheet (its external share).
+    public let externalShareStarted: (() -> Void)?
     public weak var parentNavigationController: NavigationController?
     public let canSendInHighQuality: Bool
 
@@ -182,7 +194,6 @@ public final class ShareControllerParams {
         fromForeignApp: Bool = false,
         segmentedValues: [ShareControllerSegmentedValue]? = nil,
         externalShare: Bool = true,
-        immediateExternalShare: Bool = false,
         immediatePeerId: EnginePeer.Id? = nil,
         updatedPresentationData: (initial: PresentationData, signal: Signal<PresentationData, NoError>)? = nil,
         forceTheme: PresentationTheme? = nil,
@@ -196,6 +207,7 @@ public final class ShareControllerParams {
         shareStory: (() -> Void)? = nil,
         debugAction: (() -> Void)? = nil,
         onMediaTimestampLinkCopied: ((Int32?) -> Void)? = nil,
+        externalShareStarted: (() -> Void)? = nil,
         parentNavigationController: NavigationController? = nil,
         canSendInHighQuality: Bool = false
     ) {
@@ -206,7 +218,6 @@ public final class ShareControllerParams {
         self.fromForeignApp = fromForeignApp
         self.segmentedValues = segmentedValues
         self.externalShare = externalShare
-        self.immediateExternalShare = immediateExternalShare
         self.immediatePeerId = immediatePeerId
         self.updatedPresentationData = updatedPresentationData
         self.forceTheme = forceTheme
@@ -220,6 +231,7 @@ public final class ShareControllerParams {
         self.shareStory = shareStory
         self.debugAction = debugAction
         self.onMediaTimestampLinkCopied = onMediaTimestampLinkCopied
+        self.externalShareStarted = externalShareStarted
         self.parentNavigationController = parentNavigationController
         self.canSendInHighQuality = canSendInHighQuality
     }

@@ -12,10 +12,10 @@ import Intents
 
 import OpenSSLEncryptionProvider
 import SwiftSignalKit
-import Postbox
 import TelegramCore
 import OpenSSLEncryptionProvider
 import WidgetItemsUtils
+import AvatarPlaceholderColors
 
 import GeneratedSources
 
@@ -93,7 +93,7 @@ private func getCommonTimeline(friends: [Friend]?, in context: TimelineProviderC
     
     let rootPath = rootPathForBasePath(appGroupUrl.path)
     
-    TempBox.initializeShared(basePath: rootPath, processType: "widget", launchSpecificId: Int64.random(in: Int64.min ... Int64.max))
+    EngineTempBox.initializeShared(basePath: rootPath, processType: "widget", launchSpecificId: Int64.random(in: Int64.min ... Int64.max))
     
     let logsPath = rootPath + "/logs/widget-logs"
     let _ = try? FileManager.default.createDirectory(atPath: logsPath, withIntermediateDirectories: true, attributes: nil)
@@ -103,7 +103,7 @@ private func getCommonTimeline(friends: [Friend]?, in context: TimelineProviderC
     initializeAccountManagement()
     
     let deviceSpecificEncryptionParameters = BuildConfig.deviceSpecificEncryptionParameters(rootPath, baseAppBundleId: baseAppBundleId)
-    let encryptionParameters = ValueBoxEncryptionParameters(forceEncryptionIfNoSet: false, key: ValueBoxEncryptionParameters.Key(data: deviceSpecificEncryptionParameters.key)!, salt: ValueBoxEncryptionParameters.Salt(data: deviceSpecificEncryptionParameters.salt)!)
+    let encryptionParameters = EngineValueBoxEncryptionParameters(forceEncryptionIfNoSet: false, key: EngineValueBoxEncryptionParameters.Key(data: deviceSpecificEncryptionParameters.key)!, salt: EngineValueBoxEncryptionParameters.Salt(data: deviceSpecificEncryptionParameters.salt)!)
     
     var itemsByAccount: [Int64: [(Int64, Friend)]] = [:]
     var itemOrder: [(Int64, Int64)] = []
@@ -138,9 +138,10 @@ private func getCommonTimeline(friends: [Friend]?, in context: TimelineProviderC
             }
             
             var result: [ParsedPeer] = []
+            let availableReplyColors = currentAvailableColorOptions(transaction: transaction, scope: .replies)
             
             for (peerId, _) in items {
-                guard let peer = transaction.getPeer(PeerId(peerId)) else {
+                guard let peer = transaction.getPeer(EnginePeer.Id(peerId)) else {
                     continue
                 }
                 
@@ -185,9 +186,9 @@ private func getCommonTimeline(friends: [Friend]?, in context: TimelineProviderC
                     isForum = true
                 }
                 
-                let widgetPeer = WidgetDataPeer(id: peer.id.toInt64(), name: name, lastName: lastName, letters: peer.displayLetters, avatarPath: smallestImageRepresentation(peer.profileImageRepresentations).flatMap { representation in
+                let widgetPeer = makeWidgetDataPeer(peer: EnginePeer(peer), name: name, lastName: lastName, avatarPath: smallestImageRepresentation(peer.profileImageRepresentations).flatMap { representation in
                     return postbox.mediaBox.resourcePath(representation.resource)
-                }, badge: badge, message: mappedMessage, isForum: isForum)
+                }, badge: badge, message: mappedMessage, isForum: isForum, availableReplyColors: availableReplyColors)
                 
                 result.append(ParsedPeer(accountId: accountId, accountPeerId: state.peerId.toInt64(), peer: widgetPeer))
             }
@@ -216,6 +217,11 @@ private func getCommonTimeline(friends: [Friend]?, in context: TimelineProviderC
         let result = ParsedPeers(peers: orderedPeers, updateTimestamp: Int32(Date().timeIntervalSince1970))
         completion(Timeline(entries: [SimpleEntry(date: entryDate, contents: .peers(result))], policy: .atEnd))
     })
+}
+
+/// What the chat widgets show for `peer`: its placeholder takes the app's gradient (`AvatarPlaceholderColors`).
+func makeWidgetDataPeer(peer: EnginePeer, name: String, lastName: String?, avatarPath: String?, badge: WidgetDataPeer.Badge?, message: WidgetDataPeer.Message?, isForum: Bool, availableReplyColors: EngineAvailableColorOptions) -> WidgetDataPeer {
+    return WidgetDataPeer(id: peer.id.toInt64(), name: name, lastName: lastName, letters: peer.displayLetters, avatarPath: avatarPath, badge: badge, message: message, isForum: isForum, placeholderGradientIndex: avatarPlaceholderGradientIndex(peer: peer, availableReplyColors: availableReplyColors))
 }
 
 @available(iOSApplicationExtension 14.0, iOS 14.0, *)

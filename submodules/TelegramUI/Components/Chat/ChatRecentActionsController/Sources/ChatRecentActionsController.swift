@@ -13,6 +13,7 @@ import ChatNavigationButton
 import ChatTitleView
 import ComponentFlow
 import AdminUserActionsSheet
+import NagramSettingsSignal // MARK: NAGRAM
 
 public final class ChatRecentActionsController: TelegramBaseController {
     private var controllerNode: ChatRecentActionsControllerNode {
@@ -50,7 +51,7 @@ public final class ChatRecentActionsController: TelegramBaseController {
         
         self.titleView = ChatNavigationBarTitleView(frame: CGRect())
         
-        super.init(context: context, navigationBarPresentationData: NavigationBarPresentationData(presentationData: self.presentationData, hideBackground: false, hideBadge: false, style: .glass, glassStyle: .default))
+        super.init(context: context, navigationBarPresentationData: NavigationBarPresentationData(presentationData: self.presentationData, hideBackground: false, hideBadge: false, glassStyle: .default))
 
         self._hasGlassStyle = true
         
@@ -216,6 +217,7 @@ public final class ChatRecentActionsController: TelegramBaseController {
                 return nil
             }
         }
+        |> nagramIgnoringChatThemesAndWallpapers // MARK: NAGRAM — 忽略对话自定义主题和壁纸
         |> distinctUntilChanged
         
         self.presentationDataDisposable = combineLatest(
@@ -395,7 +397,7 @@ public final class ChatRecentActionsController: TelegramBaseController {
     }
     
     private func updateNavigationBarPresentation() {
-        let navigationBarTheme = NavigationBarTheme(rootControllerTheme: self.presentationData.theme, hideBackground: false, hideBadge: false, edgeEffectColor: .clear, style: .glass, glassStyle: self.preferredGlassType == .clear ? .clear : .default)
+        let navigationBarTheme = NavigationBarTheme(rootControllerTheme: self.presentationData.theme, hideBadge: false, edgeEffectColor: .clear, glassStyle: self.preferredGlassType == .clear ? .clear : .default)
         self.navigationBar?.updatePresentationData(NavigationBarPresentationData(theme: navigationBarTheme, strings: NavigationBarStrings(presentationStrings: self.presentationData.strings)), transition: .immediate)
     }
 

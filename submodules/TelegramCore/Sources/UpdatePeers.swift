@@ -1,7 +1,7 @@
 import Foundation
 import NagramSettings // MARK: NAGRAM — 可在本机禁用 Community 会话聚合
 import Postbox
-import TelegramApi
+internal import TelegramApi
 
 func isPeerHiddenByCollapsedCommunity(transaction: Transaction, peerId: PeerId, peer: Peer? = nil) -> Bool {
     if NagramSettings.shared.disableCommunityChatGrouping { // MARK: NAGRAM
@@ -31,6 +31,17 @@ func nagramShouldKeepLocalChatHistory(transaction: Transaction, peerId: PeerId, 
     return false
 }
 
+/// Membership decides, not `in_news`. A joined channel appears everywhere, in News or not. A channel marked
+/// `in_news` without being joined is a light join (joinChannel for_news): it is followed in News and, like any
+/// channel the user is not a member of, stays out of Chats.
+func channelShouldBeExcludedFromChatList(_ channel: TelegramChannel, isHiddenByCollapsedCommunity: () -> Bool) -> Bool {
+    switch channel.participationStatus {
+    case .member:
+        return isHiddenByCollapsedCommunity()
+    default:
+        return true
+    }
+}
 func shouldExcludePeerFromChatList(transaction: Transaction, peerId: PeerId, peer: Peer? = nil) -> Bool {
     guard let peer = peer ?? transaction.getPeer(peerId) else {
         return false
@@ -51,12 +62,9 @@ func shouldExcludePeerFromChatList(transaction: Transaction, peerId: PeerId, pee
             return true
         }
     } else if let channel = peer as? TelegramChannel {
-        switch channel.participationStatus {
-        case .member:
+        return channelShouldBeExcludedFromChatList(channel, isHiddenByCollapsedCommunity: {
             return isPeerHiddenByCollapsedCommunity(transaction: transaction, peerId: peerId, peer: channel)
-        default:
-            return true
-        }
+        })
     } else if let community = peer as? TelegramCommunity {
         return community.participationStatus != .member || community.collapsedInDialogs != true || NagramSettings.shared.disableCommunityChatGrouping // MARK: NAGRAM
     } else {
@@ -153,6 +161,34 @@ func shouldKeepUserStoriesInFeed(peerId: PeerId, isContactOrMember: Bool) -> Boo
     return isContactOrMember
 }
 
+// MARK: NAGRAM — Follow Telegram's group upgrades and direct-message inbox links.
+private func peerRemarkDestination(_ peer: Peer) -> PeerId? {
+    if let group = peer as? TelegramGroup { return group.migrationReference?.peerId }
+    if let channel = peer as? TelegramChannel, channel.isMonoForum { return channel.linkedMonoforumId }
+    return nil
+}
+
+func refreshCachedPeerRemarkMigrations(postbox: Postbox, accountPeerId: PeerId) {
+    let ids = NagramSettings.shared.peerRemarks(accountPeerId: accountPeerId.toInt64()).keys
+    guard !ids.isEmpty else { return }
+    let _ = postbox.transaction { transaction in
+        for rawId in ids {
+            let id = PeerId(rawId)
+            if let peer = transaction.getPeer(id), let destination = peerRemarkDestination(peer) {
+                transaction.afterCommit {
+                    NagramSettings.shared.migratePeerRemark(accountPeerId: accountPeerId.toInt64(), from: rawId, to: destination.toInt64())
+                }
+            }
+            if id.namespace == Namespaces.Peer.CloudChannel, let cached = transaction.getPeerCachedData(peerId: id) as? CachedChannelData,
+               let migrated = cached.migrationReference {
+                transaction.afterCommit {
+                    NagramSettings.shared.migratePeerRemark(accountPeerId: accountPeerId.toInt64(), from: migrated.maxMessageId.peerId.toInt64(), to: rawId)
+                }
+            }
+        }
+    }.startStandalone()
+}
+
 func updatePeers(transaction: Transaction, accountPeerId: PeerId, peers: AccumulatedPeers) {
     var parsedPeers: [Peer] = []
     for (_, user) in peers.users {
@@ -211,12 +247,30 @@ func updatePeers(transaction: Transaction, accountPeerId: PeerId, peers: Accumul
             } else if !isMin && storiesUnavailable {
                 transaction.clearStoryItemsInexactMaxId(peerId: chat.peerId)
             }
+            
+            if let pinnedUpdate = cachedPinnedMessageIdUpdate(chat: chat) {
+                transaction.updatePeerCachedData(peerIds: [chat.peerId], update: { peerId, current in
+                    return cachedChannelData(applying: pinnedUpdate, peerId: peerId, to: current)
+                })
+            }
         default:
             break
         }
     }
+    let now = CFAbsoluteTimeGetCurrent()
     for (_, peer) in peers.peers {
-        parsedPeers.append(peer)
+        // MARK: NAGRAM
+        if let destination = peerRemarkDestination(peer) {
+            transaction.afterCommit {
+                NagramSettings.shared.migratePeerRemark(accountPeerId: accountPeerId.toInt64(), from: peer.id.toInt64(), to: destination.toInt64())
+            }
+        }
+        if let channel = peer as? TelegramChannel {
+            // A server channel keeps the client's own recent Add to News / Remove from News (ChannelInNewsLocalChanges).
+            parsedPeers.append(channelApplyingLocalInNews(channel, localInNews: ChannelInNewsLocalChanges.shared.localInNews(accountPeerId: accountPeerId, channelId: channel.id, at: now)))
+        } else {
+            parsedPeers.append(peer)
+        }
     }
     updatePeersCustom(transaction: transaction, peers: parsedPeers, update: { _, updated in updated })
     
@@ -341,6 +395,11 @@ public func updatePeersCustom(transaction: Transaction, peers: [Peer], update: (
                 let isMember = updated.participationStatus == .member
                 if isMember != wasMember || updated.storiesHidden != wasHidden {
                     _internal_updateChannelMembership(transaction: transaction, channel: updated, isMember: isMember, justJoined: previous == nil || wasHidden == nil)
+                }
+                // The channel still holds the read state it had as a non-member
+                // (NonMemberChannelReadState.swift), and the join may not fetch the dialog.
+                if channelJoinNeedsServerReadState(previous: previous, updated: updated) {
+                    transaction.setNeedsIncomingReadStateSynchronization(peerId)
                 }
             }
         }

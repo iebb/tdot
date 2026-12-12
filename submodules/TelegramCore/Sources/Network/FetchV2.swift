@@ -3,7 +3,7 @@ import Postbox
 import SwiftSignalKit
 import MtProtoKit
 import RangeSet
-import TelegramApi
+internal import TelegramApi
 import NagramSettings // MARK: NAGRAM — 下载加速
 
 private let possiblePartLengths: [Int64] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576]
@@ -58,6 +58,51 @@ private func alignPartFetchRange(partRange: Range<Int64>, minPartSize: Int64, ma
     
     return (partRange, fetchRange)
 }
+
+// The bytes of a file still to fetch, one set per priority (`MediaBoxFetchPriority.rawValue`). A range asked for at several
+// priorities is only in the highest one, so it is fetched once.
+func fetchV2PriorityRanges(required: [(range: Range<Int64>, priority: Int)], knownSize: Int64?, excluded: RangeSet<Int64>) -> [RangeSet<Int64>] {
+    var result: [RangeSet<Int64>] = Array(repeating: RangeSet<Int64>(), count: 3)
+    for item in required {
+        result[item.priority].formUnion(RangeSet<Int64>(item.range))
+    }
+    var inHigherPriorities = RangeSet<Int64>()
+    for i in (0 ..< result.count).reversed() {
+        if let knownSize {
+            result[i].remove(contentsOf: knownSize ..< Int64.max)
+        }
+        result[i].subtract(inHigherPriorities)
+        result[i].subtract(excluded)
+        inHigherPriorities.formUnion(result[i])
+    }
+    return result
+}
+
+// The next part: from the first range of the highest priority that has one, aligned for the request. Its bytes leave every
+// priority's ranges. A higher priority is never made to wait for a lower one: a playing video's range is not shared
+// round-robin with a preload of the same file.
+func fetchV2TakeNextPart(ranges: inout [RangeSet<Int64>], partSize: Int64, minPartSize: Int64, maxPartSize: Int64, alignment: Int64, boundaryLimit: Int64) -> (partRange: Range<Int64>, fetchRange: Range<Int64>)? {
+    for priorityIndex in (0 ..< ranges.count).reversed() {
+        guard let firstRange = ranges[priorityIndex].ranges.first else {
+            continue
+        }
+        let part = alignPartFetchRange(
+            partRange: firstRange.lowerBound ..< min(firstRange.upperBound, firstRange.lowerBound + partSize),
+            minPartSize: minPartSize,
+            maxPartSize: maxPartSize,
+            alignment: alignment,
+            boundaryLimit: boundaryLimit
+        )
+        for i in 0 ..< ranges.count {
+            ranges[i].remove(contentsOf: part.fetchRange)
+        }
+        return part
+    }
+    return nil
+}
+
+// The resources this process has refreshed a file reference of, for the log only.
+private let fetchV2RefreshedFileReferences = Atomic<Set<String>>(value: Set())
 
 private let fastDownloadMasterPendingParts = 16
 private let fastDownloadCdnPendingParts = 32
@@ -261,7 +306,8 @@ private final class FetchImpl {
         let maxPartSize: Int64
         let partAlignment: Int64
         let partDivision: Int64
-        let maxPendingParts: Int
+        // MARK: NAGRAM — allow shrinking concurrency on flood wait.
+        var maxPendingParts: Int
         
         var pendingParts: [PendingPart] = []
         var completedRanges = RangeSet<Int64>()
@@ -276,8 +322,6 @@ private final class FetchImpl {
         var lastWindowDecrease: Double = 0.0
         var recentParts: [(time: Double, bytes: Int64)] = []
         
-        var nextRangePriorityIndex: Int = 0
-        
         init(
             fetchLocation: FetchLocation,
             partSize: Int64,
@@ -286,7 +330,9 @@ private final class FetchImpl {
             partAlignment: Int64,
             partDivision: Int64,
             maxPendingParts: Int,
-            decryptionState: DecryptionState?
+            decryptionState: DecryptionState?,
+            // MARK: NAGRAM — allow boosted initial window in Rust fast-download mode.
+            initialWindow: Int = fastDownloadInitialWindow
         ) {
             self.fetchLocation = fetchLocation
             self.partSize = partSize
@@ -296,6 +342,7 @@ private final class FetchImpl {
             self.partDivision = partDivision
             self.maxPendingParts = maxPendingParts
             self.decryptionState = decryptionState
+            self.window = min(maxPendingParts, max(fastDownloadMinWindow, initialWindow))
         }
         
         deinit {
@@ -388,11 +435,14 @@ private final class FetchImpl {
         private var requiredRangesDisposable: Disposable?
         private var requiredRanges: [RequiredRange] = []
         
-        private let defaultPartSize: Int64
+        // MARK: NAGRAM — allow backing off part size and concurrency on flood wait.
+        private var defaultPartSize: Int64
         private let cdnPartSize: Int64
         private let fastDownloads: Bool
-        private let masterPendingParts: Int
-        private let cdnPendingParts: Int
+        private var masterPendingParts: Int
+        private var cdnPendingParts: Int
+        private var initialWindow: Int
+        private var didBackOffOnFloodWait: Bool = false
         private var cdnDisabled: Bool = false
         private var cdnHashFailures: Int = 0
         private var cdnVerificationFailures: Int = 0
@@ -469,18 +519,16 @@ private final class FetchImpl {
             }
             self.cdnPartSize = 128 * 1024
             // MARK: NAGRAM — 下载加速
-            self.masterPendingParts = self.fastDownloads ? fastDownloadMasterPendingParts : NagramSettings.shared.maxPendingDownloadParts(default: 6)
+            self.masterPendingParts = self.fastDownloads
+                ? NagramSettings.shared.fastDownloadMasterPendingParts(default: fastDownloadMasterPendingParts)
+                : NagramSettings.shared.maxPendingDownloadParts(default: 6)
             self.cdnPendingParts = self.fastDownloads ? fastDownloadCdnPendingParts : NagramSettings.shared.maxPendingDownloadParts(default: 6)
+            self.initialWindow = self.fastDownloads
+                ? NagramSettings.shared.fastDownloadInitialWindow(default: fastDownloadInitialWindow)
+                : fastDownloadInitialWindow
             
-            if let resource = resource as? TelegramCloudMediaResource {
-                if let apiInputLocation = resource.apiInputLocation(fileReference: Data()) {
-                    self.loggingIdentifier = "\(apiInputLocation)"
-                } else {
-                    self.loggingIdentifier = "unknown cloud"
-                }
-            } else {
-                self.loggingIdentifier = "unknown"
-            }
+            // The resource id tells concurrent downloads apart; an Api value prints only its constructor name.
+            self.loggingIdentifier = resource.id.stringRepresentation
             
             self.update()
             
@@ -519,7 +567,9 @@ private final class FetchImpl {
                     partAlignment: 4 * 1024,
                     partDivision: 1 * 1024 * 1024,
                     maxPendingParts: self.masterPendingParts,
-                    decryptionState: decryptionState
+                    decryptionState: decryptionState,
+                    // MARK: NAGRAM — apply boosted initial window.
+                    initialWindow: self.initialWindow
                 ))
             }
             guard let state = self.state else {
@@ -640,35 +690,21 @@ private final class FetchImpl {
                     state.pendingHashRanges.append(FetchImpl.PendingHashRange(range: hashRange))
                 }
                 
-                var filteredRequiredRanges: [RangeSet<Int64>] = []
-                for _ in 0 ..< 3 {
-                    filteredRequiredRanges.append(RangeSet<Int64>())
+                var excludedRanges = state.completedRanges
+                for pendingPart in state.pendingParts {
+                    excludedRanges.insert(contentsOf: pendingPart.partRange)
                 }
-                
-                for range in self.requiredRanges {
-                    filteredRequiredRanges[Int(range.priority.rawValue)].formUnion(RangeSet<Int64>(range.value))
+                for pendingReadyPart in state.pendingReadyParts {
+                    excludedRanges.insert(contentsOf: pendingReadyPart.partRange)
                 }
-                var excludedInHigherPriorities = RangeSet<Int64>()
-                for i in (0 ..< filteredRequiredRanges.count).reversed() {
-                    if let knownSize = self.knownSize {
-                        for i in 0 ..< filteredRequiredRanges.count {
-                            filteredRequiredRanges[i].remove(contentsOf: knownSize ..< Int64.max)
-                        }
-                    }
-                    filteredRequiredRanges[i].subtract(excludedInHigherPriorities)
-                    filteredRequiredRanges[i].subtract(state.completedRanges)
-                    for pendingPart in state.pendingParts {
-                        filteredRequiredRanges[i].remove(contentsOf: pendingPart.partRange)
-                    }
-                    for pendingReadyPart in state.pendingReadyParts {
-                        filteredRequiredRanges[i].remove(contentsOf: pendingReadyPart.partRange)
-                    }
-                    for pendingCdnReupload in state.pendingCdnReuploads {
-                        filteredRequiredRanges[i].subtract(pendingCdnReupload.ranges)
-                    }
-                    
-                    excludedInHigherPriorities.subtract(filteredRequiredRanges[i])
+                for pendingCdnReupload in state.pendingCdnReuploads {
+                    excludedRanges.formUnion(pendingCdnReupload.ranges)
                 }
+                var filteredRequiredRanges = fetchV2PriorityRanges(
+                    required: self.requiredRanges.map { (range: $0.value, priority: Int($0.priority.rawValue)) },
+                    knownSize: self.knownSize,
+                    excluded: excludedRanges
+                )
                 
                 var maxPendingParts = state.maxPendingParts
                 if self.fastDownloads {
@@ -707,49 +743,25 @@ private final class FetchImpl {
                     }
                     
                     while state.pendingParts.count < maxPendingParts && state.pendingReadyParts.count < state.maxPendingParts {
-                        var found = false
-                        inner: for i in 0 ..< filteredRequiredRanges.count {
-                            let priorityIndex = (state.nextRangePriorityIndex + i) % filteredRequiredRanges.count
-                            
-                            guard let firstRange = filteredRequiredRanges[priorityIndex].ranges.first else {
-                                continue
-                            }
-                            
-                            state.nextRangePriorityIndex += 1
-                            
-                            let (partRange, alignedRange) = alignPartFetchRange(
-                                partRange: firstRange.lowerBound ..< min(firstRange.upperBound, firstRange.lowerBound + state.partSize),
-                                minPartSize: state.minPartSize,
-                                maxPartSize: state.maxPartSize,
-                                alignment: state.partAlignment,
-                                boundaryLimit: state.partDivision
-                            )
-                            
-                            var storePartRange = partRange
-                            do {
-                                storePartRange = alignedRange
-                                Logger.shared.log("FetchV2", "\(self.loggingIdentifier): take part \(partRange) (store aligned as \(storePartRange)")
-                            }
-                            /*if case .cdn = state.fetchLocation {
-                                storePartRange = alignedRange
-                                Logger.shared.log("FetchV2", "\(self.loggingIdentifier): take part \(partRange) (store aligned as \(storePartRange)")
-                            } else {
-                                Logger.shared.log("FetchV2", "\(self.loggingIdentifier): take part \(partRange) (aligned as \(alignedRange))")
-                            }*/
-                            
-                            let pendingPart = PendingPart(
-                                partRange: storePartRange,
-                                fetchRange: alignedRange
-                            )
-                            state.pendingParts.append(pendingPart)
-                            filteredRequiredRanges[priorityIndex].remove(contentsOf: storePartRange)
-                            
-                            found = true
-                            break inner
-                        }
-                        if !found {
+                        guard let (partRange, alignedRange) = fetchV2TakeNextPart(
+                            ranges: &filteredRequiredRanges,
+                            partSize: state.partSize,
+                            minPartSize: state.minPartSize,
+                            maxPartSize: state.maxPartSize,
+                            alignment: state.partAlignment,
+                            boundaryLimit: state.partDivision
+                        ) else {
                             break
                         }
+                        
+                        let storePartRange = alignedRange
+                        Logger.shared.log("FetchV2", "\(self.loggingIdentifier): take part \(partRange) (store aligned as \(storePartRange)")
+                        
+                        let pendingPart = PendingPart(
+                            partRange: storePartRange,
+                            fetchRange: alignedRange
+                        )
+                        state.pendingParts.append(pendingPart)
                     }
                 }
                 
@@ -808,7 +820,17 @@ private final class FetchImpl {
                 }
             case let .refreshingFileReference(state):
                 if state.disposable == nil {
-                    Logger.shared.log("FetchV2", "\(self.loggingIdentifier): refreshing file reference")
+                    // Each fetch of a file starts from its caller's reference, so a second refresh of one in a process is a
+                    // later fetch that began with the stale reference again (a long video's segment loads, say).
+                    let resourceId = self.resource.id.stringRepresentation
+                    var isRepeat = false
+                    let _ = fetchV2RefreshedFileReferences.modify { resourceIds in
+                        isRepeat = resourceIds.contains(resourceId)
+                        var resourceIds = resourceIds.count >= 1000 ? Set<String>() : resourceIds
+                        resourceIds.insert(resourceId)
+                        return resourceIds
+                    }
+                    Logger.shared.log("FetchV2", "\(self.loggingIdentifier): refreshing file reference\(isRepeat ? " again in this process" : "")")
                     
                     if let info = self.parameters?.info as? TelegramCloudMediaResourceFetchInfo, let mediaReferenceRevalidationContext = self.mediaReferenceRevalidationContext {
                         let fetchLocation = state.fetchLocation
@@ -896,7 +918,8 @@ private final class FetchImpl {
             case let .cdn(cdnData):
                 let requestedOffset = part.fetchRange.lowerBound
                 
-                filePartRequest = self.network.multiplexedRequestManager.request(
+                let throughputMeter = self.network.downloadThroughputMeter
+                filePartRequest = self.network.multiplexedRequestManager.requestWithAdditionalInfo(
                     to: .cdn(cdnData.id),
                     consumerId: self.consumerId,
                     resourceId: self.resource.id.stringRepresentation,
@@ -909,10 +932,15 @@ private final class FetchImpl {
                     continueInBackground: self.continueInBackground,
                     expectedResponseSize: Int32(requestedLength)
                 )
-                |> map { result -> FilePartResult in
+                |> mapError { error -> MTRpcError in
+                    return error.0
+                }
+                |> map { resultAndInfo -> FilePartResult in
+                    let (result, info) = resultAndInfo
                     switch result {
                     case let .cdnFile(cdnFileData):
                         let bytes = cdnFileData.bytes
+                        throughputMeter.add(bytes: Int64(bytes.size), networkDuration: info.networkDuration, isWifi: info.networkType == .wifi, completedAt: CFAbsoluteTimeGetCurrent())
                         if bytes.size == 0 {
                             return .data(data: Data(), verifyPartHashData: nil)
                         } else {
@@ -954,7 +982,8 @@ private final class FetchImpl {
                     }
                     if let inputLocation = cloudResource.apiInputLocation(fileReference: fileReference) {
                         let queue = self.queue
-                        filePartRequest = self.network.multiplexedRequestManager.request(
+                        let throughputMeter = self.network.downloadThroughputMeter
+                        filePartRequest = self.network.multiplexedRequestManager.requestWithAdditionalInfo(
                             to: .main(sourceDatacenterId),
                             consumerId: self.consumerId,
                             resourceId: self.resource.id.stringRepresentation,
@@ -974,10 +1003,15 @@ private final class FetchImpl {
                                 }
                             }, expectedResponseSize: Int32(requestedLength)
                         )
-                        |> map { result -> FilePartResult in
+                        |> mapError { error -> MTRpcError in
+                            return error.0
+                        }
+                        |> map { resultAndInfo -> FilePartResult in
+                            let (result, info) = resultAndInfo
                             switch result {
                             case let .file(fileData):
                                 let bytes = fileData.bytes
+                                throughputMeter.add(bytes: Int64(bytes.size), networkDuration: info.networkDuration, isWifi: info.networkType == .wifi, completedAt: CFAbsoluteTimeGetCurrent())
                                 return .data(data: bytes.makeData(), verifyPartHashData: nil)
                             case let .fileCdnRedirect(fileCdnRedirectData):
                                 let (dcId, fileToken, encryptionKey, encryptionIv, fileHashes) = (fileCdnRedirectData.dcId, fileCdnRedirectData.fileToken, fileCdnRedirectData.encryptionKey.makeData(), fileCdnRedirectData.encryptionIv.makeData(), fileCdnRedirectData.fileHashes)
@@ -1065,7 +1099,9 @@ private final class FetchImpl {
                             partAlignment: self.cdnPartSize,
                             partDivision: 1 * 1024 * 1024,
                             maxPendingParts: self.cdnPendingParts,
-                            decryptionState: nil
+                            decryptionState: nil,
+                            // MARK: NAGRAM — apply boosted initial window on CDN redirect too.
+                            initialWindow: self.initialWindow
                         )
                         if self.fastDownloads {
                             cdnState.completedRanges = state.completedRanges
@@ -1217,7 +1253,11 @@ private final class FetchImpl {
             if throughput >= fastDownloadLargePartThroughput {
                 state.partSize = min(state.maxPartSize, fastDownloadLargePartSize)
             } else if throughput < fastDownloadSmallPartThroughput {
-                state.partSize = max(state.minPartSize, fastDownloadSmallPartSize)
+                // MARK: NAGRAM — preserve boosted part size floor unless backed off on flood wait.
+                let minAdaptivePartSize = self.didBackOffOnFloodWait
+                    ? fastDownloadSmallPartSize
+                    : NagramSettings.shared.downloadPartSize(default: fastDownloadSmallPartSize, fileSize: self.size)
+                state.partSize = max(state.minPartSize, minAdaptivePartSize)
             }
         }
         
@@ -1371,6 +1411,27 @@ private final class FetchImpl {
                 if error.hasPrefix("FLOOD_PREMIUM_WAIT") {
                     self.network.addNetworkSpeedLimitedEvent(event: .download(subject))
                 }
+            }
+            // MARK: NAGRAM — back off part size and concurrency on flood wait to avoid starving the shared DC pool.
+            if error.hasPrefix("FLOOD_WAIT") || error.hasPrefix("FLOOD_PREMIUM_WAIT") {
+                self.didBackOffOnFloodWait = true
+                let reducedPartSize: Int64 = 128 * 1024
+                self.defaultPartSize = min(self.defaultPartSize, reducedPartSize)
+                if self.fastDownloads {
+                    self.initialWindow = max(fastDownloadMinWindow, self.initialWindow / 2)
+                    if case let .fetching(state) = self.state {
+                        state.partSize = max(state.minPartSize, min(state.partSize, reducedPartSize))
+                        state.window = max(fastDownloadMinWindow, state.window / 2)
+                    }
+                } else {
+                    self.masterPendingParts = max(2, min(4, self.masterPendingParts / 2))
+                    self.cdnPendingParts = max(2, min(4, self.cdnPendingParts / 2))
+                    if case let .fetching(state) = self.state {
+                        state.partSize = max(state.minPartSize, min(state.partSize, reducedPartSize))
+                        state.maxPendingParts = max(2, min(4, state.maxPendingParts / 2))
+                    }
+                }
+                Logger.shared.log("FetchV2", "\(self.loggingIdentifier): flood wait (\(error)), backing off partSize=\(self.defaultPartSize) maxPendingParts=\(self.masterPendingParts)")
             }
         }
     }

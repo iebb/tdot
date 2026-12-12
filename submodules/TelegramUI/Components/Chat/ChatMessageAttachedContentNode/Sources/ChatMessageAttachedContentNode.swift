@@ -25,6 +25,7 @@ import ChatMessageBubbleContentNode
 import ChatMessageInteractiveInstantVideoNode
 import ChatMessageInteractiveFileNode
 import ChatMessageInteractiveMediaNode
+import NagramSensitiveMedia // MARK: NAGRAM
 import WallpaperPreviewMedia
 import ChatMessageAttachedContentButtonNode
 import MessageInlineBlockBackgroundView
@@ -82,12 +83,17 @@ public final class ChatMessageAttachedContentNode: ASDisplayNode {
     }
     
     private var backgroundView: MessageInlineBlockBackgroundView?
+    /// The tinted block a link preview, game or invoice is drawn in, in this node's coordinates.
+    public var inlineBlockFrame: CGRect? {
+        return self.backgroundView?.frame
+    }
     
     private let transformContainer: ASDisplayNode
     private var title: TextNodeWithEntities?
     private var subtitle: TextNodeWithEntities?
     private var text: TextNodeWithEntities?
     private var inlineMedia: TransformImageNode?
+    private let inlineSensitiveMedia = NagramSensitiveMediaLayerBinding() // MARK: NAGRAM
     private var contentMedia: ChatMessageInteractiveMediaNode?
     private var contentInstantVideo: ChatMessageInteractiveInstantVideoNode?
     private var contentFile: ChatMessageInteractiveFileNode?
@@ -221,6 +227,16 @@ public final class ChatMessageAttachedContentNode: ASDisplayNode {
                 } else if case let .link(link) = info, link.isCentered {
                     incoming = true
                 }
+            }
+            
+            // The layout takes no item, so a preview asks the classifier its message's item asked, with the same inputs.
+            var bubbleStyle: ChatMessageBubbleStyle = .bubble
+            if !presentationData.chatBubbleCorners.bubbleMode {
+                var isMessageOptions = false
+                if let subject = associatedData.subject, case .messageOptions = subject {
+                    isMessageOptions = true
+                }
+                bubbleStyle = chatMessageBubbleStyle(bubbleMode: false, isMessageOptions: isMessageOptions, incoming: incoming, message: message)
             }
             
             let isAd = message.adAttribute != nil
@@ -368,9 +384,9 @@ public final class ChatMessageAttachedContentNode: ASDisplayNode {
                             contentFileValue = file
                         }
                         
-                        if shouldDownloadMediaAutomatically(settings: automaticDownloadSettings, peerType: associatedData.automaticDownloadPeerType, networkType: associatedData.automaticDownloadNetworkType, authorPeerId: message.author?.id, contactsPeerIds: associatedData.contactsPeerIds, media: file, isAd: isAd) {
+                        if shouldDownloadMediaAutomatically(settings: automaticDownloadSettings, peerType: associatedData.automaticDownloadPeerType, networkType: associatedData.automaticDownloadNetworkType, authorPeerId: message.author?.id, contactsPeerIds: associatedData.contactsPeerIds, media: .file(file), isAd: isAd) {
                             contentMediaAutomaticDownload = .full
-                        } else if shouldPredownloadMedia(settings: automaticDownloadSettings, peerType: associatedData.automaticDownloadPeerType, networkType: associatedData.automaticDownloadNetworkType, media: file) {
+                        } else if shouldPredownloadMedia(settings: automaticDownloadSettings, peerType: associatedData.automaticDownloadPeerType, networkType: associatedData.automaticDownloadNetworkType, media: .file(file)) {
                             contentMediaAutomaticDownload = .prefetch
                         }
                         
@@ -426,15 +442,15 @@ public final class ChatMessageAttachedContentNode: ASDisplayNode {
                 } else {
                     let contentMode: InteractiveMediaNodeContentMode = contentMediaAspectFilled ? .aspectFill : .aspectFit
                     
-                    let automaticDownload = shouldDownloadMediaAutomatically(settings: automaticDownloadSettings, peerType: associatedData.automaticDownloadPeerType, networkType: associatedData.automaticDownloadNetworkType, authorPeerId: message.author?.id, contactsPeerIds: associatedData.contactsPeerIds, media: contentMediaValue, isAd: isAd)
+                    let automaticDownload = shouldDownloadMediaAutomatically(settings: automaticDownloadSettings, peerType: associatedData.automaticDownloadPeerType, networkType: associatedData.automaticDownloadNetworkType, authorPeerId: message.author?.id, contactsPeerIds: associatedData.contactsPeerIds, media: EngineMedia(contentMediaValue), isAd: isAd)
                     
                     let (_, initialImageWidth, refineLayout) = makeContentMedia(
                         context,
                         presentationData,
                         presentationData.dateTimeFormat,
-                        message, associatedData,
+                        EngineMessage(message), associatedData,
                         attributes,
-                        contentMediaValue,
+                        EngineMedia(contentMediaValue),
                         nil,
                         nil,
                         automaticDownload ? .full : .none,
@@ -457,7 +473,7 @@ public final class ChatMessageAttachedContentNode: ASDisplayNode {
             
             let contentFileContinueLayout: ChatMessageInteractiveFileNode.ContinueLayout?
             if let contentFileValue {
-                let automaticDownload = shouldDownloadMediaAutomatically(settings: automaticDownloadSettings, peerType: associatedData.automaticDownloadPeerType, networkType: associatedData.automaticDownloadNetworkType, authorPeerId: message.author?.id, contactsPeerIds: associatedData.contactsPeerIds, media: contentFileValue, isAd: isAd)
+                let automaticDownload = shouldDownloadMediaAutomatically(settings: automaticDownloadSettings, peerType: associatedData.automaticDownloadPeerType, networkType: associatedData.automaticDownloadNetworkType, authorPeerId: message.author?.id, contactsPeerIds: associatedData.contactsPeerIds, media: .file(contentFileValue), isAd: isAd)
                 
                 let (_, refineLayout) = makeContentFile(ChatMessageInteractiveFileNode.Arguments(
                     context: context,
@@ -481,7 +497,8 @@ public final class ChatMessageAttachedContentNode: ASDisplayNode {
                     isAttachedContentBlock: true,
                     layoutConstants: layoutConstants,
                     constrainedSize: CGSize(width: constrainedSize.width - insets.left - insets.right, height: constrainedSize.height),
-                    controllerInteraction: controllerInteraction
+                    controllerInteraction: controllerInteraction,
+                    bubbleStyle: bubbleStyle
                 ))
                 contentFileContinueLayout = refineLayout
             } else {
@@ -712,9 +729,7 @@ public final class ChatMessageAttachedContentNode: ASDisplayNode {
                     } else if let attribute = attribute as? ViewCountMessageAttribute {
                         viewCount = attribute.count
                     } else if let attribute = attribute as? ReplyThreadMessageAttribute, case .peer = chatLocation {
-                        if let channel = message.peers[message.id.peerId] as? TelegramChannel, case .group = channel.info {
-                            dateReplies = Int(attribute.count)
-                        }
+                        dateReplies = chatMessageDateReplyCount(message: message, attribute: attribute)
                     } else if let attribute = attribute as? PaidStarsMessageAttribute, message.id.peerId.namespace == Namespaces.Peer.CloudChannel {
                         starsCount = attribute.stars.value
                     }
@@ -751,6 +766,8 @@ public final class ChatMessageAttachedContentNode: ASDisplayNode {
                 var statusLayoutAndContinue: (CGFloat, (CGFloat) -> (CGSize, (ListViewItemUpdateAnimation) -> ChatMessageDateAndStatusNode))?
                 if case .customChatContents = associatedData.subject {
                 } else if !presentationData.chatBubbleCorners.hasTails {
+                } else if bubbleStyle.hidesIncomingStatus {
+                    // Without bubbles the time is in the author header.
                 } else if case let .messageOptions(_, _, info) = associatedData.subject, case let .link(link) = info, link.isCentered {
                 } else if case let .linear(_, bottom) = position {
                     switch bottom {
@@ -1161,8 +1178,27 @@ public final class ChatMessageAttachedContentNode: ASDisplayNode {
                             }
                             
                             inlineMedia.asyncLayout()(TransformImageArguments(corners: ImageCorners(radius: 4.0), imageSize: fittedImageSize, boundingSize: inlineMediaSize, intrinsicInsets: UIEdgeInsets(), emptyColor: mainColor.withMultipliedAlpha(0.1)))()
+                            // MARK: NAGRAM
+                            if case let .media(media) = inlineMediaValue {
+                                self.inlineSensitiveMedia.cornerRadius = 4.0
+                                let representation: TelegramMediaImageRepresentation?
+                                if let image = media as? TelegramMediaImage {
+                                    representation = image.representationForDisplayAtSize(PixelDimensions(width: 120, height: 120))
+                                } else {
+                                    representation = (media as? TelegramMediaFile)?.previewRepresentations.last
+                                }
+                                let display = representation.map { NagramSensitiveMediaDisplay.representation(id: EngineMediaResource.Id($0.resource.id)) } ?? .smallest
+                                let preview = EngineMedia(media)
+                                let engineMessage = EngineMessage(message)
+                                self.inlineSensitiveMedia.update(context: context, peerId: message.id.peerId, surface: engineMessage.sensitiveMediaSurface(forPreview: preview), media: preview, host: inlineMedia.layer, display: display, allowsPersistentCache: engineMessage.allowsSensitiveMediaDiskCache)
+                                self.inlineSensitiveMedia.layout(in: CGRect(origin: .zero, size: inlineMediaSize))
+                            } else {
+                                self.inlineSensitiveMedia.reset()
+                            }
                         } else {
                             if let inlineMedia = self.inlineMedia {
+                                if self.inlineSensitiveMedia.isCovered { inlineMedia.isHidden = true } // MARK: NAGRAM
+                                self.inlineSensitiveMedia.reset() // MARK: NAGRAM
                                 self.inlineMedia = nil
                                 
                                 let inlineMediaFrame = CGRect(origin: CGPoint(x: actualSize.width - insets.right - inlineMedia.bounds.width, y: backgroundInsets.top + inlineMediaEdgeInset), size: inlineMedia.bounds.size)
@@ -1406,7 +1442,7 @@ public final class ChatMessageAttachedContentNode: ASDisplayNode {
                                     guard let controllerInteraction else {
                                         return
                                     }
-                                    controllerInteraction.playMessageEffect(message)
+                                    controllerInteraction.playMessageEffect(message._asMessage())
                                 }
                                 contentMedia.activateLocalContent = { [weak self] mode in
                                     guard let self else {
@@ -1418,7 +1454,7 @@ public final class ChatMessageAttachedContentNode: ASDisplayNode {
                                     guard let controllerInteraction else {
                                         return
                                     }
-                                    controllerInteraction.updateMessageReaction(message, value, force, sourceView)
+                                    controllerInteraction.updateMessageReaction(message._asMessage(), value, force, sourceView)
                                 }
                                 contentMedia.visibility = self.visibility != .none
                                 
@@ -1623,6 +1659,8 @@ public final class ChatMessageAttachedContentNode: ASDisplayNode {
                                 self.transformContainer.view.insertSubview(backgroundView, at: 0)
                                 backgroundView.update(size: backgroundFrame.size, isTransparent: false, primaryColor: mainColor, secondaryColor: secondaryColor, thirdColor: tertiaryColor, backgroundColor: nil, pattern: pattern, patternTopRightPosition: patternTopRightPosition, patternAlpha: patternAlpha, animation: .None)
                             }
+                            // Without bubbles the block sits on the page, where it is rounder.
+                            backgroundView.clipCornerRadius = bubbleStyle.isBubbleless ? chatMessageBubblelessInlineBlockCornerRadius : nil
                         } else {
                             if let backgroundView = self.backgroundView {
                                 self.backgroundView = nil
@@ -1692,6 +1730,7 @@ public final class ChatMessageAttachedContentNode: ASDisplayNode {
         }
         // MARK: NAGRAM link preview images open in the gallery
         if let inlineMedia = self.inlineMedia, case let .media(inlineMediaValue) = self.inlineMediaValue, inlineMediaValue.isEqual(to: media) {
+            guard !self.inlineSensitiveMedia.isCovered else { return nil } // MARK: NAGRAM
             return (inlineMedia, inlineMedia.bounds, { [weak inlineMedia] in
                 return (inlineMedia?.view.snapshotContentTree(unhide: true), nil)
             })

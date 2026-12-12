@@ -1,4 +1,5 @@
 import Foundation
+import NagramSensitiveMedia // MARK: NAGRAM
 import UIKit
 import AsyncDisplayKit
 import Display
@@ -35,7 +36,7 @@ final class MediaSpoilerDustOverlay {
     // which masks its supernode (this container) away in an expanding circle from the tap — clears blur +
     // dust TOGETHER and exposes the sharp media beneath, exactly like `ExtendedMediaOverlayNode`.
     let blurredImageNode: TransformImageNode?
-    // The media id the cover was built for; used so a positionally-reused view resets its reveal
+    // The media id the cover was built for; used so a reused view resets its reveal
     // state only when the underlying media actually changes (see `InstantPageV2MediaImageView`).
     let mediaId: EngineMedia.Id?
     private(set) var concealed: Bool = true
@@ -98,6 +99,7 @@ func makeMediaWrapper(
     let imageNode = InstantPageImageNode(
         context: renderContext.context,
         sourceLocation: renderContext.sourceLocation,
+        sensitiveMediaSurface: .chat, // MARK: NAGRAM — Rich messages share this renderer with Instant View.
         theme: theme,
         webPage: webPage,
         media: media,
@@ -159,6 +161,9 @@ func handleOpenMediaTap(
         webPage: renderContext.webpage,
         context: renderContext.context,
         userLocation: renderContext.sourceLocation.userLocation,
+        sensitiveMediaPeerId: renderContext.sourceLocation.sensitiveMediaPeerId, // MARK: NAGRAM
+        sensitiveMediaSurface: .chat, // MARK: NAGRAM
+        allowsSensitiveMediaDiskCache: renderContext.sourceLocation.allowsSensitiveMediaDiskCache, // MARK: NAGRAM
         captureProtected: renderContext.captureProtected,
         present: renderContext.present,
         push: renderContext.push,
@@ -249,6 +254,9 @@ final class InstantPageV2MediaImageView: UIView, InstantPageItemView {
         let previousMediaId = previousMedia.media.id
         self.item = item
         self.layer.cornerRadius = item.cornerRadius
+        if self.layer.maskedCorners != item.roundedCorners {
+            self.layer.maskedCorners = item.roundedCorners
+        }
         self.clipsToBounds = item.cornerRadius > 0.0
         let strings = renderContext.context.sharedContext.currentPresentationData.with { $0 }.strings
         self.wrappedNode.update(strings: strings, theme: theme)
@@ -311,6 +319,7 @@ final class InstantPageV2MediaVideoView: UIView, InstantPageItemView {
     private var spoilerOverlay: MediaSpoilerDustOverlay?
     // Inline autoplay player, present only when `shouldAutoplayVideo` is true for the current file
     // and (if spoilered) the cover has been revealed. Layered ABOVE the poster `wrappedNode`.
+    private let sensitiveVideo = NagramSensitiveMediaLayerBinding() // MARK: NAGRAM
     private var videoNode: UniversalVideoNode?
     // The media id the current `videoNode` was built for; drives teardown/rebuild on positional reuse.
     private var videoNodeMediaId: EngineMedia.Id?
@@ -403,6 +412,7 @@ final class InstantPageV2MediaVideoView: UIView, InstantPageItemView {
         let videoFrame = self.inlineVideoFrame(in: self.bounds)
         self.videoNode?.frame = videoFrame
         self.videoNode?.updateLayout(size: videoFrame.size, transition: .immediate)
+        self.sensitiveVideo.layout(in: CGRect(origin: .zero, size: videoFrame.size)) // MARK: NAGRAM
         if let overlay = self.spoilerOverlay {
             overlay.updateLayout(size: self.bounds.size)
             if let blurNode = overlay.blurredImageNode {
@@ -417,6 +427,9 @@ final class InstantPageV2MediaVideoView: UIView, InstantPageItemView {
         let previousMediaId = previousMedia.media.id
         self.item = item
         self.layer.cornerRadius = item.cornerRadius
+        if self.layer.maskedCorners != item.roundedCorners {
+            self.layer.maskedCorners = item.roundedCorners
+        }
         self.clipsToBounds = item.cornerRadius > 0.0
         let strings = renderContext.context.sharedContext.currentPresentationData.with { $0 }.strings
         self.wrappedNode.update(strings: strings, theme: theme)
@@ -526,6 +539,7 @@ final class InstantPageV2MediaVideoView: UIView, InstantPageItemView {
             // the wrapper's own `clipsToBounds` tied to `cornerRadius`, as the image view's is.
             videoNode.clipsToBounds = true
             videoNode.frame = self.inlineVideoFrame(in: self.bounds)
+            self.sensitiveVideo.update(context: renderContext.context, peerId: renderContext.sourceLocation.sensitiveMediaPeerId, media: .file(file), host: videoNode.layer, isThumbnail: false, allowsPersistentCache: renderContext.sourceLocation.allowsSensitiveMediaDiskCache) // MARK: NAGRAM
             self.addSubview(videoNode.view)
             self.videoNode = videoNode
             self.videoNodeMediaId = mediaId
@@ -538,6 +552,7 @@ final class InstantPageV2MediaVideoView: UIView, InstantPageItemView {
     }
 
     private func tearDownVideoNode() {
+        self.sensitiveVideo.reset() // MARK: NAGRAM
         if let videoNode = self.videoNode {
             videoNode.canAttachContent = false
             videoNode.view.removeFromSuperview()
@@ -548,6 +563,7 @@ final class InstantPageV2MediaVideoView: UIView, InstantPageItemView {
     }
 
     func instantPageTransitionNode(for media: InstantPageMedia) -> (ASDisplayNode, CGRect, () -> (UIView?, UIView?))? {
+        guard !self.sensitiveVideo.isCovered else { return nil } // MARK: NAGRAM
         return self.wrappedNode.transitionNode(media: media)
     }
 
@@ -771,7 +787,7 @@ final class InstantPageV2MediaAudioView: UIView, InstantPageItemView {
         let itemMedia = item.media
 
         let presentationData = renderContext.context.sharedContext.currentPresentationData.with { $0 }
-        let incoming = renderContext.message?.isIncoming == true
+        let incoming = renderContext.isIncoming
         let audioFile: TelegramMediaFile
         if case let .file(f) = item.media.media { audioFile = f } else { audioFile = TelegramMediaFile(fileId: EngineMedia.Id(namespace: Namespaces.Media.LocalFile, id: 0), partialReference: nil, resource: EmptyMediaResource(), previewRepresentations: [], videoThumbnails: [], immediateThumbnailData: nil, mimeType: "audio/mpeg", size: nil, attributes: [], alternativeRepresentations: []) }
         self.audioNode = InstantPageV2AudioContentNode(context: renderContext.context, message: renderContext.message, file: audioFile, incoming: incoming, presentationData: presentationData)
@@ -795,6 +811,10 @@ final class InstantPageV2MediaAudioView: UIView, InstantPageItemView {
             // messageMediaFileStatus signal — which keys progress off the fetch manager's
             // `hasEntry` — surfaces .Fetching, letting the overlay show the animated ring.
             let _ = messageMediaFileInteractiveFetched(fetchManager: fetchContext.fetchManager, messageId: messageId, messageReference: message, file: file, userInitiated: true, priority: .userInitiated).startStandalone()
+        }
+        self.audioNode.cancelFetch = {
+            guard case let .file(file) = fetchMedia.media, let messageId = fetchMessage?.id else { return }
+            messageMediaFileCancelInteractiveFetch(context: fetchContext, messageId: messageId, file: file)
         }
 
         let mediaForPlayback = item.media
@@ -824,7 +844,7 @@ final class InstantPageV2MediaAudioView: UIView, InstantPageItemView {
     func update(item: InstantPageV2MediaAudioItem, theme: InstantPageTheme, renderContext: InstantPageV2RenderContext) {
         self.item = item
         let presentationData = renderContext.context.sharedContext.currentPresentationData.with { $0 }
-        let incoming = renderContext.message?.isIncoming == true
+        let incoming = renderContext.isIncoming
         self.audioNode.updatePresentationData(presentationData, incoming: incoming)
         self.audioNode.updateLayout(width: self.bounds.width)
     }

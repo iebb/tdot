@@ -40,6 +40,7 @@ import TelegramUIPreferences
 import TelegramNotices
 import InvisibleInkDustNode
 import WalletAuthorizationUI
+import GiftAnimationComponent
 
 private struct WalletTransactionPreviewSource: Equatable {
     let id: String
@@ -235,6 +236,7 @@ private final class TransactionCommentComponent: Component {
                     }
                 )
                 textSelectionNode.enableQuote = false
+                textSelectionNode.selectAllAfterCopy = true
                 textSelectionNode.enableSpeak = isSpeakSelectionEnabled()
                 textSelectionNode.cancelSelectionOnOutsideTap = true
 
@@ -850,6 +852,9 @@ private final class WalletTransactionContentComponent: Component {
     let openExplorer: (String) -> Void
     let animateOut: ActionSlot<Action<Void>>
     let pagerPosition: WalletPagerView.ItemPosition?
+    /// The screen a bottom-anchored `SheetComponent` host spans, for its header controls to keep clear of a top corner
+    /// block (iPhone Duo); nil in a host that places its own header (`ResizableSheetComponent`).
+    let sheetScreenSize: CGSize?
 
     init(
         context: AccountContext,
@@ -859,7 +864,8 @@ private final class WalletTransactionContentComponent: Component {
         maxCommentHeight: CGFloat,
         openExplorer: @escaping (String) -> Void,
         animateOut: ActionSlot<Action<Void>>,
-        pagerPosition: WalletPagerView.ItemPosition? = nil
+        pagerPosition: WalletPagerView.ItemPosition? = nil,
+        sheetScreenSize: CGSize? = nil
     ) {
         self.context = context
         self.mode = mode
@@ -869,6 +875,7 @@ private final class WalletTransactionContentComponent: Component {
         self.openExplorer = openExplorer
         self.animateOut = animateOut
         self.pagerPosition = pagerPosition
+        self.sheetScreenSize = sheetScreenSize
     }
 
     static func ==(lhs: WalletTransactionContentComponent, rhs: WalletTransactionContentComponent) -> Bool {
@@ -876,7 +883,8 @@ private final class WalletTransactionContentComponent: Component {
             || lhs.walletContext !== rhs.walletContext
             || lhs.fromChat != rhs.fromChat
             || lhs.maxCommentHeight != rhs.maxCommentHeight
-            || lhs.pagerPosition !== rhs.pagerPosition {
+            || lhs.pagerPosition !== rhs.pagerPosition
+            || lhs.sheetScreenSize != rhs.sheetScreenSize {
             return false
         }
         switch (lhs.mode, rhs.mode) {
@@ -972,8 +980,19 @@ private final class WalletTransactionContentComponent: Component {
         }
 
         private let controlButtons = ComponentView<Empty>()
+        /// How far the controls' trailing button keeps from a top corner block the sheet has risen beside (iPhone Duo), as
+        /// of the last layout: the controls are laid out with it before the content height that decides it is known.
+        private var controlsCornerRightInset: CGFloat = 0.0
         private let keyUpdateHeader = ComponentView<Empty>()
         private let collectibleHeader = ComponentView<Empty>()
+        private let giftComposition = ComponentView<Empty>()
+        private let giftCompositionState = GiftCompositionComponent.ExternalState()
+        private let giftTitle = ComponentView<Empty>()
+        private let giftSubtitle = ComponentView<Empty>()
+        /// The capsule behind an on-chain gift action ("Purchased", …) in the gift header.
+        private let giftSubtitleBackground = UIView()
+        private var accountPeer: EnginePeer?
+        private var accountPeerDisposable: Disposable?
         private var gramAnimation = ComponentView<Empty>()
         private var pagerPosition: WalletPagerView.ItemPosition?
         private var roll = Roll()
@@ -1089,6 +1108,7 @@ private final class WalletTransactionContentComponent: Component {
             self.transferDisposable.dispose()
             self.discardTransferDisposables.dispose()
             self.commentDecryptionDisposable.dispose()
+            self.accountPeerDisposable?.dispose()
             self.commentAuthorizationDisposable.dispose()
         }
 
@@ -1437,6 +1457,78 @@ private final class WalletTransactionContentComponent: Component {
                 }
                 navigationController.pushViewController(context.sharedContext.makeWalletScreen(context: context))
             })
+        }
+
+        /// The rows an on-chain offer's stage adds above the network fee and the counterparty.
+        private func offerTableItems(
+            action: WalletOnchainGiftAction,
+            theme: PresentationTheme,
+            strings: PresentationStrings,
+            dateTimeFormat: PresentationDateTimeFormat,
+            font: UIFont
+        ) -> [TableComponent.Item] {
+            func gramValue(_ amount: Int64, suffix: String? = nil) -> AnyComponent<Empty> {
+                var items: [AnyComponentWithIdentity<Empty>] = [
+                    AnyComponentWithIdentity(id: "icon", component: AnyComponent(BundleIconComponent(
+                        name: "Wallet/TransactionGram",
+                        tintColor: nil,
+                        maxSize: CGSize(width: 20.0, height: 20.0)
+                    ))),
+                    AnyComponentWithIdentity(id: "amount", component: AnyComponent(MultilineTextComponent(
+                        text: .plain(NSAttributedString(
+                            string: formatTonAmountText(amount, dateTimeFormat: dateTimeFormat, maxDecimalPositions: 2),
+                            font: font,
+                            textColor: theme.list.itemPrimaryTextColor
+                        )),
+                        maximumNumberOfLines: 1
+                    )))
+                ]
+                if let suffix {
+                    items.append(AnyComponentWithIdentity(id: "suffix", component: AnyComponent(MultilineTextComponent(
+                        text: .plain(NSAttributedString(string: suffix, font: font, textColor: theme.list.itemSecondaryTextColor)),
+                        maximumNumberOfLines: 1
+                    ))))
+                }
+                return AnyComponent(HStack(items, spacing: 3.0))
+            }
+
+            var result: [TableComponent.Item] = []
+            switch action {
+            case let .offerCreate(_, _, _, _, expiresAt):
+                if let expiresAt {
+                    result.append(TableComponent.Item(
+                        id: "offerExpiration",
+                        title: strings.Wallet_Transaction_OfferExpiration,
+                        component: AnyComponent(MultilineTextComponent(
+                            text: .plain(NSAttributedString(
+                                string: walletTransactionDateText(timestamp: expiresAt, strings: strings, dateTimeFormat: dateTimeFormat),
+                                font: font,
+                                textColor: theme.list.itemPrimaryTextColor
+                            )),
+                            maximumNumberOfLines: 1
+                        ))
+                    ))
+                }
+            case let .offerAccept(_, _, price, serviceFee):
+                result.append(TableComponent.Item(id: "offerPrice", title: strings.Wallet_Transaction_OfferPrice, component: gramValue(price)))
+                if serviceFee > 0 {
+                    var percentSuffix: String?
+                    if price > 0 {
+                        let percent = Double(serviceFee) * 100.0 / Double(price)
+                        var percentText = abs(percent - percent.rounded()) < 0.05 ? "\(Int(percent.rounded()))" : String(format: "%.1f", percent)
+                        percentText = percentText.replacingOccurrences(of: ".", with: dateTimeFormat.decimalSeparator)
+                        percentSuffix = "(\(percentText)%)"
+                    }
+                    result.append(TableComponent.Item(id: "offerServiceFee", title: strings.Wallet_Transaction_OfferPlatformFee, component: gramValue(serviceFee, suffix: percentSuffix)))
+                }
+            case let .offerCancel(_, _, _, fine):
+                if let fine {
+                    result.append(TableComponent.Item(id: "offerFine", title: strings.Wallet_Transaction_OfferCancellationFee, component: gramValue(fine)))
+                }
+            case .offerDecline, .offerExpire, .buy, .list, .delist, .changePrice:
+                break
+            }
+            return result
         }
 
         private func presentFeesAlert(transaction: WalletContext.Transaction) {
@@ -1903,9 +1995,11 @@ private final class WalletTransactionContentComponent: Component {
             |> mapToSignal { state -> Signal<WalletContext.PreparedTransfer, WalletContext.WalletError> in
                 if collectible == nil {
                     guard let balance = state.balance.currentValue, requestedAmount <= balance else {
+                        Logger.shared.log("WalletTransactionScreen", "event=wallet_send_ui_failed error=insufficient_balance reason=\(state.balance.currentValue == nil ? "balance_unknown" : "amount_exceeds_balance")")
                         return .fail(.insufficientBalance(required: requestedAmount))
                     }
                     if sendAll && balance != requestedAmount {
+                        Logger.shared.log("WalletTransactionScreen", "event=wallet_send_ui_failed error=preview_failed reason=send_all_balance_changed")
                         return .fail(.previewFailed)
                     }
                 }
@@ -2259,7 +2353,7 @@ private final class WalletTransactionContentComponent: Component {
                     transferAnimation: transactionController?.transferAnimation,
                     completed: transactionController?.returnedToWallet
                 )
-            case .onramp, .unsupported:
+            case .channel, .telegramGift, .onramp, .unsupported:
                 return
             }
             sendScreen.navigationPresentation = .modal
@@ -2300,12 +2394,11 @@ private final class WalletTransactionContentComponent: Component {
                     in: .current
                 )
             case .share:
-                let shareController = component.context.sharedContext.makeShareController(
+                let shareController = component.context.sharedContext.makeShareScreen(
                     context: component.context,
                     params: ShareControllerParams(
                         subject: .text(text.string),
-                        externalShare: true,
-                        immediateExternalShare: false
+                        externalShare: true
                     )
                 )
                 controller.present(shareController, in: .window(.root))
@@ -2545,41 +2638,94 @@ private final class WalletTransactionContentComponent: Component {
             let displayedDirection: WalletContext.Transaction.Direction = displaysIncomingSelfTransfer ? .incoming : transaction.direction
             let displayedAmount = displaysIncomingSelfTransfer ? abs(transaction.amount) : transaction.amount
             let showsMore = !self.isPreview || (self.isFinishedPreview && self.transaction != nil)
+            if self.accountPeerDisposable == nil {
+                let accountPeerId = component.context.account.peerId
+                self.accountPeerDisposable = (component.context.engine.data.subscribe(TelegramEngine.EngineData.Item.Peer.Peer(id: accountPeerId))
+                |> deliverOnMainQueue).start(next: { [weak self] peer in
+                    guard let self else {
+                        return
+                    }
+                    self.accountPeer = peer
+                    self.componentState?.updated(transition: .immediate)
+                })
+            }
+            let headerGift: StarGift.UniqueGift? = transaction.kind == .keyChange ? nil : transaction.collectible?.nft?.gift
+            let isOwnProfileGiftTransfer: Bool
+            if case .telegramGift(true) = transaction.peer {
+                isOwnProfileGiftTransfer = true
+            } else {
+                isOwnProfileGiftTransfer = false
+            }
+            let giftHeaderHeight: CGFloat = 240.0
+            var controlsBackground: GlassControlGroupComponent.Background = .panel
+            var giftVibrantColor = UIColor.white.withAlphaComponent(0.6)
+            if let headerGift {
+                let compositionSize = self.giftComposition.update(
+                    transition: transition,
+                    component: AnyComponent(GiftCompositionComponent(
+                        context: component.context,
+                        theme: theme,
+                        subject: .unique(nil, headerGift),
+                        externalState: self.giftCompositionState
+                    )),
+                    environment: {},
+                    containerSize: CGSize(width: availableSize.width, height: giftHeaderHeight)
+                )
+                if let compositionView = self.giftComposition.view {
+                    if compositionView.superview == nil {
+                        self.insertSubview(compositionView, at: 0)
+                    }
+                    transition.setFrame(view: compositionView, frame: CGRect(origin: .zero, size: compositionSize))
+                    compositionView.alpha = 1.0
+                }
+                if let backgroundColor = self.giftCompositionState.backgroundColor {
+                    controlsBackground = .color(backgroundColor.mixedWith(.white, alpha: 0.2))
+                }
+                if let patternColor = self.giftCompositionState.previewPatternColor {
+                    giftVibrantColor = patternColor.withMultiplied(hue: 1.0, saturation: 1.02, brightness: 1.25).mixedWith(UIColor.white, alpha: 0.3)
+                }
+            } else {
+                self.giftComposition.view?.alpha = 0.0
+                self.giftTitle.view?.isHidden = true
+                self.giftSubtitle.view?.isHidden = true
+                self.giftSubtitleBackground.isHidden = true
+            }
+            let controlsComponent = AnyComponent(GlassControlPanelComponent(
+                theme: theme,
+                leftItem: GlassControlPanelComponent.Item(
+                    items: [GlassControlGroupComponent.Item(
+                        id: AnyHashable("close"),
+                        content: .icon("Navigation/Close"),
+                        action: { [weak self] in
+                            self?.close()
+                        }
+                    )],
+                    background: controlsBackground
+                ),
+                centralItem: nil,
+                rightItem: showsMore ? GlassControlPanelComponent.Item(
+                    items: [GlassControlGroupComponent.Item(
+                        id: AnyHashable("more"),
+                        content: .animation("anim_morewide"),
+                        action: { [weak self] in
+                            guard let self,
+                                  let controlsView = self.controlButtons.view as? GlassControlPanelComponent.View,
+                                  let rightItemView = controlsView.rightItemView, rightItemView.itemView(id: AnyHashable("more")) != nil else {
+                                return
+                            }
+                            self.openExplorer(sourceView: rightItemView.menuSourceView)
+                        }
+                    )],
+                    background: controlsBackground
+                ) : nil,
+                centerAlignmentIfPossible: true,
+                isDark: headerGift != nil ? true : theme.overallDarkAppearance
+            ))
             let controlsSize = self.controlButtons.update(
                 transition: transition,
-                component: AnyComponent(GlassControlPanelComponent(
-                    theme: theme,
-                    leftItem: GlassControlPanelComponent.Item(
-                        items: [GlassControlGroupComponent.Item(
-                            id: AnyHashable("close"),
-                            content: .icon("Navigation/Close"),
-                            action: { [weak self] in
-                                self?.close()
-                            }
-                        )],
-                        background: .panel
-                    ),
-                    centralItem: nil,
-                    rightItem: showsMore ? GlassControlPanelComponent.Item(
-                        items: [GlassControlGroupComponent.Item(
-                            id: AnyHashable("more"),
-                            content: .animation("anim_morewide"),
-                            action: { [weak self] in
-                                guard let self,
-                                      let controlsView = self.controlButtons.view as? GlassControlPanelComponent.View,
-                                      let sourceView = controlsView.rightItemView?.itemView(id: AnyHashable("more")) else {
-                                    return
-                                }
-                                self.openExplorer(sourceView: sourceView)
-                            }
-                        )],
-                        background: .panel
-                    ) : nil,
-                    centerAlignmentIfPossible: true,
-                    isDark: theme.overallDarkAppearance
-                )),
+                component: controlsComponent,
                 environment: {},
-                containerSize: CGSize(width: availableSize.width - 32.0, height: 44.0)
+                containerSize: CGSize(width: max(1.0, availableSize.width - 32.0 - self.controlsCornerRightInset), height: 44.0)
             )
             if let controlsView = self.controlButtons.view {
                 if controlsView.superview == nil {
@@ -2596,6 +2742,18 @@ private final class WalletTransactionContentComponent: Component {
             let fiatCurrency = self.latestWalletState?.fiat.selectedCurrency ?? .usd
             let fiatRate = self.latestWalletState?.fiat.selectedRate
             let isKeyChange = transaction.kind == .keyChange
+            // An on-chain gift action shows what it cost under the gift; other collectible transfers show no amount.
+            // Listing, re-pricing and unlisting move no Grams of their own (the amount is only what the message carried
+            // for gas), so they show no amount; the network fee row has the cost.
+            var isOnchainGiftSaleManagement = false
+            switch transaction.onchainGiftAction {
+            case .list, .changePrice, .delist:
+                isOnchainGiftSaleManagement = true
+            default:
+                break
+            }
+            let displaysOnchainGiftAmount = transaction.onchainGiftAction != nil && headerGift != nil && transaction.amount != 0 && !isOnchainGiftSaleManagement
+            let displaysAmount = !isKeyChange && (transaction.collectible == nil || displaysOnchainGiftAmount)
             let displaysGramHeader = transaction.currency == .ton && transaction.collectible == nil && !isKeyChange
             if !displaysGramHeader {
                 self.setPagerPosition(nil)
@@ -2607,11 +2765,11 @@ private final class WalletTransactionContentComponent: Component {
             if !isKeyChange, let headerView = self.keyUpdateHeader.view {
                 transition.setAlpha(view: headerView, alpha: 0.0)
             }
-            if isKeyChange || transaction.collectible == nil, let headerView = self.collectibleHeader.view {
+            if isKeyChange || transaction.collectible == nil || headerGift != nil, let headerView = self.collectibleHeader.view {
                 transition.setAlpha(view: headerView, alpha: 0.0)
                 (headerView as? WalletCollectibleHeaderComponent.View)?.setAnimationVisible(false)
             }
-            if isKeyChange || transaction.collectible != nil {
+            if !displaysAmount {
                 if let amountView = self.amount.view {
                     amountView.isUserInteractionEnabled = false
                     transition.setAlpha(view: amountView, alpha: 0.0)
@@ -2643,6 +2801,105 @@ private final class WalletTransactionContentComponent: Component {
                     transition.setAlpha(view: headerView, alpha: 1.0)
                 }
                 contentHeight = headerSize.height
+            } else if let headerGift {
+                let titleFont = Font.bold(20.0)
+                let numberFont = headerGift.number < 1000 ? titleFont : Font.bold(15.0)
+                let titleString = NSMutableAttributedString(string: headerGift.title + " ", font: titleFont, textColor: .white)
+                titleString.append(NSAttributedString(string: "#" + formatCollectibleNumber(headerGift.number, dateTimeFormat: environment.dateTimeFormat), font: numberFont, textColor: giftVibrantColor))
+                let titleSize = self.giftTitle.update(
+                    transition: .immediate,
+                    component: AnyComponent(MultilineTextComponent(
+                        text: .plain(titleString),
+                        horizontalAlignment: .center,
+                        maximumNumberOfLines: 1
+                    )),
+                    environment: {},
+                    containerSize: CGSize(width: availableSize.width - 32.0 - 60.0, height: 100.0)
+                )
+                var subtitleText: String?
+                if let onchainGiftAction = transaction.onchainGiftAction {
+                    switch onchainGiftAction {
+                    case .buy:
+                        subtitleText = onchainGiftAction.isSoldLot(direction: transaction.direction) ? environment.strings.Wallet_Transaction_CollectibleSold : environment.strings.Wallet_Transaction_CollectiblePurchased
+                    case .list:
+                        subtitleText = environment.strings.Wallet_Transaction_CollectiblePutOnSale
+                    case let .changePrice(oldPrice, _):
+                        // "Put on sale" for a first listing, "Repriced" after; the prices are in the table.
+                        subtitleText = oldPrice == nil ? environment.strings.Wallet_Transaction_CollectiblePutOnSale : environment.strings.Wallet_Transaction_CollectibleRepricedTitle
+                    case .delist:
+                        subtitleText = environment.strings.Wallet_Transaction_CollectibleRemovedFromSale
+                    case .offerCreate:
+                        subtitleText = environment.strings.Wallet_Transaction_CollectibleOfferSent
+                    case .offerAccept:
+                        subtitleText = environment.strings.Wallet_Transaction_CollectibleOfferAccepted
+                    case .offerCancel:
+                        subtitleText = environment.strings.Wallet_Transaction_CollectibleOfferCancelled
+                    case .offerDecline:
+                        subtitleText = environment.strings.Wallet_Transaction_CollectibleOfferDeclined
+                    case .offerExpire:
+                        subtitleText = environment.strings.Wallet_Transaction_CollectibleOfferExpired
+                    }
+                } else if isOwnProfileGiftTransfer {
+                    subtitleText = displayedDirection == .incoming ? environment.strings.Wallet_Transaction_MovedFromProfile : environment.strings.Wallet_Transaction_MovedToProfile
+                }
+                let displaysSubtitleBadge = transaction.onchainGiftAction != nil
+                let titleCenterY: CGFloat = subtitleText == nil ? 200.0 : (displaysSubtitleBadge ? 182.0 : 190.0)
+                if let titleView = self.giftTitle.view {
+                    if titleView.superview == nil {
+                        titleView.isUserInteractionEnabled = false
+                        self.addSubview(titleView)
+                    }
+                    titleView.isHidden = false
+                    titleView.frame = CGRect(origin: CGPoint(x: floorToScreenPixels((availableSize.width - titleSize.width) / 2.0), y: floorToScreenPixels(titleCenterY - titleSize.height / 2.0)), size: titleSize)
+                }
+                if let subtitleText {
+                    let subtitleSize = self.giftSubtitle.update(
+                        transition: .immediate,
+                        component: AnyComponent(MultilineTextComponent(
+                            text: .plain(NSAttributedString(
+                                string: subtitleText,
+                                font: Font.regular(13.0),
+                                textColor: displaysSubtitleBadge ? .white : giftVibrantColor
+                            )),
+                            horizontalAlignment: .center,
+                            maximumNumberOfLines: 1
+                        )),
+                        environment: {},
+                        containerSize: CGSize(width: availableSize.width - 32.0, height: 100.0)
+                    )
+                    if let subtitleView = self.giftSubtitle.view {
+                        if subtitleView.superview == nil {
+                            subtitleView.isUserInteractionEnabled = false
+                            self.addSubview(subtitleView)
+                        }
+                        subtitleView.isHidden = false
+                        let subtitleCenterY: CGFloat = displaysSubtitleBadge ? 209.0 : 213.0
+                        let subtitleFrame = CGRect(origin: CGPoint(x: floorToScreenPixels((availableSize.width - subtitleSize.width) / 2.0), y: floorToScreenPixels(subtitleCenterY - subtitleSize.height / 2.0)), size: subtitleSize)
+                        subtitleView.frame = subtitleFrame
+                        if displaysSubtitleBadge {
+                            if self.giftSubtitleBackground.superview == nil {
+                                self.giftSubtitleBackground.isUserInteractionEnabled = false
+                                self.giftSubtitleBackground.clipsToBounds = true
+                                self.insertSubview(self.giftSubtitleBackground, belowSubview: subtitleView)
+                            }
+                            let badgeFrame = subtitleFrame.insetBy(dx: -9.0, dy: -3.0)
+                            self.giftSubtitleBackground.isHidden = false
+                            self.giftSubtitleBackground.frame = badgeFrame
+                            self.giftSubtitleBackground.layer.cornerRadius = badgeFrame.height / 2.0
+                            // A deeper shade of the backdrop, as the design has it.
+                            self.giftSubtitleBackground.backgroundColor = self.giftCompositionState.backgroundColor?.withMultiplied(hue: 1.0, saturation: 1.15, brightness: 0.85) ?? UIColor.black.withAlphaComponent(0.2)
+                        } else {
+                            self.giftSubtitleBackground.isHidden = true
+                        }
+                    }
+                } else {
+                    self.giftSubtitle.view?.isHidden = true
+                    self.giftSubtitleBackground.isHidden = true
+                }
+                contentHeight = giftHeaderHeight - 6.0
+                if displaysOnchainGiftAmount {
+                    contentHeight += 20.0
+                }
             } else if let collectible = transaction.collectible {
                 let headerSize = self.collectibleHeader.update(
                     transition: transition,
@@ -2675,7 +2932,8 @@ private final class WalletTransactionContentComponent: Component {
                     (headerView as? WalletCollectibleHeaderComponent.View)?.setAnimationVisible(true)
                 }
                 contentHeight += headerSize.height
-            } else {
+            }
+            if displaysAmount {
                 if displaysGramHeader {
                     let animationSize = CGSize(width: 118.0, height: 118.0)
                     let rollsWithPager = !self.isPreview && component.pagerPosition != nil
@@ -2847,7 +3105,10 @@ private final class WalletTransactionContentComponent: Component {
                 contentHeight += usdSize.height
             }
 
-            let displaysCommentBubble = !self.isPreview || self.isFinishedPreview
+            var displaysCommentBubble = !self.isPreview || self.isFinishedPreview
+            if case .telegramGift = transaction.peer {
+                displaysCommentBubble = false
+            }
             let displayedComment = transaction.commentEncrypted ? self.decryptedComment : walletTransactionComment(transaction.comment)
             let isCommentConcealed = transaction.commentEncrypted && transaction.comment?.isEmpty == false && self.decryptedComment == nil
             self.commentButton.view?.isHidden = !displaysCommentBubble || !isCommentConcealed
@@ -2988,13 +3249,13 @@ private final class WalletTransactionContentComponent: Component {
                     (commentView as? TransactionCommentComponent.View)?.cancelSelection()
                     transition.setAlpha(view: commentView, alpha: 0.0)
                 }
-                contentHeight += displaysGramHeader ? 32.0 : (!isKeyChange && transaction.collectible == nil ? 44.0 : 22.0)
+                contentHeight += displaysGramHeader ? 32.0 : (!isKeyChange && transaction.collectible == nil ? 44.0 : (displaysOnchainGiftAmount ? 24.0 : 22.0))
             }
 
             let valueFont = Font.regular(15.0)
             let valueColor = theme.list.itemPrimaryTextColor
             let secondaryValueColor = theme.list.itemSecondaryTextColor
-            let counterpartyTitle: String
+            var counterpartyTitle: String
             if self.isPreview && !self.isFinishedPreview, case .address = transaction.peer {
                 counterpartyTitle = environment.strings.Wallet_Transaction_Address
             } else {
@@ -3007,14 +3268,56 @@ private final class WalletTransactionContentComponent: Component {
                     counterpartyTitle = environment.strings.Wallet_Transaction_Address
                 }
             }
+            switch transaction.onchainGiftAction {
+            case .offerCreate, .offerCancel:
+                counterpartyTitle = environment.strings.Wallet_Transaction_Recipient
+            case .offerDecline, .offerExpire:
+                counterpartyTitle = environment.strings.Wallet_Transaction_OfferSeller
+            case let .offerAccept(_, isBuyer, _, _):
+                counterpartyTitle = isBuyer ? environment.strings.Wallet_Transaction_OfferSeller : environment.strings.Wallet_Transaction_OfferBuyer
+            case .buy:
+                // The other side of a lot is its buyer or its seller, never a "recipient".
+                if transaction.onchainGiftAction?.isSoldLot(direction: transaction.direction) == true {
+                    counterpartyTitle = environment.strings.Wallet_Transaction_OfferBuyer
+                } else {
+                    counterpartyTitle = environment.strings.Wallet_Transaction_OfferSeller
+                }
+            case .list, .delist, .changePrice, nil:
+                break
+            }
             let peerDisplayName = transaction.peer.displayName.flatMap { value -> String? in
                 let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
                 return value.isEmpty ? nil : value
             }
-            let counterpartyName = peerDisplayName ?? transaction.peer.domain
+            // An offer's buyer-side stages name the seller: the server's `counterparty_address`, or, when it sends none,
+            // the address that holds the gift (the seller, unless it has changed hands since).
+            var counterpartyAddress = transaction.peer.address
+            if counterpartyAddress == nil, let headerGift, case let .address(ownerAddress) = headerGift.owner {
+                let ownerIsThisWallet = self.latestWalletState?.walletAddress.flatMap { WalletContext.isSelfTransfer(recipient: ownerAddress, walletAddress: $0) } ?? false
+                if !ownerIsThisWallet {
+                    switch transaction.onchainGiftAction {
+                    case .offerCreate, .offerCancel, .offerDecline, .offerExpire:
+                        counterpartyAddress = ownerAddress
+                    case .buy:
+                        // A sold lot: the gift's holder is its buyer (unless it has changed hands since).
+                        if transaction.onchainGiftAction?.isSoldLot(direction: transaction.direction) == true {
+                            counterpartyAddress = ownerAddress
+                        }
+                    default:
+                        break
+                    }
+                }
+            }
+            var counterpartyName = peerDisplayName ?? transaction.peer.domain
+            if case .telegramGift = transaction.peer {
+                counterpartyName = environment.strings.Wallet_Transaction_Telegram
+            } else if transaction.onchainGiftAction != nil && counterpartyAddress == nil {
+                // On-chain gift operations go through Telegram's marketplace; only an offer's stages name the other side.
+                counterpartyName = environment.strings.Wallet_Transaction_Telegram
+            }
             let addressText: NSAttributedString?
             let addressComponent: AnyComponent<Empty>?
-            if let counterparty = transaction.peer.address {
+            if let counterparty = counterpartyAddress {
                 let address = WalletContext.transferAddress(from: counterparty, preserveBounce: true) ?? counterparty
                 let formattedAddress = walletTransactionFormattedAddress(
                     address,
@@ -3039,7 +3342,7 @@ private final class WalletTransactionContentComponent: Component {
             }
             let counterpartyContentId: CounterpartyContentId
             let counterpartyContent: AnyComponent<Empty>
-            if case let .user(peer, _, _) = transaction.peer {
+            if let peer = transaction.peer.peer ?? (isOwnProfileGiftTransfer ? self.accountPeer : nil) {
                 counterpartyContentId = .peer(peer.id)
                 let peerItems: [AnyComponentWithIdentity<Empty>] = [
                     AnyComponentWithIdentity(
@@ -3075,7 +3378,7 @@ private final class WalletTransactionContentComponent: Component {
                     text: .plain(NSAttributedString(string: counterpartyName, font: valueFont, textColor: valueColor)),
                     maximumNumberOfLines: 0
                 ))
-            } else if let addressComponent, let address = transaction.peer.address {
+            } else if let addressComponent, let address = counterpartyAddress {
                 counterpartyContentId = .address(address)
                 counterpartyContent = addressComponent
             } else {
@@ -3095,11 +3398,11 @@ private final class WalletTransactionContentComponent: Component {
                 canSendToPeer = true
             case .address:
                 canSendToPeer = transaction.peer.address != nil
-            case .onramp, .unsupported:
+            case .channel, .telegramGift, .onramp, .unsupported:
                 canSendToPeer = false
             }
             let displaysSendButton: Bool
-            if !self.isPreview, transaction.kind != .keyChange, component.walletContext != nil, canSendToPeer {
+            if !self.isPreview, transaction.kind != .keyChange, transaction.onchainGiftAction == nil, transaction.stakingAction == nil, component.walletContext != nil, canSendToPeer {
                 switch displayedDirection {
                 case .incoming, .outgoing:
                     displaysSendButton = true
@@ -3113,7 +3416,7 @@ private final class WalletTransactionContentComponent: Component {
             switch transaction.peer {
             case .address:
                 alignSendButtonToTop = true
-            case .user, .onramp, .unsupported:
+            case .user, .channel, .telegramGift, .onramp, .unsupported:
                 alignSendButtonToTop = false
             }
             let counterpartyComponent: AnyComponent<Empty>
@@ -3189,18 +3492,49 @@ private final class WalletTransactionContentComponent: Component {
                 ], spacing: 0.0))
             }
             let feeTitle = environment.strings.Wallet_Transaction_Fee
-            var tableItems: [TableComponent.Item] = [TableComponent.Item(
-                id: displaysSendButton ? CounterpartyRowId.withSendButton : .content(counterpartyContentId),
-                title: counterpartyTitle,
-                component: counterpartyComponent
-            )]
+            var tableItems: [TableComponent.Item] = []
+            // Listing, re-pricing and unlisting have no other side to name (the counterparty would only read "Telegram").
+            // A lot's purchase names its other side only when it is known: `walletOnchainGiftActionBuy` carries no
+            // address, so the buyer's card has none (the gift's holder is the buyer), and "Telegram" is not the seller.
+            var displaysCounterparty = true
+            switch transaction.onchainGiftAction {
+            case .list, .changePrice, .delist:
+                displaysCounterparty = false
+            case .buy:
+                displaysCounterparty = counterpartyAddress != nil || transaction.peer.peer != nil
+            default:
+                break
+            }
+            if let stakingAction = transaction.stakingAction {
+                // A staking operation has no other side: the row says what it was.
+                displaysCounterparty = false
+                tableItems.append(TableComponent.Item(
+                    id: "stakingReason",
+                    title: environment.strings.Wallet_Staking_Reason,
+                    component: AnyComponent(MultilineTextComponent(
+                        text: .plain(NSAttributedString(
+                            string: stakingAction == .deposit ? environment.strings.Wallet_Staking_DepositReason : environment.strings.Wallet_Staking_WithdrawalReason,
+                            font: valueFont,
+                            textColor: valueColor
+                        )),
+                        maximumNumberOfLines: 0
+                    ))
+                ))
+            }
+            if displaysCounterparty {
+                tableItems.append(TableComponent.Item(
+                    id: displaysSendButton ? CounterpartyRowId.withSendButton : .content(counterpartyContentId),
+                    title: counterpartyTitle,
+                    component: counterpartyComponent
+                ))
+            }
             let displaysSeparateAddress: Bool
             switch transaction.peer {
-            case .user, .onramp:
+            case .user, .channel, .onramp:
                 displaysSeparateAddress = true
             case .address:
                 displaysSeparateAddress = transaction.peer.domain != nil
-            case .unsupported:
+            case .telegramGift, .unsupported:
                 displaysSeparateAddress = false
             }
             if displaysSeparateAddress, let addressComponent {
@@ -3210,14 +3544,22 @@ private final class WalletTransactionContentComponent: Component {
                     component: addressComponent
                 ))
             }
-            if isSelfTransfer || (transaction.direction == .outgoing && !transaction.gasless), let feeComponent {
+            if transaction.onchainGiftAction != nil || transaction.stakingAction != nil {
+                if transaction.fee > 0, let feeComponent {
+                    tableItems.append(TableComponent.Item(
+                        id: "fee",
+                        title: environment.strings.Wallet_Transaction_NetworkFee,
+                        component: feeComponent
+                    ))
+                }
+            } else if isSelfTransfer || (transaction.direction == .outgoing && !transaction.gasless), let feeComponent {
                 tableItems.append(TableComponent.Item(
                     id: "fee",
                     title: feeTitle,
                     component: feeComponent
                 ))
             }
-            if !self.isPreview, !isSelfTransfer, transaction.gasless && transaction.direction == .outgoing {
+            if !self.isPreview, !isSelfTransfer, transaction.onchainGiftAction == nil, transaction.gasless && transaction.direction == .outgoing {
                 tableItems.append(TableComponent.Item(
                     id: "gaslessFee",
                     title: feeTitle,
@@ -3247,12 +3589,84 @@ private final class WalletTransactionContentComponent: Component {
                             )),
                             action: { [weak self] in
                                 self?.presentFeesAlert(transaction: transaction)
-                            }
+                            },
+                            // VoiceOver: "?" opens the network fees explanation; named by its title.
+                            accessibility: ComponentAccessibility(label: environment.strings.Wallet_Transaction_NetworkFeesTitle)
                         )),
                         spacing: 6.0,
                         alignSendButtonToTop: false
                     ))
                 ))
+            }
+            if let onchainGiftAction = transaction.onchainGiftAction, onchainGiftAction.offer != nil, !tableItems.isEmpty {
+                // An offer's own figures lead, then the network fee, then the other side of the deal.
+                let counterpartyItem = tableItems.removeFirst()
+                tableItems = self.offerTableItems(
+                    action: onchainGiftAction,
+                    theme: theme,
+                    strings: environment.strings,
+                    dateTimeFormat: environment.dateTimeFormat,
+                    font: valueFont
+                ) + tableItems + [counterpartyItem]
+            }
+            switch transaction.onchainGiftAction {
+            case .list, .changePrice, .delist:
+                // Sale management: the price it was listed at and the seller (this wallet), then the date.
+                var saleItems: [TableComponent.Item] = []
+                // The Gram icon and an amount; an old price is struck through.
+                func salePrice(_ amount: Int64, struckThrough: Bool) -> AnyComponent<Empty> {
+                    var attributes: [NSAttributedString.Key: Any] = [.font: valueFont, .foregroundColor: theme.list.itemPrimaryTextColor]
+                    if struckThrough {
+                        attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
+                    }
+                    return AnyComponent(HStack([
+                        AnyComponentWithIdentity(id: "icon", component: AnyComponent(BundleIconComponent(
+                            name: "Wallet/TransactionGram",
+                            tintColor: nil,
+                            maxSize: CGSize(width: 20.0, height: 20.0)
+                        ))),
+                        AnyComponentWithIdentity(id: "amount", component: AnyComponent(MultilineTextComponent(
+                            text: .plain(NSAttributedString(
+                                string: formatTonAmountText(amount, dateTimeFormat: environment.dateTimeFormat, maxDecimalPositions: 2),
+                                attributes: attributes
+                            )),
+                            maximumNumberOfLines: 1
+                        )))
+                    ], spacing: 3.0))
+                }
+                if case let .changePrice(oldPrice, newPrice) = transaction.onchainGiftAction {
+                    if let oldPrice {
+                        saleItems.append(TableComponent.Item(id: "saleNewPrice", title: environment.strings.Wallet_Transaction_NewPrice, component: salePrice(newPrice, struckThrough: false)))
+                        saleItems.append(TableComponent.Item(id: "saleOldPrice", title: environment.strings.Wallet_Transaction_OldPrice, component: salePrice(oldPrice, struckThrough: true)))
+                    } else {
+                        saleItems.append(TableComponent.Item(id: "salePrice", title: environment.strings.Wallet_Transaction_OfferPrice, component: salePrice(newPrice, struckThrough: false)))
+                    }
+                }
+                if let walletAddress = self.latestWalletState?.walletAddress {
+                    let address = WalletContext.transferAddress(from: walletAddress, preserveBounce: true) ?? walletAddress
+                    saleItems.append(TableComponent.Item(
+                        id: "saleSeller",
+                        title: environment.strings.Wallet_Transaction_OfferSeller,
+                        component: AnyComponent(Button(
+                            content: AnyComponent(MultilineTextComponent(
+                                text: .plain(walletTransactionFormattedAddress(
+                                    address,
+                                    font: Font.monospace(15.0),
+                                    primaryTextColor: valueColor,
+                                    secondaryTextColor: theme.actionSheet.secondaryTextColor
+                                )),
+                                maximumNumberOfLines: 0,
+                                lineSpacing: 0.12
+                            )),
+                            action: { [weak self] in
+                                self?.copyAddress(address)
+                            }
+                        ))
+                    ))
+                }
+                tableItems = saleItems
+            default:
+                break
             }
             tableItems.append(TableComponent.Item(
                 id: "date",
@@ -3270,7 +3684,7 @@ private final class WalletTransactionContentComponent: Component {
                     maximumNumberOfLines: 1
                 ))
             ))
-            let tableWidth = availableSize.width - (20.0 + environment.safeInsets.left) * 2.0
+            let tableWidth = availableSize.width - 20.0 * 2.0 - environment.safeInsets.left - environment.safeInsets.right
             let tableSize = self.table.update(
                 transition: transition,
                 component: AnyComponent(TableComponent(theme: theme, items: tableItems)),
@@ -3282,7 +3696,7 @@ private final class WalletTransactionContentComponent: Component {
                     self.addSubview(tableView)
                 }
                 transition.setFrame(view: tableView, frame: CGRect(
-                    x: floorToScreenPixels((availableSize.width - tableSize.width) / 2.0),
+                    x: floorToScreenPixels(environment.safeInsets.left + (availableSize.width - environment.safeInsets.left - environment.safeInsets.right - tableSize.width) / 2.0),
                     y: contentHeight,
                     width: tableSize.width,
                     height: tableSize.height
@@ -3438,8 +3852,7 @@ private final class WalletTransactionContentComponent: Component {
                                 ),
                                 color: commentEncrypted ? theme.actionSheet.controlAccentColor : theme.actionSheet.inputPlaceholderColor,
                                 startingPosition: .end,
-                                size: CGSize(width: 24.0, height: 24.0),
-                                lottieSettings: component.context.lottieRenderingSettings
+                                size: CGSize(width: 24.0, height: 24.0)
                             )),
                             minSize: commentEncryptionButtonSize,
                             action: { [weak self] in
@@ -3569,6 +3982,29 @@ private final class WalletTransactionContentComponent: Component {
                 ))
             }
             contentHeight += actionSize.height + 30.0
+
+            // A tall sheet rises beside the status corner (iPhone Duo, folded portrait: 84x170 at the top right): the
+            // trailing button keeps clear of it, which takes the content height, so the controls are laid out again when it
+            // changes (the next pass starts from it, so an animated pass does not move the button twice). The sheet is
+            // bottom-anchored and centred, its top `contentHeight` (and the glass inset) up. In landscape the sheet keeps to
+            // the band beside the strip, where its environment has no side insets, and needs nothing.
+            var cornerRightInset: CGFloat = 0.0
+            if let sheetScreenSize = component.sheetScreenSize, environment.safeInsets.left > 0.0 || environment.safeInsets.right > 0.0 || environment.navigationBarTrailingButtonsInset > 0.0 {
+                cornerRightInset = sheetHeaderCornerInsets(containerWidth: sheetScreenSize.width, sheetMinX: floorToScreenPixels((sheetScreenSize.width - availableSize.width) / 2.0), sheetWidth: availableSize.width, sheetMinY: sheetScreenSize.height - contentHeight - 6.0, reservedCorners: environment.reservedCorners).right
+            }
+            if cornerRightInset != self.controlsCornerRightInset {
+                self.controlsCornerRightInset = cornerRightInset
+                let cornerControlsSize = self.controlButtons.update(
+                    transition: transition,
+                    component: controlsComponent,
+                    environment: {},
+                    containerSize: CGSize(width: max(1.0, availableSize.width - 32.0 - cornerRightInset), height: 44.0)
+                )
+                if let controlsView = self.controlButtons.view {
+                    transition.setFrame(view: controlsView, frame: CGRect(x: 16.0, y: 16.0, width: cornerControlsSize.width, height: cornerControlsSize.height))
+                }
+            }
+
             return CGSize(width: availableSize.width, height: contentHeight)
         }
     }
@@ -3739,7 +4175,8 @@ private final class WalletTransactionSheetComponent: CombinedComponent {
                         maxCommentHeight: floorToScreenPixels(min(150.0, max(80.0, availableCommentHeight * 0.25))),
                         openExplorer: context.component.openExplorer,
                         animateOut: animateOut,
-                        pagerPosition: context.component.pagerPosition
+                        pagerPosition: context.component.pagerPosition,
+                        sheetScreenSize: context.availableSize
                     )),
                     style: .glass,
                     backgroundColor: .color(environment.theme.actionSheet.opaqueItemBackgroundColor),
@@ -3765,7 +4202,7 @@ private final class WalletTransactionSheetComponent: CombinedComponent {
                         metrics: environment.metrics,
                         deviceMetrics: environment.deviceMetrics,
                         isDisplaying: environment.value.isVisible,
-                        isCentered: environment.metrics.widthClass == .regular,
+                        isCentered: environment.presentsFloatingPanels,
                         hasInputHeight: !environment.inputHeight.isZero,
                         regularMetricsSize: CGSize(width: 430.0, height: 900.0),
                         dismiss: { animated in
@@ -3799,8 +4236,10 @@ private final class WalletTransactionSheetComponent: CombinedComponent {
                             bottom: 0.0,
                             right: max(sideInset, environment.safeInsets.right)
                         ),
+                        reservedCorners: environment.reservedCorners,
+                        division: nil,
                         additionalInsets: .zero,
-                        statusBarHeight: environment.statusBarHeight,
+                        statusBarHeight: environment.fullStatusBarHeight,
                         inputHeight: nil,
                         inputHeightIsInteractivellyChanging: false,
                         inVoiceOver: false,
@@ -3899,7 +4338,7 @@ private final class WalletTransactionPreviewSheetComponent: CombinedComponent {
                         metrics: environment.metrics,
                         deviceMetrics: environment.deviceMetrics,
                         isDisplaying: environment.value.isVisible,
-                        isCentered: environment.metrics.widthClass == .regular,
+                        isCentered: environment.presentsFloatingPanels,
                         screenSize: context.availableSize,
                         regularMetricsSize: CGSize(width: 430.0, height: 900.0),
                         dismiss: { animated in
@@ -3941,8 +4380,10 @@ private final class WalletTransactionPreviewSheetComponent: CombinedComponent {
                             bottom: 0.0,
                             right: max(sideInset, environment.safeInsets.right)
                         ),
+                        reservedCorners: environment.reservedCorners,
+                        division: nil,
                         additionalInsets: .zero,
-                        statusBarHeight: environment.statusBarHeight,
+                        statusBarHeight: environment.fullStatusBarHeight,
                         inputHeight: nil,
                         inputHeightIsInteractivellyChanging: false,
                         inVoiceOver: false,
@@ -4645,7 +5086,7 @@ private final class WalletTransactionContextReferenceContentSource: ContextRefer
     func transitionInfo() -> ContextControllerReferenceViewInfo? {
         return ContextControllerReferenceViewInfo(
             referenceView: self.sourceView,
-            contentAreaInScreenSpace: UIScreen.main.bounds,
+            contentAreaInScreenSpace: mainWindowScreenBounds,
             actionsPosition: .bottom
         )
     }

@@ -3,7 +3,6 @@ import UIKit
 import AVFoundation
 import AsyncDisplayKit
 import TelegramCore
-import Postbox
 import Display
 import ComponentFlow
 import SwiftSignalKit
@@ -49,7 +48,7 @@ import WalletSendScreen
 import NagramSettingsUI // MARK: NAGRAM — open Nagram settings from nasettings deep links
 import NagramStrings // MARK: NAGRAM — localize Nagram deep-link errors
 
-private func defaultNavigationForPeerId(_ peerId: PeerId?, navigation: ChatControllerInteractionNavigateToPeer) -> ChatControllerInteractionNavigateToPeer {
+private func defaultNavigationForPeerId(_ peerId: EnginePeer.Id?, navigation: ChatControllerInteractionNavigateToPeer) -> ChatControllerInteractionNavigateToPeer {
     if case .default = navigation {
         if let peerId = peerId {
             if peerId.namespace == Namespaces.Peer.CloudUser {
@@ -93,7 +92,7 @@ func openResolvedUrlImpl(
     sendSticker: ((FileMediaReference, UIView?, CGRect?) -> Bool)?,
     sendEmoji: ((String, ChatTextInputTextCustomEmojiAttribute) -> Void)?,
     requestMessageActionUrlAuth: ((MessageActionUrlSubject) -> Void)? = nil,
-    joinVoiceChat: ((PeerId, String?, CachedChannelData.ActiveCall) -> Void)?,
+    joinVoiceChat: ((EnginePeer.Id, String?, CachedChannelData.ActiveCall) -> Void)?,
     present: @escaping (ViewController, Any?) -> Void,
     dismissInput: @escaping () -> Void,
     contentContext: Any?,
@@ -114,6 +113,46 @@ func openResolvedUrlImpl(
             requestMessageActionUrlAuth?(.url(url: url, inAppOrigin: nil))
             dismissInput()
             break
+        case let .noPaidMessagesToken(peer, token):
+            dismissInput()
+            
+            let progressSignal = Signal<Never, NoError> { subscriber in
+                progress?.set(.single(true))
+                return ActionDisposable {
+                    Queue.mainQueue().async() {
+                        progress?.set(.single(false))
+                    }
+                }
+            }
+            |> runOn(Queue.mainQueue())
+            |> delay(0.1, queue: Queue.mainQueue())
+            let progressDisposable = progressSignal.startStrict()
+            
+            let _ = (context.engine.peers.importNoPaidMessagesToken(peerId: peer.id, token: token)
+            |> map(Optional.init)
+            |> `catch` { error -> Signal<EnginePeer?, ImportNoPaidMessagesTokenError> in
+                if case .invalidToken = error {
+                    return .single(nil)
+                }
+                return .fail(error)
+            }
+            |> afterDisposed {
+                Queue.mainQueue().async {
+                    progressDisposable.dispose()
+                }
+            }
+            |> deliverOnMainQueue).startStandalone(next: { updatedPeer in
+                let enginePeer = updatedPeer ?? EnginePeer(peer)
+                openPeer(enginePeer, .chat(textInputState: nil, subject: nil, peekData: nil))
+                if updatedPeer == nil {
+                    Queue.mainQueue().after(0.4, {
+                        present(UndoOverlayController(presentationData: presentationData, content: .info(title: nil, text: presentationData.strings.QrStudio_NoPaidToken_Invalid, timeout: nil, customUndoText: nil), elevatedLayout: false, animateInAsReplacement: false, action: { _ in return true }), nil)
+                    })
+                }
+            }, error: { _ in
+                openPeer(EnginePeer(peer), .chat(textInputState: nil, subject: nil, peekData: nil))
+                present(textAlertController(context: context, updatedPresentationData: updatedPresentationData, title: nil, text: presentationData.strings.Login_UnknownError, actions: [TextAlertAction(type: .defaultAction, title: presentationData.strings.Common_OK, action: {})]), nil)
+            })
         case let .peer(peer, navigation):
             if let peer = peer {
                 openPeer(EnginePeer(peer), defaultNavigationForPeerId(peer.id, navigation: navigation))
@@ -371,9 +410,11 @@ func openResolvedUrlImpl(
             } else if let navigationController = navigationController, let effectiveMessageId = replyThreadMessage.effectiveMessageId {
                 // A link tapped in a message carries its inline progress; the thread fetch then shimmers the link
                 // instead of covering the chat with a modal spinner.
+                // The resolver already fetched a comment thread, so it is only preloaded; a forum topic's resolved thread
+                // carries no read state and is opened as before.
                 let _ = ChatControllerImpl.openMessageReplies(context: context, navigationController: navigationController, present: { c, a in
                     present(c, a)
-                }, messageId: effectiveMessageId, isChannelPost: replyThreadMessage.isChannelPost, atMessage: messageId, displayModalProgress: true, progress: progress).startStandalone()
+                }, messageId: effectiveMessageId, isChannelPost: replyThreadMessage.isChannelPost, atMessage: messageId, displayModalProgress: true, progress: progress, resolvedThread: replyThreadMessage.isForumPost ? nil : replyThreadMessage).startStandalone()
             }
         case let .replyThread(messageId):
             if let navigationController = navigationController {
@@ -424,7 +465,13 @@ func openResolvedUrlImpl(
             })
                 present(controller, nil)
         case let .instantView(webPage, anchor):
-            let sourceLocation = InstantPageSourceLocation(userLocation: .other, peerType: .channel)
+            // MARK: NAGRAM — Keep a chat link's filtering scope when opening Instant View.
+            let sourceLocation: InstantPageSourceLocation
+            if case let .chat(peerId, message, _) = urlContext {
+                sourceLocation = InstantPageSourceLocation(userLocation: .other, peerType: .channel, sensitiveMediaPeerId: peerId, sourceMessageIsSelfExpiring: message?.isSelfExpiring ?? false)
+            } else {
+                sourceLocation = InstantPageSourceLocation(userLocation: .other, peerType: .channel)
+            }
             let browserController = context.sharedContext.makeInstantPageController(context: context, webPage: webPage, anchor: anchor, sourceLocation: sourceLocation)
             navigationController?.pushViewController(browserController)
         case let .join(link):
@@ -465,7 +512,7 @@ func openResolvedUrlImpl(
                             if let photoRepresentation = invite.photoRepresentation {
                                 photo.append(photoRepresentation)
                             }
-                            let channel = TelegramChannel(id: PeerId(namespace: Namespaces.Peer.CloudChannel, id: PeerId.Id._internalFromInt64Value(0)), accessHash: .genericPublic(0), title: invite.title, username: nil, photo: photo, creationDate: 0, version: 0, participationStatus: .left, info: .broadcast(TelegramChannelBroadcastInfo(flags: [])), flags: [], restrictionInfo: nil, adminRights: nil, bannedRights: nil, defaultBannedRights: nil, usernames: [], storiesHidden: nil, nameColor: invite.nameColor, backgroundEmojiId: nil, profileColor: nil, profileBackgroundEmojiId: nil, emojiStatus: nil, approximateBoostLevel: nil, subscriptionUntilDate: nil, verificationIconFileId: nil, sendPaidMessageStars: nil, linkedMonoforumId: nil)
+                            let channel = TelegramChannel(id: EnginePeer.Id(namespace: Namespaces.Peer.CloudChannel, id: EnginePeer.Id.Id._internalFromInt64Value(0)), accessHash: .genericPublic(0), title: invite.title, username: nil, photo: photo, creationDate: 0, version: 0, participationStatus: .left, info: .broadcast(TelegramChannelBroadcastInfo(flags: [])), flags: [], restrictionInfo: nil, adminRights: nil, bannedRights: nil, defaultBannedRights: nil, usernames: [], storiesHidden: nil, nameColor: invite.nameColor, backgroundEmojiId: nil, profileColor: nil, profileBackgroundEmojiId: nil, emojiStatus: nil, approximateBoostLevel: nil, subscriptionUntilDate: nil, verificationIconFileId: nil, sendPaidMessageStars: nil, linkedMonoforumId: nil)
                             let invoice = TelegramMediaInvoice(title: "", description: "", photo: nil, receiptMessageId: nil, currency: "XTR", totalAmount: subscriptionPricing.amount.value, startParam: "", extendedMedia: nil, subscriptionPeriod: nil, flags: [], version: 0)
                             
                             inputData.set(.single(BotCheckoutController.InputData(
@@ -590,7 +637,9 @@ func openResolvedUrlImpl(
             })
         case let .localization(identifier):
             dismissInput()
-            present(LanguageLinkPreviewController(context: context, identifier: identifier), nil)
+            presentLanguageLinkPreview(context: context, identifier: identifier, present: { controller in
+                present(controller, nil)
+            })
         case let .proxy(host, port, username, password, secret):
             let server: ProxyServerSettings
             if let secret = secret {
@@ -648,7 +697,7 @@ func openResolvedUrlImpl(
             })
             dismissInput()
         case let .share(url, text, to):
-            let continueWithPeer: (PeerId, Int64?) -> Void = { [navigationController] peerId, threadId in
+            let continueWithPeer: (EnginePeer.Id, Int64?) -> Void = { [navigationController] peerId, threadId in
                 let textInputState: ChatTextInputState?
                 if let text = text, !text.isEmpty {
                     if let url = url, !url.isEmpty {
@@ -733,7 +782,7 @@ func openResolvedUrlImpl(
                 }
             } else {
                 if let url = url, !url.isEmpty {
-                    let shareController = context.sharedContext.makeShareController(context: context, params: ShareControllerParams(subject: .url(url), presetText: text, externalShare: false, immediateExternalShare: false, actionCompleted: {
+                    let shareController = context.sharedContext.makeShareScreen(context: context, params: ShareControllerParams(subject: .url(url), presetText: text, externalShare: false, actionCompleted: {
                         present(UndoOverlayController(presentationData: presentationData, content: .linkCopied(title: nil, text: presentationData.strings.Conversation_LinkCopied), elevatedLayout: false, animateInAsReplacement: false, action: { _ in return false }), nil)
                     }))
                     present(shareController, nil)
@@ -898,9 +947,12 @@ func openResolvedUrlImpl(
                         navigationController?.pushViewController(controller)
                     default:
                         let presentationData = context.sharedContext.currentPresentationData.with { $0 }
-                        present(textAlertController(context: context, updatedPresentationData: updatedPresentationData, title: presentationData.strings.AccessDenied_Title, text: presentationData.strings.Contacts_AccessDeniedError, actions: [TextAlertAction(type: .genericAction, title: presentationData.strings.Common_NotNow, action: {}), TextAlertAction(type: .defaultAction, title: presentationData.strings.AccessDenied_Settings, action: {
-                            context.sharedContext.applicationBindings.openSettings()
-                        })]), nil)
+                        present(AlertScreen(title: presentationData.strings.AccessDenied_Title, text: presentationData.strings.Contacts_AccessDeniedError, actions: [
+                            AlertScreen.Action(title: presentationData.strings.Common_NotNow),
+                            AlertScreen.Action(title: presentationData.strings.AccessDenied_Settings, type: .default, action: {
+                                context.sharedContext.applicationBindings.openSettings()
+                            })
+                        ], updatedPresentationData: updatedPresentationData ?? (initial: presentationData, signal: context.sharedContext.presentationData)), nil)
                     }
                 })
             } else {
@@ -1176,7 +1228,7 @@ func openResolvedUrlImpl(
             }
             if let tonConnectUrl {
                 dismissInput()
-                context.walletContext?.processTonConnectUrl(tonConnectUrl)
+                openWalletTonConnect(context: context) { $0.processTonConnectUrl(tonConnectUrl) }
                 return
             }
             guard let walletContext = context.walletContext, let navigationController else {
@@ -1590,8 +1642,15 @@ func openResolvedUrlImpl(
                 dismissInput()
             }
         case let .story(peerId, id):
+            // MARK: NAGRAM — A deep-linked story can also be opened outside of a chat.
+            let sensitiveMediaChatPeerId: EnginePeer.Id?
+            if case let .chat(chatPeerId, _, _) = urlContext {
+                sensitiveMediaChatPeerId = chatPeerId
+            } else {
+                sensitiveMediaChatPeerId = nil
+            }
             let _ = (context.account.postbox.transaction { transaction -> Bool in
-                if let value = transaction.getStory(id: StoryId(peerId: peerId, id: id)), !value.data.isEmpty {
+                if let value = transaction.getStory(id: EngineStoryId(peerId: peerId, id: id)), !value.data.isEmpty {
                     return true
                 } else {
                     return false
@@ -1599,7 +1658,7 @@ func openResolvedUrlImpl(
             }
             |> deliverOnMainQueue).startStandalone(next: { [navigationController] exists in
                 if exists {
-                    let storyContent = SingleStoryContentContextImpl(context: context, storyId: StoryId(peerId: peerId, id: id), readGlobally: true)
+                    let storyContent = SingleStoryContentContextImpl(context: context, storyId: EngineStoryId(peerId: peerId, id: id), readGlobally: true)
                     let _ = (storyContent.state
                     |> take(1)
                     |> deliverOnMainQueue).startStandalone(next: { [weak navigationController] _ in
@@ -1608,6 +1667,7 @@ func openResolvedUrlImpl(
                         let storyContainerScreen = StoryContainerScreen(
                             context: context,
                             content: storyContent,
+                            sensitiveMediaChatPeerId: sensitiveMediaChatPeerId, // MARK: NAGRAM
                             transitionIn: transitionIn,
                             transitionOut: { _, _ in
                                 let transitionOut: StoryContainerScreen.TransitionOut? = nil
@@ -1717,7 +1777,7 @@ func openResolvedUrlImpl(
             |> deliverOnMainQueue).startStandalone(next: { [weak navigationController] giftCode in
                 if let giftCode {
                     if giftCode.fromPeerId == nil, let toPeerId = giftCode.toPeerId {
-                        let fromPeerId: PeerId
+                        let fromPeerId: EnginePeer.Id
                         if case let .chat(peerId, message, _) = urlContext {
                             fromPeerId = message?.author?.id ?? peerId
                         } else {
@@ -1834,7 +1894,7 @@ func openResolvedUrlImpl(
             present(textAlertController(context: context, updatedPresentationData: updatedPresentationData, title: nil, text: presentationData.strings.Resolve_GiftErrorNotFound, actions: [TextAlertAction(type: .defaultAction, title: presentationData.strings.Common_OK, action: {})]), nil)
         }
         case let .auction(auctionContext):
-            if let auctionContext, case let .generic(gift) = auctionContext.gift {
+            if let auctionContext, case .generic = auctionContext.gift {
                 if !auctionContext.isFinished, let currentBidPeerId = auctionContext.currentBidPeerId {
                     let controller = context.sharedContext.makeGiftAuctionBidScreen(
                         context: context,
@@ -1867,12 +1927,15 @@ func openResolvedUrlImpl(
                                 })
                                 navigationController?.pushViewController(controller)
                             } else {
-                                let controller = GiftSetupScreen(
+                                // A gift to oneself has no message to set up: straight to the bid.
+                                let controller = context.sharedContext.makeGiftAuctionBidScreen(
                                     context: context,
-                                    peerId: context.account.peerId,
-                                    subject: .starGift(gift, nil),
-                                    auctionAcquiredGifts: acquiredGifts,
-                                    completion: nil
+                                    toPeerId: context.account.peerId,
+                                    text: "",
+                                    entities: [],
+                                    hideName: true,
+                                    auctionContext: auctionContext,
+                                    acquiredGifts: acquiredGifts
                                 )
                                 navigationController?.pushViewController(controller)
                             }
@@ -1906,18 +1969,9 @@ func openResolvedUrlImpl(
                     return
                 }
                 
-                guard let controller = context.sharedContext.makePeerInfoController(
-                    context: context,
-                    updatedPresentationData: updatedPresentationData,
-                    peer: peer,
-                    mode: .storyAlbum(id: id),
-                    avatarInitiallyExpanded: false,
-                    fromChat: false,
-                    requestsContext: nil
-                ) else {
-                    return
-                }
-                navigationController?.pushViewController(controller)
+                context.sharedContext.pushPeerInfoController(context: context, updatedPresentationData: updatedPresentationData, peer: peer, mode: .storyAlbum(id: id), push: { controller in
+                    navigationController?.pushViewController(controller)
+                })
             }
         case let .giftCollection(peerId, id):
             Task { @MainActor [weak navigationController] in
@@ -1927,18 +1981,9 @@ func openResolvedUrlImpl(
                     return
                 }
                 
-                guard let controller = context.sharedContext.makePeerInfoController(
-                    context: context,
-                    updatedPresentationData: updatedPresentationData,
-                    peer: peer,
-                    mode: .giftCollection(id: id),
-                    avatarInitiallyExpanded: false,
-                    fromChat: false,
-                    requestsContext: nil
-                ) else {
-                    return
-                }
-                navigationController?.pushViewController(controller)
+                context.sharedContext.pushPeerInfoController(context: context, updatedPresentationData: updatedPresentationData, peer: peer, mode: .giftCollection(id: id), push: { controller in
+                    navigationController?.pushViewController(controller)
+                })
             }
         case let .sendGift(peerId):
             Task { @MainActor [weak navigationController] in
@@ -2126,6 +2171,20 @@ func openResolvedUrlImpl(
                     }
                 }
             })
+        case let .botInvite(botPeerId):
+            dismissInput()
+            let _ = (context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: botPeerId))
+            |> deliverOnMainQueue).startStandalone(next: { peer in
+                guard let peer else {
+                    return
+                }
+                // Only the owner may invite; anyone else opening the link gets the bot's chat.
+                guard canInviteUsersToBot(peer._asPeer()) else {
+                    openPeer(peer, .chat(textInputState: nil, subject: nil, peekData: nil))
+                    return
+                }
+                presentBotInviteUsersController(context: context, updatedPresentationData: updatedPresentationData, botPeerId: botPeerId, navigationController: navigationController)
+            })
         case let .createBot(parentBotId, username, title):
             Task { @MainActor in
                 guard let parentBot = await context.engine.data.get(
@@ -2152,6 +2211,7 @@ func openResolvedUrlImpl(
                     initialUsername: username,
                     initialTitle: title,
                     openAutomatically: true,
+                    viaDeeplink: true,
                     completion: { _ in
                     }
                 ) else {
@@ -2182,4 +2242,105 @@ func openResolvedUrlImpl(
                 navigationController?.pushViewController(controller)
             }
     }
+}
+
+private func presentBotInviteUsersController(context: AccountContext, updatedPresentationData: (initial: PresentationData, signal: Signal<PresentationData, NoError>)?, botPeerId: EnginePeer.Id, navigationController: NavigationController?) {
+    guard let navigationController else {
+        return
+    }
+    let presentationData = updatedPresentationData?.initial ?? context.sharedContext.currentPresentationData.with { $0 }
+    
+    var reachedLimitImpl: ((Int32) -> Void)?
+    let controller = context.sharedContext.makeContactMultiselectionController(ContactMultiselectionControllerParams(
+        context: context,
+        updatedPresentationData: updatedPresentationData,
+        title: presentationData.strings.BotInvite_SelectUsers_Title,
+        mode: .requestedUsersSelection(isBot: nil, isPremium: nil),
+        isPeerEnabled: { peer in
+            if case let .user(user) = peer, user.botInfo == nil, !user.isDeleted {
+                return true
+            } else {
+                return false
+            }
+        },
+        limit: Int32(botInviteRecipientLimit),
+        reachedLimit: { limit in
+            reachedLimitImpl?(limit)
+        }
+    ))
+    controller.navigationPresentation = .modal
+    
+    // Elevated above the footer panel of the picker; at the bottom of the screen under it.
+    let presentInfo: (ViewController, String, Bool) -> Void = { controller, text, elevatedLayout in
+        let presentationData = context.sharedContext.currentPresentationData.with { $0 }
+        controller.present(UndoOverlayController(presentationData: presentationData, content: .info(title: nil, text: text, timeout: nil, customUndoText: nil), elevatedLayout: elevatedLayout, position: .bottom, animateInAsReplacement: false, action: { _ in return false }), in: .current)
+    }
+    reachedLimitImpl = { [weak controller] limit in
+        guard let controller else {
+            return
+        }
+        HapticFeedback().error()
+        presentInfo(controller, presentationData.strings.RequestPeer_ReachedMaximum(limit), true)
+    }
+    
+    // Not `take(1)`: after an error the picker stays, to change the selection and try again.
+    let _ = (controller.result
+    |> deliverOnMainQueue).startStandalone(next: { [weak controller, weak navigationController] result in
+        guard let controller else {
+            return
+        }
+        var peerIds: [EnginePeer.Id] = []
+        if case let .result(peerIdsValue, _) = result {
+            peerIds = peerIdsValue.compactMap { peerId in
+                if case let .peer(peerId) = peerId {
+                    return peerId
+                } else {
+                    return nil
+                }
+            }
+        }
+        guard !peerIds.isEmpty else {
+            controller.dismiss()
+            return
+        }
+        guard !controller.displayProgress else {
+            return
+        }
+        controller.displayProgress = true
+        let _ = (context.engine.messages.inviteUsersToBot(botPeerId: botPeerId, userPeerIds: peerIds)
+        |> deliverOnMainQueue).startStandalone(error: { [weak controller] error in
+            guard let controller else {
+                return
+            }
+            controller.displayProgress = false
+            
+            let strings = context.sharedContext.currentPresentationData.with { $0 }.strings
+            let text: String
+            switch error {
+            case .alreadyStarted:
+                text = peerIds.count == 1 ? strings.BotInvite_Error_AlreadyStarted : strings.BotInvite_Error_AlreadyStartedMultiple
+            case .privacyRestricted:
+                text = strings.BotInvite_Error_Privacy
+            case .tooManyUsers:
+                text = strings.BotInvite_Error_TooMany
+            case .notOwner:
+                text = strings.BotInvite_Error_NotOwner
+            case .rateLimited:
+                text = strings.BotInvite_Error_RateLimited
+            case .invalidUsers, .failed:
+                text = strings.BotInvite_Error_Generic
+            }
+            HapticFeedback().error()
+            presentInfo(controller, text, true)
+        }, completed: { [weak controller, weak navigationController] in
+            controller?.dismiss()
+            
+            if let topController = navigationController?.viewControllers.last(where: { $0 !== controller }) as? ViewController {
+                let strings = context.sharedContext.currentPresentationData.with { $0 }.strings
+                presentInfo(topController, strings.BotInvite_Sent(Int32(peerIds.count)), false)
+            }
+        })
+    })
+    
+    navigationController.pushViewController(controller)
 }

@@ -13,18 +13,23 @@ swift_library(
     ],
     deps = [
         "//submodules/Display:Display",
+        "//submodules/ContextUI",
+        "//submodules/TelegramStringFormatting",
         "//submodules/SSignalKit/SwiftSignalKit:SwiftSignalKit",
         "//submodules/TelegramPresentationData:TelegramPresentationData",
         "//submodules/ItemListUI:ItemListUI",
         "//submodules/LegacyMediaPickerUI:LegacyMediaPickerUI",
         "//submodules/PresentationDataUtils:PresentationDataUtils",
         "//submodules/AccountContext:AccountContext",
-        "//submodules/TelegramApi:TelegramApi",
         "//submodules/TelegramCore:TelegramCore",
         "//submodules/TelegramUIPreferences:TelegramUIPreferences",
         "//submodules/UndoUI:UndoUI",
+        "//submodules/TooltipUI",
         "//Nagram/Settings:NagramSettings",
-        "//Nagram/MessageHistory:NagramMessageHistory",
+        "//Nagram/MessageHistory:NagramMessageHistory",  # MARK: NEXTGRAM
+        "//submodules/TelegramUI/Components/Settings/SettingsModel",
+        "//submodules/TelegramUI/Components/PeerInfo/ProfileModel",
+        "//Nagram/SensitiveMedia:NagramSensitiveMedia",
         "//Nagram/SessionBackupUI:NagramSessionBackupUI",
         "//Nagram/LinkMetadata:NagramLinkMetadata",
         "//Nagram/Strings:NagramStrings",
@@ -35,6 +40,8 @@ swift_library(
         "//submodules/AsyncDisplayKit",
         "//submodules/ComponentFlow",
         "//submodules/TelegramUI/Components/FaceScanScreen",
+        "//submodules/TelegramUI/Components/News/NewsFeedSupport",
+        "//submodules/TelegramUI/Components/AdminUserActionsSheet",
         "//submodules/TelegramUI/Components/SliderComponent",
         "//submodules/TelegramUI/Components/TabBarComponent",
     ],
@@ -42,3 +49,6 @@ swift_library(
         "//visibility:public",
     ],
 )
+
+# Exercise the profile shortcut mapping with ProfileModel's permission and membership fixtures.
+exports_files(["NagramGroupProfileShortcuts.swift"], visibility = ["//submodules/TelegramUI/Components/PeerInfo/ProfileModel:__pkg__"])

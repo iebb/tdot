@@ -12,11 +12,13 @@ swift_library(
         "-warnings-as-errors",
     ],
     deps = [
+        "//submodules/TelegramUI/Components/CoreList",
         "//submodules/SSignalKit/SwiftSignalKit",
         "//submodules/TelegramCore",
         "//submodules/AsyncDisplayKit",
         "//submodules/Display",
         "//submodules/TelegramPresentationData",
+        "//submodules/UIKitRuntimeUtils:UIKitRuntimeUtils",
     ],
     visibility = [
         "//visibility:public",
@@ -33,6 +35,9 @@ swift_library(
         ":PeerInfoPaneNode",
         "//submodules/TelegramCore",
         "//submodules/Postbox",
+        "//submodules/Display",
+        "//submodules/AsyncDisplayKit",
+        "//submodules/UIKitRuntimeUtils:UIKitRuntimeUtils",
     ],
 )
 

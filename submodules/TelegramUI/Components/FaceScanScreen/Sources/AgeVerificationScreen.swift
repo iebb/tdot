@@ -21,14 +21,11 @@ import UndoUI
 import DeviceAccess
 
 public func requireAgeVerification(context: AccountContext) -> Bool {
-    if let value = context.currentAppConfiguration.with({ $0 }).data?["need_age_video_verification"] as? Bool, value {
-        return true
-    }
-    return false
+    return context.requiresAgeVerification // MARK: NAGRAM
 }
 
 public func requireAgeVerification(context: AccountContext, peer: EnginePeer) -> Signal<Bool, NoError> {
-    if requireAgeVerification(context: context), peer.hasSensitiveContent(platform: "ios") {
+    if requireAgeVerification(context: context), peer.hasSensitiveContent(platform: "ios", contentSettings: context.currentContentSettings.with { $0 }) {
         return context.engine.data.get(TelegramEngine.EngineData.Item.Configuration.ContentSettings())
         |> map { contentSettings in
             if !contentSettings.ignoreContentRestrictionReasons.contains("sensitive") {
@@ -267,7 +264,7 @@ private final class AgeVerificationSheetComponent: CombinedComponent {
                         metrics: environment.metrics,
                         deviceMetrics: environment.deviceMetrics,
                         isDisplaying: environment.value.isVisible,
-                        isCentered: environment.metrics.widthClass == .regular,
+                        isCentered: environment.presentsFloatingPanels,
                         hasInputHeight: !environment.inputHeight.isZero,
                         regularMetricsSize: CGSize(width: 430.0, height: 900.0),
                         dismiss: { animated in

@@ -137,6 +137,10 @@ public extension TelegramEngine {
             return StarsContext(account: self.account, ton: true)
         }
         
+        public func withdrawTonRevenueToWallet(password: String, amount: Int64? = nil) -> Signal<Void, WithdrawTonRevenueToWalletError> {
+            return _internal_withdrawTonRevenueToWallet(account: self.account, password: password, amount: amount)
+        }
+
         public func peerStarsRevenueContext(peerId: EnginePeer.Id, ton: Bool) -> StarsRevenueStatsContext {
             return StarsRevenueStatsContext(account: self.account, peerId: peerId, ton: ton)
         }
@@ -172,10 +176,18 @@ public extension TelegramEngine {
             return _internal_convertStarGift(account: self.account, reference: reference)
         }
         
+        public func deleteStarGift(reference: StarGiftReference) -> Signal<Never, NoError> {
+            return _internal_deleteStarGift(account: self.account, reference: reference)
+        }
+        
         public func updateStarGiftAddedToProfile(reference: StarGiftReference, added: Bool) -> Signal<Never, NoError> {
             return _internal_updateStarGiftAddedToProfile(account: self.account, reference: reference, added: added)
         }
         
+        public func acceptOnchainStarGift(messageId: MessageId) -> Signal<Bool, NoError> {
+            return _internal_acceptOnchainStarGift(account: self.account, messageId: messageId)
+        }
+
         public func dropStarGiftOriginalDetails(reference: StarGiftReference) -> Signal<Never, DropStarGiftOriginalDetailsError> {
             return _internal_dropStarGiftOriginalDetails(account: self.account, reference: reference)
         }
@@ -184,6 +196,18 @@ public extension TelegramEngine {
             return _internal_transferStarGift(account: self.account, prepaid: prepaid, reference: reference, peerId: peerId)
         }
         
+        public func withdrawStarGift(reference: StarGiftReference, keepOnProfile: Bool, password: String?) -> Signal<Never, WithdrawStarGiftError> {
+            return _internal_withdrawStarGift(account: self.account, reference: reference, keepOnProfile: keepOnProfile, password: password)
+        }
+
+        public func depositStarGift(peerId: EnginePeer.Id, slug: String, hideSender: Bool) -> Signal<StarGiftDepositPayload, DepositStarGiftError> {
+            return _internal_depositStarGift(account: self.account, peerId: peerId, slug: slug, hideSender: hideSender)
+        }
+
+        public func displayStarGift(peerId: EnginePeer.Id?, slug: String) -> Signal<Never, DisplayStarGiftError> {
+            return _internal_displayStarGift(account: self.account, peerId: peerId, slug: slug)
+        }
+
         public func buyStarGift(slug: String, peerId: EnginePeer.Id, price: CurrencyAmount?, hideName: Bool = true, text: String? = nil, entities: [MessageTextEntity]? = nil) -> Signal<Never, BuyStarGiftError> {
             return _internal_buyStarGift(account: self.account, slug: slug, peerId: peerId, price: price, hideName: hideName, text: text, entities: entities)
         }
@@ -204,6 +228,34 @@ public extension TelegramEngine {
             return _internal_getUniqueStarGift(account: self.account, slug: slug)
         }
         
+        public func requestStarGiftOnchainSalePayload(slug: String, action: StarGiftOnchainSaleAction) -> Signal<StarGiftOnchainSalePayload, StarGiftOnchainSaleError> {
+            return _internal_requestStarGiftOnchainSalePayload(account: self.account, slug: slug, action: action)
+        }
+
+        public func sendStarGiftOnchainOffer(slug: String, amount: Int64, duration: Int32, randomId: Int64) -> Signal<StarGiftOnchainOfferTransaction, TonApiRequestError> {
+            return _internal_sendStarGiftOnchainOffer(account: self.account, slug: slug, amount: amount, duration: duration, randomId: randomId)
+        }
+
+        public func acceptStarGiftOnchainOffer(offerMessageId: Int32) -> Signal<StarGiftOnchainOfferTransaction, TonApiRequestError> {
+            return _internal_acceptStarGiftOnchainOffer(account: self.account, offerMessageId: offerMessageId)
+        }
+
+        public func declineStarGiftOnchainOffer(offerMessageId: Int32) -> Signal<Never, TonApiRequestError> {
+            return _internal_declineStarGiftOnchainOffer(account: self.account, offerMessageId: offerMessageId)
+        }
+
+        public func cancelStarGiftOnchainOffer(offerMessageId: Int32) -> Signal<StarGiftOnchainOfferTransaction, TonApiRequestError> {
+            return _internal_cancelStarGiftOnchainOffer(account: self.account, offerMessageId: offerMessageId)
+        }
+
+        public func markStarGiftOnchainOfferLocally(messageId: EngineMessage.Id, offerId: Int64? = nil, flags: StarGiftOnchainOffer.Flags) -> Signal<Never, NoError> {
+            return _internal_markStarGiftOnchainOfferLocally(account: self.account, messageId: messageId, offerId: offerId, flags: flags)
+        }
+
+        public func cachedUniqueStarGift(slug: String) -> Signal<StarGift.UniqueGift?, NoError> {
+            return _internal_cachedUniqueStarGift(account: self.account, slug: slug)
+        }
+        
         public func getUniqueStarGiftValueInfo(slug: String) -> Signal<StarGift.UniqueGift.ValueInfo?, NoError> {
             return _internal_getUniqueStarGiftValueInfo(account: self.account, slug: slug)
         }
@@ -212,7 +264,7 @@ public extension TelegramEngine {
             return _internal_checkStarGiftWithdrawalAvailability(account: self.account, reference: reference)
         }
         
-        public func requestStarGiftWithdrawalUrl(reference: StarGiftReference, password: String) -> Signal<String, RequestStarGiftWithdrawalError> {
+        public func requestStarGiftWithdrawalUrl(reference: StarGiftReference, password: String?) -> Signal<String, RequestStarGiftWithdrawalError> {
             return _internal_requestStarGiftWithdrawalUrl(account: account, reference: reference, password: password)
         }
         

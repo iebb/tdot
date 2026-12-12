@@ -11,7 +11,6 @@ swift_library(
     ],
     deps = [
         "//submodules/AsyncDisplayKit:AsyncDisplayKit",
-        "//submodules/LottieSettings:LottieSettings",
         "//submodules/TelegramCore:TelegramCore",
         "//submodules/Display:Display",
         "//submodules/SSignalKit/SSignalKit",
@@ -53,6 +52,8 @@ swift_library(
         "//Nagram/SessionBackupUI:NagramSessionBackupUI",
         "//Nagram/LoginUI:NagramLoginUI",
         "//Nagram/Strings:NagramStrings",
+        "//submodules/ComponentFlow",
+        "//submodules/TelegramUI/Components/AlertComponent",
     ],
     visibility = [
         "//visibility:public",

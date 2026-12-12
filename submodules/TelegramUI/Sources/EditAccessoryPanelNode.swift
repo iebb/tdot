@@ -1,8 +1,8 @@
 import Foundation
+import NagramSettingsSignal // MARK: NAGRAM
 import UIKit
 import AsyncDisplayKit
 import TelegramCore
-import Postbox
 import SwiftSignalKit
 import Display
 import TelegramPresentationData
@@ -21,7 +21,7 @@ import AccessoryPanelNode
 
 final class EditAccessoryPanelNode: AccessoryPanelNode {
     let dateTimeFormat: PresentationDateTimeFormat
-    let messageId: MessageId
+    let messageId: EngineMessage.Id
     
     let closeButton: HighlightableButtonNode
     let lineNode: ASImageNode
@@ -42,9 +42,10 @@ final class EditAccessoryPanelNode: AccessoryPanelNode {
     private let editingMessageDisposable = MetaDisposable()
     
     private var isPhoto = false
-    private var currentMessage: Message?
+    private var currentMessage: EngineMessage?
     private var currentEditMediaReference: AnyMediaReference?
     private var previousMediaReference: AnyMediaReference?
+    private var previousMediaSpoiler = false // MARK: NAGRAM
     
     override var interfaceInteraction: ChatPanelInterfaceInteraction? {
         didSet {
@@ -76,7 +77,7 @@ final class EditAccessoryPanelNode: AccessoryPanelNode {
     
     private var validLayout: (size: CGSize, inset: CGFloat, interfaceState: ChatPresentationInterfaceState)?
     
-    init(context: AccountContext, messageId: MessageId, theme: PresentationTheme, strings: PresentationStrings, nameDisplayOrder: PresentationPersonNameOrder, dateTimeFormat: PresentationDateTimeFormat, animationCache: AnimationCache?, animationRenderer: MultiAnimationRenderer?) {
+    init(context: AccountContext, messageId: EngineMessage.Id, theme: PresentationTheme, strings: PresentationStrings, nameDisplayOrder: PresentationPersonNameOrder, dateTimeFormat: PresentationDateTimeFormat, animationCache: AnimationCache?, animationRenderer: MultiAnimationRenderer?) {
         self.context = context
         self.messageId = messageId
         self.theme = theme
@@ -86,6 +87,7 @@ final class EditAccessoryPanelNode: AccessoryPanelNode {
         
         self.closeButton = HighlightableButtonNode()
         self.closeButton.accessibilityLabel = strings.VoiceOver_DiscardPreparedContent
+        self.closeButton.accessibilityTraits = [.button]
         self.closeButton.setImage(PresentationResourcesChat.chatInputPanelCloseIconImage(theme), for: [])
         self.closeButton.hitTestSlop = UIEdgeInsets(top: -8.0, left: -8.0, bottom: -8.0, right: -8.0)
         self.closeButton.displaysAsynchronously = false
@@ -160,9 +162,9 @@ final class EditAccessoryPanelNode: AccessoryPanelNode {
         self.addSubnode(self.statusNode)
         self.addSubnode(self.tapNode)
         self.addSubnode(self.actionArea)
-        self.messageDisposable.set((context.account.postbox.messageAtId(messageId)
-        |> deliverOnMainQueue).startStrict(next: { [weak self] message in
-            self?.updateMessage(message)
+        self.messageDisposable.set((combineLatest(context.account.postbox.messageAtId(messageId), nagramAutoShowMaskedContentSignal()) // MARK: NAGRAM
+        |> deliverOnMainQueue).startStrict(next: { [weak self] message, _ in
+            self?.updateMessage(message.flatMap(EngineMessage.init))
         }))
     }
     
@@ -177,8 +179,9 @@ final class EditAccessoryPanelNode: AccessoryPanelNode {
         self.tapNode.view.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(self.contentTap(_:))))
     }
     
-    private func updateMessage(_ message: Message?) {
+    private func updateMessage(_ message: EngineMessage?) {
         self.currentMessage = message
+        let message = message?._asMessage()
         
         var text = ""
         if let message = message {
@@ -233,7 +236,9 @@ final class EditAccessoryPanelNode: AccessoryPanelNode {
         }
         self.previousMediaReference = updatedMediaReference
         
-        let hasSpoiler = message?.attributes.contains(where: { $0 is MediaSpoilerMessageAttribute }) ?? false
+        let hasSpoiler = message.map { self.context.shouldConcealMediaSpoiler(EngineMessage($0)) } ?? false // MARK: NAGRAM
+        mediaUpdated = mediaUpdated || hasSpoiler != self.previousMediaSpoiler
+        self.previousMediaSpoiler = hasSpoiler
         
         var isPhoto = false
         var updateImageSignal: Signal<(TransformImageArguments) -> DrawingContext?, NoError>?
@@ -314,7 +319,7 @@ final class EditAccessoryPanelNode: AccessoryPanelNode {
             messageText = NSAttributedString(string: text, font: Font.regular(15.0), textColor: isMedia ? self.theme.chat.inputPanel.secondaryTextColor : self.theme.chat.inputPanel.primaryTextColor)
         }
         
-        self.textNode.attributedText = messageText
+        self.textNode.attributedText = nagramRevealingSpoilers(messageText) // MARK: NAGRAM
         
         let headerString: String = titleString
         self.actionArea.accessibilityLabel = "\(headerString).\n\(text)"

@@ -921,6 +921,7 @@ private final class ChatSendStarsScreenComponent: Component {
         private let backgroundHandleView: UIImageView
         private let leftButton = ComponentView<Empty>()
         private let peerSelectorButton = ComponentView<Empty>()
+        private var peerSelectorButtonIslandLayout: (frame: CGRect, inset: CGFloat, islandHeight: CGFloat)?
         private let closeButton = ComponentView<Empty>()
         
         private let title = ComponentView<Empty>()
@@ -958,6 +959,8 @@ private final class ChatSendStarsScreenComponent: Component {
         private var isUpdating: Bool = false
         private var environment: ViewControllerComponentContainer.Environment?
         private var itemLayout: ItemLayout?
+        /// The container's bottom corners where the screen's differ (iPhone Duo's cover screen); nil elsewhere.
+        private var containerBottomCornerRadii: CornerRadii?
         
         private var topOffsetDistance: CGFloat?
         
@@ -1138,6 +1141,11 @@ private final class ChatSendStarsScreenComponent: Component {
             transition.setTransform(layer: self.backgroundLayer, transform: CATransform3DMakeTranslation(0.0, topOffset + itemLayout.containerInset, 0.0))
             
             transition.setPosition(view: self.navigationBarContainer, position: CGPoint(x: 0.0, y: topOffset + itemLayout.containerInset))
+            if let peerSelectorButtonView = self.peerSelectorButton.view, let islandLayout = self.peerSelectorButtonIslandLayout {
+                // Slides clear of the status island as the sheet's top rises beside it (iPhone Duo, unfolded portrait).
+                let shift = statusIslandTrailingShift(rowMinY: topOffset + itemLayout.containerInset + islandLayout.frame.minY, rowHeight: islandLayout.frame.height, islandHeight: islandLayout.islandHeight, inset: islandLayout.inset)
+                transition.setPosition(view: peerSelectorButtonView, position: CGPoint(x: islandLayout.frame.midX - shift, y: islandLayout.frame.midY))
+            }
             
             var topOffsetFraction = self.scrollView.bounds.minY / 100.0
             topOffsetFraction = max(0.0, min(1.0, topOffsetFraction))
@@ -1157,7 +1165,9 @@ private final class ChatSendStarsScreenComponent: Component {
             containerTransform = CATransform3DScale(containerTransform, scale, scale, scale)
             #endif
             transition.setTransform(view: self.containerView, transform: containerTransform)
-            transition.setCornerRadius(layer: self.containerView.layer, cornerRadius: scaledCornerRadius)
+            if !self.containerView.layer.applyCornerRadiiIfNeeded(self.containerBottomCornerRadii) {
+                transition.setCornerRadius(layer: self.containerView.layer, cornerRadius: scaledCornerRadius)
+            }
         }
         
         func animateIn() {
@@ -1290,11 +1300,14 @@ private final class ChatSendStarsScreenComponent: Component {
             
             for peer in peers {
                 let peerLabel: String
-                if peer.id == component.context.account.peerId {
+                switch chatSendStarsSendAsPeerKind(peer, accountPeerId: component.context.account.peerId) {
+                case .personal:
                     peerLabel = environment.strings.AffiliateProgram_PeerTypeSelf
-                } else if case .channel = peer {
+                case .channel:
                     peerLabel = environment.strings.Channel_Status
-                } else {
+                case .group:
+                    peerLabel = environment.strings.Group_Status
+                case .bot:
                     peerLabel = environment.strings.Bot_GenericBotStatus
                 }
                 let isSelected = peer.id == self.currentMyPeer?.id
@@ -1393,11 +1406,16 @@ private final class ChatSendStarsScreenComponent: Component {
             
             let resetScrolling = self.scrollView.bounds.width != availableSize.width
             
+            // Narrowed by the side safe insets only where there is one on each side. Beside iPhone Duo's side strip
+            // (one side only) the screen-centered sheet keeps its width: in landscape it already sits clear of the
+            // strip, and in folded portrait it spans the strip as a bottom panel. Subtracting the left inset twice
+            // made it 168pt narrower in landscape-right than in landscape-left.
+            let fillingSideInset: CGFloat = environment.safeInsets.left == environment.safeInsets.right ? environment.safeInsets.left : 0.0
             let fillingSize: CGFloat
             if case .regular = environment.metrics.widthClass {
-                fillingSize = min(availableSize.width, 414.0) - environment.safeInsets.left * 2.0
+                fillingSize = min(availableSize.width, 414.0) - fillingSideInset * 2.0
             } else {
-                fillingSize = min(availableSize.width, 428.0) - environment.safeInsets.left * 2.0
+                fillingSize = min(availableSize.width, 428.0) - fillingSideInset * 2.0
             }
             let sideInset: CGFloat = floor((availableSize.width - fillingSize) * 0.5) + 16.0
             
@@ -1642,8 +1660,8 @@ private final class ChatSendStarsScreenComponent: Component {
             case let .react(reactData):
                 let topOthersCount: Int? = reactData.topPeers.filter({ !$0.isMy }).max(by: { $0.count < $1.count })?.count
                 if let topOthersCount {
-                    if let myTopPeer = reactData.myTopPeer {
-                        topCount = max(0, topOthersCount - myTopPeer.count + 1)
+                    if let currentSentAmount = reactData.currentSentAmount {
+                        topCount = max(0, topOthersCount - currentSentAmount + 1)
                     } else {
                         topCount = topOthersCount
                     }
@@ -1811,6 +1829,7 @@ private final class ChatSendStarsScreenComponent: Component {
                 contentHeight += 64.0
             }
             
+            self.peerSelectorButtonIslandLayout = nil
             switch component.initialData.subjectInitialData {
             case let .react(reactData):
                 var sendAsPeers: [EnginePeer] = [reactData.myPeer]
@@ -1835,7 +1854,16 @@ private final class ChatSendStarsScreenComponent: Component {
                     environment: {},
                     containerSize: CGSize(width: 120.0, height: 100.0)
                 )
-                let peerSelectorButtonFrame = CGRect(origin: CGPoint(x: availableSize.width - sideInset - peerSelectorButtonSize.width, y: floor((78.0 - peerSelectorButtonSize.height) * 0.5)), size: peerSelectorButtonSize)
+                // Clear of the side strip's status corner when the sheet spans it (iPhone Duo, folded portrait); on the
+                // unfolded screen in portrait `updateScrolling` moves it clear of the status island while the sheet's top
+                // is beside it.
+                let sheetMinX = floor((availableSize.width - fillingSize) * 0.5)
+                let peerSelectorStripInset = max(0.0, environment.safeInsets.right - sheetMinX)
+                let peerSelectorButtonFrame = CGRect(origin: CGPoint(x: availableSize.width - sideInset - peerSelectorStripInset - peerSelectorButtonSize.width, y: floor((78.0 - peerSelectorButtonSize.height) * 0.5)), size: peerSelectorButtonSize)
+                if environment.navigationBarTrailingButtonsInset > 0.0, let island = environment.reservedCorners.topRight {
+                    let islandInset = max(0.0, environment.safeInsets.right + environment.navigationBarTrailingButtonsInset - sheetMinX) - peerSelectorStripInset
+                    self.peerSelectorButtonIslandLayout = (peerSelectorButtonFrame, islandInset, island.height)
+                }
                 if let peerSelectorButtonView = self.peerSelectorButton.view {
                     if peerSelectorButtonView.superview == nil {
                         self.navigationBarContainer.addSubview(peerSelectorButtonView)
@@ -2190,20 +2218,15 @@ private final class ChatSendStarsScreenComponent: Component {
                         contentHeight += 60.0
                     }
                     
-                    mappedTopPeers = reactData.topPeers
-                    if let index = mappedTopPeers.firstIndex(where: { $0.isMy }) {
-                        mappedTopPeers.remove(at: index)
-                    }
-                    
-                    var myCount = 0
-                    if let myTopPeer = reactData.myTopPeer {
-                        myCount += myTopPeer.count
-                    }
+                    // The amount already sent counts even when the peer the account reacted as is unknown (no
+                    // `myTopPeer`, even after the refetch): the row is then drawn as the default privacy says.
+                    var myCount = reactData.currentSentAmount ?? 0
                     var myCountAddition = 0
                     if self.didChangeAmount {
                         myCountAddition = Int(self.amount.realValue)
                     }
                     myCount += myCountAddition
+                    var myMappedTopPeer: ChatSendStarsScreen.TopPeer?
                     if myCount != 0 {
                         var topPeer: EnginePeer?
                         switch self.privacyPeer {
@@ -2215,17 +2238,14 @@ private final class ChatSendStarsScreenComponent: Component {
                             topPeer = peer
                         }
                         
-                        mappedTopPeers.append(ChatSendStarsScreen.TopPeer(
+                        myMappedTopPeer = ChatSendStarsScreen.TopPeer(
                             randomIndex: -1,
                             peer: topPeer,
                             isMy: true,
                             count: myCount
-                        ))
+                        )
                     }
-                    mappedTopPeers.sort(by: { $0.count > $1.count })
-                    if mappedTopPeers.count > 3 {
-                        mappedTopPeers = Array(mappedTopPeers.prefix(3))
-                    }
+                    mappedTopPeers = chatSendStarsLeaderboard(reactData.topPeers, my: myMappedTopPeer, isMy: \.isMy, count: \.count, limit: 3)
                     
                     var animateItems = false
                     var itemPositionTransition = transition
@@ -2290,23 +2310,37 @@ private final class ChatSendStarsScreenComponent: Component {
                                     let context = component.context
                                     
                                     if case .user = peer {
-                                        if let peerInfoController = context.sharedContext.makePeerInfoController(
-                                            context: context,
-                                            updatedPresentationData: nil,
-                                            peer: peer,
-                                            mode: .generic,
-                                            avatarInitiallyExpanded: false,
-                                            fromChat: false,
-                                            requestsContext: nil
-                                        ) {
+                                        // The profile goes under the sheet once it is built: the sheet's place in the stack is
+                                        // read again then, and nothing happens if the sheet has gone.
+                                        Task { @MainActor [weak controller, weak navigationController] in
+                                            guard let peerInfoController = await context.sharedContext.makePeerInfoController(
+                                                context: context,
+                                                updatedPresentationData: nil,
+                                                peer: peer,
+                                                mode: .generic,
+                                                avatarInitiallyExpanded: false,
+                                                fromChat: false,
+                                                requestsContext: nil
+                                            ) else {
+                                                return
+                                            }
+                                            guard let controller, let navigationController else {
+                                                return
+                                            }
+                                            var viewControllers = navigationController.viewControllers
+                                            guard let index = viewControllers.firstIndex(where: { $0 === controller }) else {
+                                                return
+                                            }
                                             viewControllers.insert(peerInfoController, at: index)
+                                            navigationController.setViewControllers(viewControllers, animated: true)
+                                            controller.dismiss()
                                         }
                                     } else {
                                         let chatController = context.sharedContext.makeChatController(context: context, chatLocation: .peer(id: peer.id), subject: nil, botStart: nil, mode: .standard(.default), params: nil)
                                         viewControllers.insert(chatController, at: index)
+                                        navigationController.setViewControllers(viewControllers, animated: true)
+                                        controller.dismiss()
                                     }
-                                    navigationController.setViewControllers(viewControllers, animated: true)
-                                    controller.dismiss()
                                 },
                                 isEnabled: topPeer.peer != nil && topPeer.peer?.id != component.context.account.peerId,
                                 animateAlpha: false
@@ -2519,6 +2553,11 @@ private final class ChatSendStarsScreenComponent: Component {
             }
             
             let buttonInsets = ContainerViewLayout.concentricInsets(bottomInset: environment.safeInsets.bottom, innerDiameter: 54.0, sideInset: 32.0)
+            // The button and the footnote below it keep to the sheet. Across the full width they spread over the whole
+            // screen wherever the sheet is narrower than it (iPad, landscape) and, on iPhone Duo, ran under the side
+            // strip and the corner block at its end. Where the sheet fills the screen (portrait, Duo folded portrait)
+            // this is the full width.
+            let bottomPanelBand: (minX: CGFloat, width: CGFloat) = (floor((availableSize.width - fillingSize) * 0.5), fillingSize)
             
             let actionButtonSize = actionButton.update(
                 transition: transition,
@@ -2629,7 +2668,7 @@ private final class ChatSendStarsScreenComponent: Component {
                     }
                 )),
                 environment: {},
-                containerSize: CGSize(width: availableSize.width - buttonInsets.left - buttonInsets.right, height: 54.0)
+                containerSize: CGSize(width: bottomPanelBand.width - buttonInsets.left - buttonInsets.right, height: 54.0)
             )
             
             var buttonDescriptionTextSize: CGSize?
@@ -2663,13 +2702,13 @@ private final class ChatSendStarsScreenComponent: Component {
                         }
                     )),
                     environment: {},
-                    containerSize: CGSize(width: availableSize.width - sideInset, height: 1000.0)
+                    containerSize: CGSize(width: bottomPanelBand.width - (sideInset - bottomPanelBand.minX), height: 1000.0)
                 )
             }
             let buttonDescriptionSpacing: CGFloat = 14.0
             
             var bottomPanelHeight = 13.0 + buttonInsets.bottom + actionButtonSize.height
-            var actionButtonFrame = CGRect(origin: CGPoint(x: buttonInsets.left, y: availableSize.height - buttonInsets.bottom - actionButtonSize.height), size: actionButtonSize)
+            var actionButtonFrame = CGRect(origin: CGPoint(x: bottomPanelBand.minX + buttonInsets.left, y: availableSize.height - buttonInsets.bottom - actionButtonSize.height), size: actionButtonSize)
             if let buttonDescriptionTextSize {
                 bottomPanelHeight += buttonDescriptionSpacing + buttonDescriptionTextSize.height
                 actionButtonFrame.origin.y -= (buttonDescriptionSpacing + buttonDescriptionTextSize.height)
@@ -2704,6 +2743,11 @@ private final class ChatSendStarsScreenComponent: Component {
             
             self.scrollContentClippingView.layer.cornerRadius = 10.0
             
+            // iPhone Duo's cover screen: the container's bottom corners, which reach the screen's, follow each screen
+            // corner (8pt on the hinge side, 59pt outside) instead of one radius. Nil where the corners are uniform.
+            self.containerBottomCornerRadii = environment.screenCornerRadii.sheetBottomCornerRadii(inset: 0.0).map { CornerRadii(topLeft: 0.0, topRight: 0.0, bottomLeft: $0.left, bottomRight: $0.right) }
+            // The scroll content's clip keeps its bottom corners within the container's.
+            let _ = self.scrollContentClippingView.layer.applyCornerRadiiIfNeeded(self.containerBottomCornerRadii.map { CornerRadii(topLeft: 10.0, topRight: 10.0, bottomLeft: min(10.0, $0.bottomLeft), bottomRight: min(10.0, $0.bottomRight)) })
             self.itemLayout = ItemLayout(containerSize: availableSize, containerInset: containerInset, containerCornerRadius: environment.deviceMetrics.screenCornerRadius, bottomInset: environment.safeInsets.bottom, topInset: topInset)
             
             transition.setFrame(view: self.scrollContentView, frame: CGRect(origin: CGPoint(x: 0.0, y: topInset + containerInset), size: CGSize(width: availableSize.width, height: contentHeight)))
@@ -2937,18 +2981,40 @@ public class ChatSendStarsScreen: ViewControllerComponentContainer {
             balance = .single(nil)
         }
         
-        var currentSentAmount: Int?
-        var myTopPeer: ReactionsMessageAttribute.TopPeer?
-        if let myPeer = topPeers.first(where: { $0.isMy }) {
-            myTopPeer = myPeer
-            currentSentAmount = Int(myPeer.count)
+        typealias ResolvedTopPeers = (topPeers: [ReactionsMessageAttribute.TopPeer], peers: [EnginePeer.Id: EnginePeer?])
+        let resolveTopPeers: ([ReactionsMessageAttribute.TopPeer]) -> Signal<ResolvedTopPeers, NoError> = { topPeers in
+            return context.engine.data.get(EngineDataMap(topPeers.compactMap(\.peerId).map(TelegramEngine.EngineData.Item.Peer.Peer.init(id:))))
+            |> map { peers -> ResolvedTopPeers in
+                return (topPeers, peers)
+            }
         }
-        
-        let allPeerIds = topPeers.compactMap(\.peerId)
-        
-        var topPeers = topPeers.sorted(by: { $0.count > $1.count })
-        if topPeers.count > 3 {
-            topPeers = Array(topPeers.prefix(3))
+        // A sender to name whose peer is not stored would have no name or avatar: refetch the message's reactions, which
+        // stores the senders' users and chats, and read them again, rather than lose the sender from the leaderboard.
+        // The sheet opens after the refetch, so the wait is bounded: past it the sheet opens with what is stored.
+        let resolvedTopPeers: Signal<ResolvedTopPeers, NoError> = resolveTopPeers(topPeers)
+        |> mapToSignal { resolved -> Signal<ResolvedTopPeers, NoError> in
+            guard case let .message(messageId) = reactSubject, !chatSendStarsMissingTopPeerIds(resolved.topPeers, peer: { resolved.peers[$0] ?? nil }).isEmpty else {
+                return .single(resolved)
+            }
+            // Started on its own, so that a refetch outlasting the wait still stores the senders for the next open.
+            let refetched = ValuePromise<Bool>(false, ignoreRepeated: true)
+            let _ = context.engine.messages.refreshMessageReactions(id: messageId).startStandalone(completed: {
+                refetched.set(true)
+            })
+            return refetched.get()
+            |> filter { $0 }
+            |> take(1)
+            |> ignoreValues
+            |> timeout(1.5, queue: Queue.concurrentDefaultQueue(), alternate: .complete())
+            |> mapToSignal { _ -> Signal<ResolvedTopPeers, NoError> in
+                // Never called: only the wait's completion counts.
+            }
+            |> then(
+                context.engine.data.get(TelegramEngine.EngineData.Item.Messages.Message(id: messageId))
+                |> mapToSignal { message -> Signal<ResolvedTopPeers, NoError> in
+                    return resolveTopPeers(message.flatMap { mergedMessageReactions(attributes: $0.attributes, isTags: false)?.topPeers } ?? resolved.topPeers)
+                }
+            )
         }
         
         let channelsForPublicReaction: Signal<[EnginePeer], NoError>
@@ -2995,19 +3061,22 @@ public class ChatSendStarsScreen: ViewControllerComponentContainer {
         return combineLatest(
             context.engine.data.get(
                 TelegramEngine.EngineData.Item.Peer.Peer(id: peerId),
-                TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId),
-                EngineDataMap(allPeerIds.map(TelegramEngine.EngineData.Item.Peer.Peer.init(id:)))
+                TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId)
             ),
+            resolvedTopPeers,
             balance,
             channelsForPublicReaction,
             defaultPrivacyPeer
         )
-        |> map { peerAndTopPeerMap, balance, channelsForPublicReaction, defaultPrivacyPeer -> InitialData? in
-            let (peer, myPeerValue, topPeerMap) = peerAndTopPeerMap
+        |> map { peerAndMyPeer, resolvedTopPeers, balance, channelsForPublicReaction, defaultPrivacyPeer -> InitialData? in
+            let (peer, myPeerValue) = peerAndMyPeer
+            let (topPeers, topPeerMap) = resolvedTopPeers
             let myPeer = myPeer ?? myPeerValue
             guard let peer, let myPeer else {
                 return nil
             }
+            
+            let currentSentAmount = topPeers.first(where: { $0.isMy }).flatMap { Int($0.count) }
             
             var nextRandomIndex = 0
             return InitialData(
@@ -3018,52 +3087,22 @@ public class ChatSendStarsScreen: ViewControllerComponentContainer {
                     channelsForPublicReaction: channelsForPublicReaction,
                     reactSubject: reactSubject,
                     currentSentAmount: currentSentAmount,
-                    topPeers: topPeers.compactMap { topPeer -> ChatSendStarsScreen.TopPeer? in
-                        guard let topPeerId = topPeer.peerId else {
-                            let randomIndex = nextRandomIndex
-                            nextRandomIndex += 1
-                            return ChatSendStarsScreen.TopPeer(
-                                randomIndex: randomIndex,
-                                peer: nil,
-                                isMy: topPeer.isMy,
-                                count: Int(topPeer.count)
-                            )
-                        }
-                        guard let topPeerValue = topPeerMap[topPeerId] else {
-                            return nil
-                        }
-                        guard let topPeerValue else {
-                            return nil
-                        }
+                    topPeers: chatSendStarsShownTopPeers(topPeers, peer: { topPeerMap[$0] ?? nil }).map { topPeer -> ChatSendStarsScreen.TopPeer in
                         let randomIndex = nextRandomIndex
                         nextRandomIndex += 1
                         return ChatSendStarsScreen.TopPeer(
                             randomIndex: randomIndex,
-                            peer: topPeer.isAnonymous ? nil : topPeerValue,
+                            peer: topPeer.peer,
                             isMy: topPeer.isMy,
-                            count: Int(topPeer.count)
+                            count: topPeer.count
                         )
                     },
-                    myTopPeer: myTopPeer.flatMap { topPeer -> ChatSendStarsScreen.TopPeer? in
-                        guard let topPeerId = topPeer.peerId else {
-                            return ChatSendStarsScreen.TopPeer(
-                                randomIndex: -1,
-                                peer: nil,
-                                isMy: topPeer.isMy,
-                                count: Int(topPeer.count)
-                            )
-                        }
-                        guard let topPeerValue = topPeerMap[topPeerId] else {
-                            return nil
-                        }
-                        guard let topPeerValue else {
-                            return nil
-                        }
+                    myTopPeer: chatSendStarsMyTopPeer(topPeers, peer: { topPeerMap[$0] ?? nil }).flatMap { topPeer -> ChatSendStarsScreen.TopPeer? in
                         return ChatSendStarsScreen.TopPeer(
                             randomIndex: -1,
-                            peer: topPeer.isAnonymous ? nil : topPeerValue,
+                            peer: topPeer.peer,
                             isMy: topPeer.isMy,
-                            count: Int(topPeer.count)
+                            count: topPeer.count
                         )
                     },
                     minAmount: minAmount,
@@ -3558,7 +3597,7 @@ final class HeaderContextReferenceContentSource: ContextReferenceContentSource {
     }
 
     func transitionInfo() -> ContextControllerReferenceViewInfo? {
-        return ContextControllerReferenceViewInfo(referenceView: self.sourceView, contentAreaInScreenSpace: UIScreen.main.bounds, actionsPosition: self.actionsOnTop ? .top : .bottom)
+        return ContextControllerReferenceViewInfo(referenceView: self.sourceView, contentAreaInScreenSpace: mainWindowScreenBounds, actionsPosition: self.actionsOnTop ? .top : .bottom)
     }
 }
 

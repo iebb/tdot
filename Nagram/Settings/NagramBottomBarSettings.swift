@@ -4,12 +4,13 @@ public enum NagramBottomBarItemId: String, CaseIterable, Hashable {
     case contacts
     case calls
     case chats
+    case news
     case settings
     case search
 
     public var isNavigationItem: Bool {
         switch self {
-        case .contacts, .calls, .chats, .settings:
+        case .contacts, .calls, .chats, .news, .settings:
             return true
         case .search:
             return false
@@ -51,7 +52,7 @@ public enum NagramBottomBarSearchMode: String {
 }
 
 public struct NagramBottomBarSettings: Equatable {
-    public static let defaultBottomItems: [NagramBottomBarItemId] = [.contacts, .calls, .chats, .settings]
+    public static let defaultBottomItems: [NagramBottomBarItemId] = [.contacts, .calls, .chats, .news, .settings]
     public static let minimumVisibleNonSearchBottomItems = 2
 
     public var isBottomBarVisible: Bool
@@ -70,12 +71,15 @@ public struct NagramBottomBarSettings: Equatable {
         isBottomBarVisible: Bool = true,
         bottomItems: [NagramBottomBarItemId] = NagramBottomBarSettings.defaultBottomItems,
         externalItem: NagramBottomBarItemId? = .search,
-        hiddenItems: Set<NagramBottomBarItemId> = [],
+        // Telegram 13.2 moved Contacts out of the tab bar into Settings: the tab can still be added, but starts hidden.
+        hiddenItems: Set<NagramBottomBarItemId> = [.contacts],
         topSearchVisible: Bool = true,
         showLabels: Bool = true,
-        widthMode: NagramBottomBarWidthMode = .full,
-        slotMode: NagramBottomBarSlotMode = .visibleOnly,
-        buttonWidthFillRatio: Int32 = 100,
+        // Telegram's own bar hugs its buttons and is centred, so the default is the compact end of the width
+        // slider (issue #76); "full" spreads the buttons across the screen.
+        widthMode: NagramBottomBarWidthMode = .adaptive,
+        slotMode: NagramBottomBarSlotMode = .preserveHidden,
+        buttonWidthFillRatio: Int32 = 0,
         alignment: NagramBottomBarAlignment = .leftCenter,
         searchMode: NagramBottomBarSearchMode = .button
     ) {
@@ -100,7 +104,22 @@ public struct NagramBottomBarSettings: Equatable {
         return self.activeBottomItems
     }
 
+    /// Keep a way back to Chats when News is the account's only available navigation item.
+    public func visibleBottomItems(newsTabAvailable: Bool, callsTabAvailable: Bool = true) -> [NagramBottomBarItemId] {
+        func available(_ item: NagramBottomBarItemId) -> Bool {
+            return (item != .news || newsTabAvailable) && (item != .calls || callsTabAvailable)
+        }
+        let bottom = self.visibleBottomItems.filter(available)
+        if newsTabAvailable && self.visibleNavigationItems.filter(available) == [.news] {
+            return [.chats] + bottom
+        }
+        return bottom
+    }
+
     public var visibleNavigationItems: [NagramBottomBarItemId] {
+        guard self.isBottomBarVisible else {
+            return []
+        }
         var result = self.visibleBottomItems.filter(\.isNavigationItem)
         if let externalItem = self.externalItem, externalItem.isNavigationItem, !self.hiddenItems.contains(externalItem) {
             result.append(externalItem)
@@ -111,6 +130,10 @@ public struct NagramBottomBarSettings: Equatable {
     /// The bar is reduced to the standalone search button: no bottom items and no search bar.
     public var showsOnlySearchButton: Bool {
         return self.isBottomBarVisible && self.activeBottomItems.isEmpty && self.externalItem == .search && self.searchMode == .button
+    }
+
+    public func effectiveSearchMode(hasVisibleBottomItems: Bool) -> NagramBottomBarSearchMode {
+        return self.searchMode == .bar && hasVisibleBottomItems ? .button : self.searchMode
     }
 
     public func isVisible(_ item: NagramBottomBarItemId) -> Bool {
@@ -156,23 +179,19 @@ public struct NagramBottomBarSettings: Equatable {
             return
         }
         if self.hiddenItems.contains(item) {
-            self.hiddenItems.remove(item)
-            if self.externalItem != item && !self.bottomItems.contains(item) {
-                self.bottomItems.append(item)
-            }
+            self.show(item)
         } else {
             self.hide(item)
-            return
         }
-        self.normalize()
     }
 
-    public mutating func hide(_ item: NagramBottomBarItemId) {
-        guard self.canHide(item) else {
+    public mutating func hide(_ item: NagramBottomBarItemId, newsTabAvailable: Bool = true) {
+        guard self.canHide(item), item != .news || newsTabAvailable else {
             return
         }
-        if self.activeBottomItems.contains(item) && self.activeBottomItems.count <= Self.minimumVisibleNonSearchBottomItems {
-            let activeItems = Set(self.activeBottomItems)
+        let availableItems = self.activeBottomItems.filter { $0 != .news || newsTabAvailable }
+        if availableItems.contains(item) && availableItems.count <= Self.minimumVisibleNonSearchBottomItems {
+            let activeItems = Set(availableItems)
             self.hiddenItems.formUnion(activeItems)
             self.bottomItems.removeAll(where: { activeItems.contains($0) })
             self.normalize()
@@ -204,7 +223,7 @@ public struct NagramBottomBarSettings: Equatable {
         if self.externalItem != item && !self.bottomItems.contains(item) {
             self.bottomItems.append(item)
         }
-        self.normalize()
+        self.normalize(showingNews: item == .news)
     }
 
     public mutating func setVisible(_ item: NagramBottomBarItemId, visible: Bool) {
@@ -234,6 +253,10 @@ public struct NagramBottomBarSettings: Equatable {
             self.normalize()
             return
         }
+        // The search button and an external navigation item occupy the same slot.
+        if self.isVisible(.search) {
+            self.setSearchMode(.hidden)
+        }
         self.hiddenItems.remove(item)
         let replacementIndex = self.bottomItems.firstIndex(of: item) ?? self.bottomItems.count
         self.bottomItems.removeAll(where: { $0 == item })
@@ -261,7 +284,7 @@ public struct NagramBottomBarSettings: Equatable {
         self.bottomItems.removeAll(where: { $0 == item })
         let index = max(0, min(targetIndex, self.bottomItems.count))
         self.bottomItems.insert(item, at: index)
-        self.normalize()
+        self.normalize(showingNews: item == .news)
     }
 
     public mutating func setSearchMode(_ mode: NagramBottomBarSearchMode) {
@@ -278,7 +301,7 @@ public struct NagramBottomBarSettings: Equatable {
         self = NagramBottomBarSettings()
     }
 
-    private mutating func normalize() {
+    private mutating func normalize(showingNews: Bool = false) {
         self.bottomItems.removeAll(where: { $0 == .search })
 
         if self.searchMode == .hidden || self.hiddenItems.contains(.search) {
@@ -324,13 +347,16 @@ public struct NagramBottomBarSettings: Equatable {
             self.bottomItems.append(item)
             seen.insert(item)
         }
-        if !self.activeBottomItems.isEmpty && !self.activeBottomItems.contains(.chats) {
+        // Hiding the last two available items on an account without News can leave only
+        // the saved News preference. Keep it for eligible accounts when reloading.
+        let needsNavigationGroup = showingNews || self.activeBottomItems.contains { $0 != .news }
+        if needsNavigationGroup && !self.activeBottomItems.contains(.chats) {
             self.hiddenItems.remove(.chats)
             if !self.bottomItems.contains(.chats) {
                 self.bottomItems.append(.chats)
             }
         }
-        if self.activeBottomItems.count == 1, let restoredItem = Self.defaultBottomItems.first(where: { self.hiddenItems.contains($0) }) {
+        if needsNavigationGroup && self.activeBottomItems.count == 1, let restoredItem = Self.defaultBottomItems.first(where: { self.hiddenItems.contains($0) }) {
             self.hiddenItems.remove(restoredItem)
             if !self.bottomItems.contains(restoredItem) {
                 self.bottomItems.append(restoredItem)
@@ -362,23 +388,57 @@ public extension NagramBottomBarSettings {
         static let searchMode = "nagram.bottomBarLayout.searchMode"
     }
 
+    private static let currentVersion = 3
+
     static func load(from defaults: UserDefaults = NagramDemoMode.userDefaults) -> NagramBottomBarSettings {
-        if defaults.object(forKey: Keys.marker) == nil {
+        guard let version = (defaults.object(forKey: Keys.marker) as? NSNumber)?.intValue else {
+            // A layout may arrive from iCloud before its version. Leave the incoming keys intact.
+            if [Keys.bottomItems, Keys.hiddenItems, Keys.externalItem].contains(where: { defaults.object(forKey: $0) != nil }) {
+                return self.storedSettings(from: defaults)
+            }
             let migratedSettings = self.legacySettings(from: defaults)
             migratedSettings.save(to: defaults)
             return migratedSettings
         }
+        var settings = self.storedSettings(from: defaults)
+        if version < Self.currentVersion {
+            // Version 1 wrote this full-width default on every launch. Version 2 users could choose it explicitly.
+            if version < 2 && settings.widthMode == .full && settings.slotMode == .visibleOnly && settings.buttonWidthFillRatio >= 100 && settings.alignment == .leftCenter {
+                let compact = NagramBottomBarSettings()
+                settings.widthMode = compact.widthMode
+                settings.slotMode = compact.slotMode
+                settings.buttonWidthFillRatio = compact.buttonWidthFillRatio
+                settings.alignment = compact.alignment
+            }
+            settings.save(to: defaults)
+        }
+        return settings
+    }
 
-        let bottomItems = Self.itemIds(forKey: Keys.bottomItems, defaults: defaults)
-        let hiddenItems = Set(Self.itemIds(forKey: Keys.hiddenItems, defaults: defaults))
+    private static func storedSettings(from defaults: UserDefaults) -> NagramBottomBarSettings {
+        var bottomItems = Self.itemIds(forKey: Keys.bottomItems, defaults: defaults)
+        var hiddenItems = Set(Self.itemIds(forKey: Keys.hiddenItems, defaults: defaults))
         let externalItem = defaults.string(forKey: Keys.externalItem).flatMap(NagramBottomBarItemId.init(rawValue:))
         let widthMode = defaults.string(forKey: Keys.widthMode).flatMap(NagramBottomBarWidthMode.init(rawValue:)) ?? .full
         let buttonWidthFillRatio = (defaults.object(forKey: Keys.buttonWidthFillRatio) as? NSNumber)?.int32Value ?? (widthMode == .full ? 100 : 0)
         let searchMode = defaults.string(forKey: Keys.searchMode).flatMap(NagramBottomBarSearchMode.init(rawValue:)) ?? .button
+        let isBottomBarVisible = defaults.object(forKey: Keys.isBottomBarVisible) as? Bool ?? true
+
+        // iCloud syncs the version and layout keys independently. Older clients can also
+        // write their layout back without News, even when the version key is already 3.
+        if !bottomItems.contains(.news) && !hiddenItems.contains(.news) && externalItem != .news {
+            let oldOrder = bottomItems.filter { !hiddenItems.contains($0) }
+            if isBottomBarVisible, hiddenItems == [.contacts], externalItem == .search, searchMode == .button,
+               oldOrder == [.calls, .chats, .settings], let index = bottomItems.firstIndex(of: .chats) {
+                bottomItems.insert(.news, at: index + 1)
+            } else {
+                hiddenItems.insert(.news)
+            }
+        }
 
         return NagramBottomBarSettings(
-            isBottomBarVisible: defaults.object(forKey: Keys.isBottomBarVisible) as? Bool ?? true,
-            bottomItems: bottomItems.isEmpty ? Self.defaultBottomItems : bottomItems,
+            isBottomBarVisible: isBottomBarVisible,
+            bottomItems: bottomItems,
             externalItem: externalItem,
             hiddenItems: hiddenItems,
             topSearchVisible: defaults.object(forKey: Keys.topSearchVisible) as? Bool ?? true,
@@ -395,7 +455,7 @@ public extension NagramBottomBarSettings {
         var settings = self
         settings.normalize()
 
-        NagramSettingsCloudSync.shared.set(1, forKey: Keys.marker, defaults: defaults)
+        NagramSettingsCloudSync.shared.set(Self.currentVersion, forKey: Keys.marker, defaults: defaults)
         NagramSettingsCloudSync.shared.set(settings.isBottomBarVisible, forKey: Keys.isBottomBarVisible, defaults: defaults)
         NagramSettingsCloudSync.shared.set(settings.bottomItems.map(\.rawValue), forKey: Keys.bottomItems, defaults: defaults)
         if let externalItem = settings.externalItem {
@@ -437,11 +497,11 @@ public extension NagramBottomBarSettings {
 
     private static func legacySettings(from defaults: UserDefaults) -> NagramBottomBarSettings {
         let hideAll = defaults.object(forKey: "nagram.hideTabBar") as? Bool ?? false
-        let hideContacts = defaults.object(forKey: "nagram.hideTabBarContacts") as? Bool ?? false
+        let hideContacts = defaults.object(forKey: "nagram.hideTabBarContacts") as? Bool ?? true
         let hideChats = defaults.object(forKey: "nagram.hideTabBarChats") as? Bool ?? false
         let hideSettings = defaults.object(forKey: "nagram.hideTabBarSettings") as? Bool ?? false
         let hideTopSearch = defaults.object(forKey: "nagram.showTabBarSearch") as? Bool ?? false
-        let wideTabBar = defaults.object(forKey: "nagram.wideTabBar") as? Bool ?? true
+        let wideTabBar = defaults.object(forKey: "nagram.wideTabBar") as? Bool ?? false
 
         var hiddenItems = Set<NagramBottomBarItemId>()
         if hideContacts {
@@ -452,6 +512,9 @@ public extension NagramBottomBarSettings {
         }
         if hideSettings {
             hiddenItems.insert(.settings)
+        }
+        if hideAll || !hideContacts || hideChats || hideSettings {
+            hiddenItems.insert(.news)
         }
 
         return NagramBottomBarSettings(
@@ -467,5 +530,19 @@ public extension NagramBottomBarSettings {
             alignment: wideTabBar ? .leftCenter : .spaceBetween,
             searchMode: .button
         )
+    }
+}
+
+public extension NagramBottomBarSettings {
+    func rootNavigationItems(showCallsTab: Bool, showNewsTab: Bool) -> [NagramBottomBarItemId] {
+        // The hidden bar keeps these controllers available for shortcuts and the chat list's Settings button.
+        var items: [NagramBottomBarItemId] = self.isBottomBarVisible ? self.visibleNavigationItems : [.contacts, .calls, .chats, .settings]
+        items.removeAll { item in
+            return (item == .calls && !showCallsTab) || (item == .news && !showNewsTab)
+        }
+        if !items.contains(.chats) {
+            items.insert(.chats, at: 0)
+        }
+        return items
     }
 }

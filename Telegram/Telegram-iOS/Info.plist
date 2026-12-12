@@ -301,20 +301,19 @@
 	<string>We need this so that you can take and share photos and videos.</string>
 	<!-- MARK: NAGRAM -->
 	<key>NSContactsUsageDescription</key>
-	<string>Nextgram can sync your contacts so you can find people you know across your devices.</string>
+	<string>t. can sync your contacts so you can find people you know across your devices.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>You can use Face ID to unlock the app.</string>
-	<!-- MARK: NEXTGRAM — Local Notification Fallback also relies on background location. -->
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-	<string>When you share live location or enable Local Notification Fallback, Nextgram uses background location to keep location sharing or the message connection active.</string>
+	<string>When you share your live location, t. uses background location access to keep it updated for the duration of sharing.</string>
 	<key>NSLocationAlwaysUsageDescription</key>
-	<string>When you share live location or enable Local Notification Fallback, Nextgram uses background location to keep location sharing or the message connection active.</string>
+	<string>When you share your live location, t. uses background location access to keep it updated for the duration of sharing.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>When you choose to send your location, Nextgram needs access to show and share it on a map.</string>
+	<string>When you choose to send your location, t. needs access to show and share it on a map.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>We need this so that you can record and share voice messages and videos with sound.</string>
 	<key>NSMotionUsageDescription</key>
-	<string>Nextgram uses motion access only when needed to improve location sharing.</string>
+	<string>t. uses motion access only when needed to improve location sharing.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>We need this so that you can share photos and videos from your photo library.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
@@ -337,6 +336,7 @@
 		<string>location</string>
 		<string>remote-notification</string>
 		<string>voip</string>
+		<string>screen-capture</string>
 	</array>
 	<key>UIDeviceFamily</key>
 	<array>
@@ -368,9 +368,12 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
-	<!-- MARK: NAGRAM — status bar appearance belongs to the scene root controller. -->
+	<!-- MARK: NAGRAM — the app, not the scene root controller, owns the status bar. With controller-based
+	     appearance, rotating an iPad several times in a row left the system status bar laid out for the previous
+	     orientation (iPadOS 27.3, iPad mini A20 Pro): in landscape its trailing icons stopped at the portrait width,
+	     in portrait they were off screen. -->
 	<key>UIViewControllerBasedStatusBarAppearance</key>
-	<true/>
+	<false/>
 	<key>UIViewEdgeAntialiasing</key>
 	<false/>
 	<key>UIViewGroupOpacity</key>

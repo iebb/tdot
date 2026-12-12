@@ -11,7 +11,6 @@ swift_library(
     ],
     deps = [
         "//submodules/AsyncDisplayKit",
-        "//submodules/LottieSettings:LottieSettings",
         "//submodules/Display",
         "//submodules/TelegramCore",
         "//submodules/AccountContext",
@@ -26,6 +25,7 @@ swift_library(
         "//submodules/TelegramUI/Components/Chat/ChatMessageItem",
         "//submodules/TelegramUI/Components/Chat/ChatMessageTransitionNode",
         "//submodules/TelegramAnimatedStickerNode",
+        "//submodules/UrlEscaping",
         "//Nagram/MessageHistory:NagramMessageHistory",  # MARK: NEXTGRAM
         "//Nagram/Settings:NagramSettings",  # MARK: NEXTGRAM
     ],

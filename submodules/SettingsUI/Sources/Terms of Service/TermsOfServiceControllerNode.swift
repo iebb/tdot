@@ -7,6 +7,8 @@ import AsyncDisplayKit
 import TelegramPresentationData
 import TextFormat
 import UndoUI
+import AlertComponent
+import ContextUI
 
 final class TermsOfServiceControllerNode: ViewControllerTracingNode {
     private let presentationData: PresentationData
@@ -136,18 +138,19 @@ final class TermsOfServiceControllerNode: ViewControllerTracingNode {
             guard let strongSelf = self else {
                 return
             }
-            let actionSheet = ActionSheetController(presentationData: strongSelf.presentationData)
-            actionSheet.setItemGroups([ActionSheetItemGroup(items: [
-                ActionSheetTextItem(title: strongSelf.presentationData.strings.Login_TermsOfService_ProceedBot(mention).string),
-                ActionSheetButtonItem(title: strongSelf.presentationData.strings.PrivacyPolicy_Accept, color: .accent, action: { [weak actionSheet] in
-                    actionSheet?.dismissAnimated()
-                    setToProcceedBot(mention)
-                    rightAction()
-                })
-            ]), ActionSheetItemGroup(items: [ActionSheetButtonItem(title: strongSelf.presentationData.strings.Common_Cancel, action: { [weak actionSheet] in
-                    actionSheet?.dismissAnimated()
-                })])])
-            strongSelf.present(actionSheet, nil)
+            let presentationData = strongSelf.presentationData
+            let alertController = AlertScreen(
+                text: presentationData.strings.Login_TermsOfService_ProceedBot(mention).string,
+                actions: [
+                    AlertScreen.Action(title: presentationData.strings.Common_Cancel),
+                    AlertScreen.Action(title: presentationData.strings.PrivacyPolicy_Accept, type: .default, action: {
+                        setToProcceedBot(mention)
+                        rightAction()
+                    })
+                ],
+                updatedPresentationData: (initial: presentationData, signal: .single(presentationData))
+            )
+            strongSelf.present(alertController, nil)
         }
         
         self.contentTextNode.tapAttributeAction = { [weak self] attributes, _ in
@@ -162,32 +165,31 @@ final class TermsOfServiceControllerNode: ViewControllerTracingNode {
                 showMentionActionSheet(mention)
             }
         }
-        self.contentTextNode.longTapAttributeAction = { [weak self] attributes, _ in
+        self.contentTextNode.longTapAttributeAction = { [weak self] attributes, index in
             guard let strongSelf = self else {
                 return
             }
             if let url = attributes[NSAttributedString.Key(rawValue: TelegramTextAttributes.URL)] as? String {
-                let actionSheet = ActionSheetController(presentationData: strongSelf.presentationData)
-                actionSheet.setItemGroups([ActionSheetItemGroup(items: [
-                    ActionSheetTextItem(title: url),
-                    ActionSheetButtonItem(title: strongSelf.presentationData.strings.Conversation_LinkDialogOpen, color: .accent, action: { [weak actionSheet] in
-                        actionSheet?.dismissAnimated()
-                        self?.openUrl(url)
-                    }),
-                    ActionSheetButtonItem(title: strongSelf.presentationData.strings.Conversation_LinkDialogCopy, color: .accent, action: { [weak actionSheet, weak self] in
-                        actionSheet?.dismissAnimated()
-                        UIPasteboard.general.string = url
-                        
-                        if let strongSelf = self {
-                            strongSelf.present(UndoOverlayController(presentationData: strongSelf.presentationData, content: .linkCopied(title: nil, text: strongSelf.presentationData.strings.Conversation_LinkCopied), elevatedLayout: false, animateInAsReplacement: false, action: { _ in return false }), nil)
-                        }
-                    })
-                ]), ActionSheetItemGroup(items: [
-                    ActionSheetButtonItem(title: strongSelf.presentationData.strings.Common_Cancel, color: .accent, font: .bold, action: { [weak actionSheet] in
-                        actionSheet?.dismissAnimated()
-                    })
-                ])])
-                strongSelf.present(actionSheet, nil)
+                var items: [ContextMenuItem] = []
+                items.append(.action(ContextMenuActionItem(text: strongSelf.presentationData.strings.Conversation_LinkDialogOpen, icon: { theme in generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Browser"), color: theme.contextMenu.primaryColor) }, action: { _, f in
+                    f(.default)
+                    self?.openUrl(url)
+                })))
+                items.append(.action(ContextMenuActionItem(text: strongSelf.presentationData.strings.Conversation_LinkDialogCopy, icon: { theme in generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Copy"), color: theme.contextMenu.primaryColor) }, action: { _, f in
+                    f(.default)
+                    UIPasteboard.general.string = url
+                    
+                    if let strongSelf = self {
+                        strongSelf.present(UndoOverlayController(presentationData: strongSelf.presentationData, content: .linkCopied(title: nil, text: strongSelf.presentationData.strings.Conversation_LinkCopied), elevatedLayout: false, animateInAsReplacement: false, action: { _ in return false }), nil)
+                    }
+                })))
+                
+                var linkRect: CGRect?
+                if let rects = strongSelf.contentTextNode.attributeRects(name: TelegramTextAttributes.URL, at: index), !rects.isEmpty {
+                    linkRect = rects.dropFirst().reduce(rects[0], { $0.union($1) })
+                }
+                let contextController = makeContextController(presentationData: strongSelf.presentationData, source: .reference(TermsOfServiceLinkContextReferenceContentSource(sourceView: strongSelf.contentTextNode.view, sourceRect: linkRect)), items: .single(ContextController.Items(content: .list(items))), gesture: nil)
+                strongSelf.present(contextController, nil)
             } else if let mention = attributes[NSAttributedString.Key(rawValue: TelegramTextAttributes.PeerMention)] as? TelegramPeerMention {
                 showMentionActionSheet(mention.mention)
             } else if let mention = attributes[NSAttributedString.Key(rawValue: TelegramTextAttributes.PeerTextMention)] as? String {
@@ -223,8 +225,10 @@ final class TermsOfServiceControllerNode: ViewControllerTracingNode {
         
         let leftActionSize = self.leftActionTextNode.updateLayout(CGSize(width: floor(layout.size.width / 2.0), height: CGFloat.greatestFiniteMagnitude))
         let rightActionSize = self.rightActionTextNode.updateLayout(CGSize(width: floor(layout.size.width / 2.0), height: CGFloat.greatestFiniteMagnitude))
-        let leftActionTextFrame = CGRect(origin: CGPoint(x: layout.safeInsets.left + 15.0, y: toolbarFrame.minY + floor((toolbarHeight - leftActionSize.height) / 2.0)), size: leftActionSize)
-        let rightActionTextFrame = CGRect(origin: CGPoint(x: layout.size.width - layout.safeInsets.left - 15.0 - rightActionSize.width, y: toolbarFrame.minY + floor((toolbarHeight - rightActionSize.height) / 2.0)), size: rightActionSize)
+        // The bottom toolbar spans iPhone Duo's side strip; it keeps clear only of a corner block at the bottom.
+        let toolbarSideInsets = layout.bottomEdgeSideInsets()
+        let leftActionTextFrame = CGRect(origin: CGPoint(x: toolbarSideInsets.left + 15.0, y: toolbarFrame.minY + floor((toolbarHeight - leftActionSize.height) / 2.0)), size: leftActionSize)
+        let rightActionTextFrame = CGRect(origin: CGPoint(x: layout.size.width - toolbarSideInsets.right - 15.0 - rightActionSize.width, y: toolbarFrame.minY + floor((toolbarHeight - rightActionSize.height) / 2.0)), size: rightActionSize)
         transition.updateFrame(node: self.leftActionTextNode, frame: leftActionTextFrame)
         transition.updateFrame(node: self.rightActionTextNode, frame: rightActionTextFrame)
         self.leftActionNode.frame = CGRect(origin: CGPoint(x: 0.0, y: toolbarFrame.minY), size: CGSize(width: leftActionTextFrame.maxX + 15.0, height: toolbarHeight))
@@ -262,5 +266,24 @@ final class TermsOfServiceControllerNode: ViewControllerTracingNode {
     
     @objc private func rightActionPressed() {
         self.rightAction()
+    }
+}
+
+private final class TermsOfServiceLinkContextReferenceContentSource: ContextReferenceContentSource {
+    private let sourceView: UIView
+    private let sourceRect: CGRect?
+    
+    init(sourceView: UIView, sourceRect: CGRect?) {
+        self.sourceView = sourceView
+        self.sourceRect = sourceRect
+    }
+    
+    func transitionInfo() -> ContextControllerReferenceViewInfo? {
+        var insets = UIEdgeInsets()
+        if let sourceRect = self.sourceRect {
+            let bounds = self.sourceView.bounds
+            insets = UIEdgeInsets(top: sourceRect.minY, left: sourceRect.minX, bottom: max(0.0, bounds.height - sourceRect.maxY), right: max(0.0, bounds.width - sourceRect.maxX))
+        }
+        return ContextControllerReferenceViewInfo(referenceView: self.sourceView, contentAreaInScreenSpace: mainWindowScreenBounds, insets: insets)
     }
 }

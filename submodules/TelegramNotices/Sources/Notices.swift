@@ -210,6 +210,8 @@ private enum ApplicationSpecificGlobalNotice: Int32 {
     case savedMessagesChatListView = 88
     case guestChatMessageTooltip = 89
     case walletGramTooltip = 90
+    case walletCardStickersTutorial = 91
+    case shareCreateGroupTooltip = 92
     
     var key: EngineDataBuffer {
         let v = EngineDataBuffer(length: 4)
@@ -247,6 +249,7 @@ private struct ApplicationSpecificNoticeKeys {
     private static let dismissedBirthdayPremiumGiftTipNamespace: Int32 = 10
     private static let displayedPeerVerificationNamespace: Int32 = 11
     private static let dismissedPaidMessageWarningNamespace: Int32 = 11
+    private static let alwaysUseAIHintNamespace: Int32 = 12
     
     static func inlineBotLocationRequestNotice(peerId: EnginePeer.Id) -> EngineNoticeEntryKey {
         return EngineNoticeEntryKey(namespace: noticeNamespace(namespace: inlineBotLocationRequestNamespace), key: noticeKey(peerId: peerId, key: 0))
@@ -532,6 +535,10 @@ private struct ApplicationSpecificNoticeKeys {
         return EngineNoticeEntryKey(namespace: noticeNamespace(namespace: dismissedPaidMessageWarningNamespace), key: noticeKey(peerId: peerId, key: 0))
     }
     
+    static func alwaysUseAIHint(peerId: EnginePeer.Id) -> EngineNoticeEntryKey {
+        return EngineNoticeEntryKey(namespace: noticeNamespace(namespace: alwaysUseAIHintNamespace), key: noticeKey(peerId: peerId, key: 0))
+    }
+    
     static func monetizationIntroDismissed() -> EngineNoticeEntryKey {
         return EngineNoticeEntryKey(namespace: noticeNamespace(namespace: globalNamespace), key: ApplicationSpecificGlobalNotice.monetizationIntroDismissed.key)
     }
@@ -602,6 +609,14 @@ private struct ApplicationSpecificNoticeKeys {
     
     static func walletGramTooltip() -> EngineNoticeEntryKey {
         return EngineNoticeEntryKey(namespace: noticeNamespace(namespace: globalNamespace), key: ApplicationSpecificGlobalNotice.walletGramTooltip.key)
+    }
+    
+    static func walletCardStickersTutorial() -> EngineNoticeEntryKey {
+        return EngineNoticeEntryKey(namespace: noticeNamespace(namespace: globalNamespace), key: ApplicationSpecificGlobalNotice.walletCardStickersTutorial.key)
+    }
+
+    static func shareCreateGroupTooltip() -> EngineNoticeEntryKey {
+        return EngineNoticeEntryKey(namespace: noticeNamespace(namespace: globalNamespace), key: ApplicationSpecificGlobalNotice.shareCreateGroupTooltip.key)
     }
 }
 
@@ -1681,6 +1696,34 @@ public struct ApplicationSpecificNotice {
         }
     }
     
+    /// The hint over the send button of a chat with "Always use in this chat" on: true when it is to be shown now.
+    /// `force` shows it whatever the count (the chat was just turned on) and leaves the count as it is; otherwise it is
+    /// shown, and counted, while the count is under `limit`.
+    public static func incrementAlwaysUseAIHint(accountManager: AccountManager<TelegramAccountManagerTypes>, peerId: EnginePeer.Id, limit: Int32, force: Bool) -> Signal<Bool, NoError> {
+        return accountManager.transaction { transaction -> Bool in
+            if force {
+                return true
+            }
+            let count = transaction.getNotice(ApplicationSpecificNoticeKeys.alwaysUseAIHint(peerId: peerId))?.get(ApplicationSpecificCounterNotice.self)?.value ?? 0
+            if count >= limit {
+                return false
+            }
+            if let entry = EngineCodableEntry(ApplicationSpecificCounterNotice(value: count + 1)) {
+                transaction.setNotice(ApplicationSpecificNoticeKeys.alwaysUseAIHint(peerId: peerId), entry)
+            }
+            return true
+        }
+    }
+    
+    public static func setAlwaysUseAIHint(accountManager: AccountManager<TelegramAccountManagerTypes>, peerId: EnginePeer.Id, count: Int32) -> Signal<Never, NoError> {
+        return accountManager.transaction { transaction -> Void in
+            if let entry = EngineCodableEntry(ApplicationSpecificCounterNotice(value: count)) {
+                transaction.setNotice(ApplicationSpecificNoticeKeys.alwaysUseAIHint(peerId: peerId), entry)
+            }
+        }
+        |> ignoreValues
+    }
+    
     public static func getSendWhenOnlineTip(accountManager: AccountManager<TelegramAccountManagerTypes>) -> Signal<Int32, NoError> {
         return accountManager.transaction { transaction -> Int32 in
             if let value = transaction.getNotice(ApplicationSpecificNoticeKeys.sendWhenOnlineTip())?.get(ApplicationSpecificCounterNotice.self) {
@@ -2709,6 +2752,35 @@ public struct ApplicationSpecificNotice {
     public static func resetWalletGramTooltip(accountManager: AccountManager<TelegramAccountManagerTypes>) -> Signal<Void, NoError> {
         return accountManager.transaction { transaction -> Void in
             transaction.setNotice(ApplicationSpecificNoticeKeys.walletGramTooltip(), nil)
+        }
+    }
+    
+    public static func getWalletCardStickersTutorial(accountManager: AccountManager<TelegramAccountManagerTypes>) -> Signal<Bool, NoError> {
+        return accountManager.transaction { transaction -> Bool in
+            return transaction.getNotice(ApplicationSpecificNoticeKeys.walletCardStickersTutorial())?.get(ApplicationSpecificBoolNotice.self) != nil
+        }
+    }
+    
+    public static func setWalletCardStickersTutorial(accountManager: AccountManager<TelegramAccountManagerTypes>) -> Signal<Void, NoError> {
+        return accountManager.transaction { transaction -> Void in
+            if let entry = EngineCodableEntry(ApplicationSpecificBoolNotice()) {
+                transaction.setNotice(ApplicationSpecificNoticeKeys.walletCardStickersTutorial(), entry)
+            }
+        }
+    }
+
+    public static func getShareCreateGroupTooltip(accountManager: AccountManager<TelegramAccountManagerTypes>) -> Signal<Int32, NoError> {
+        return accountManager.transaction { transaction -> Int32 in
+            return transaction.getNotice(ApplicationSpecificNoticeKeys.shareCreateGroupTooltip())?.get(ApplicationSpecificCounterNotice.self)?.value ?? 0
+        }
+    }
+
+    public static func incrementShareCreateGroupTooltip(accountManager: AccountManager<TelegramAccountManagerTypes>, count: Int32 = 1) -> Signal<Void, NoError> {
+        return accountManager.transaction { transaction -> Void in
+            let currentValue = transaction.getNotice(ApplicationSpecificNoticeKeys.shareCreateGroupTooltip())?.get(ApplicationSpecificCounterNotice.self)?.value ?? 0
+            if let entry = EngineCodableEntry(ApplicationSpecificCounterNotice(value: currentValue + count)) {
+                transaction.setNotice(ApplicationSpecificNoticeKeys.shareCreateGroupTooltip(), entry)
+            }
         }
     }
 }

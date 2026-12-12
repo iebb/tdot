@@ -1,7 +1,7 @@
 import Foundation
 import Postbox
 import SwiftSignalKit
-import TelegramApi
+internal import TelegramApi
 import MtProtoKit
 
 
@@ -98,7 +98,36 @@ private func withTakenOperation(postbox: Postbox, peerId: PeerId, tag: PeerOpera
     } |> switchToLatest
 }
 
-func managedSynchronizeChatInputStateOperations(postbox: Postbox, network: Network, messageMediaPreuploadManager: MessageMediaPreuploadManager, auxiliaryMethods: AccountAuxiliaryMethods) -> Signal<Bool, NoError> {
+/// On the core path (`stateManager` with the Lean sync core on: the main app's; the share extension and Siri keep this
+/// loop, A5) the entries go to the outbox's machine, keyed by (peer, thread), the newest sent after the tag's 2 s delay
+/// (M6b); the running flag is whether any is queued, and the draft's media are held as here. Otherwise each runs here.
+func managedSynchronizeChatInputStateOperations(postbox: Postbox, network: Network, messageMediaPreuploadManager: MessageMediaPreuploadManager, auxiliaryMethods: AccountAuxiliaryMethods, stateManager: AccountStateManager? = nil) -> Signal<Bool, NoError> {
+    if let stateManager, stateManager.usesLeanSyncCore {
+        return Signal { subscriber in
+            let hasRunningOperations = ValuePromise<Bool>(false, ignoreRepeated: true)
+            let helper = Atomic<ManagedSynchronizeChatInputStateOperationsHelper>(value: ManagedSynchronizeChatInputStateOperationsHelper(hasRunningOperations: hasRunningOperations))
+            let disposable = syncCoreOutboxLoop(postbox: postbox, stateManager: stateManager, tag: .drafts, runner: SyncCoreOutboxRunner(pick: .newest, threadId: { contents in
+                return (contents as? SynchronizeChatInputStateOperation)?.threadId
+            }, run: { transaction, entries, _, attempt in
+                guard let entry = entries.last, let operation = entry.contents as? SynchronizeChatInputStateOperation else {
+                    return .complete()
+                }
+                return synchronizeChatInputState(transaction: transaction, postbox: postbox, network: network, messageMediaPreuploadManager: messageMediaPreuploadManager, auxiliaryMethods: auxiliaryMethods, helper: helper, peerId: entry.peerId, threadId: operation.threadId, operation: operation, once: attempt)
+            }), onEntries: { entries in
+                hasRunningOperations.set(!entries.isEmpty)
+            }).start()
+            let statusDisposable = hasRunningOperations.get().start(next: { value in
+                subscriber.putNext(value)
+            })
+            return ActionDisposable {
+                let _ = helper.with { helper -> [Disposable] in
+                    return helper.reset()
+                }
+                disposable.dispose()
+                statusDisposable.dispose()
+            }
+        }
+    }
     return Signal { subscriber in
         let hasRunningOperations = ValuePromise<Bool>(false, ignoreRepeated: true)
         let tag: PeerOperationLogTag = OperationLogTags.SynchronizeChatInputStates
@@ -150,7 +179,7 @@ func managedSynchronizeChatInputStateOperations(postbox: Postbox, network: Netwo
     }
 }
 
-private func synchronizeChatInputState(transaction: Transaction, postbox: Postbox, network: Network, messageMediaPreuploadManager: MessageMediaPreuploadManager, auxiliaryMethods: AccountAuxiliaryMethods, helper: Atomic<ManagedSynchronizeChatInputStateOperationsHelper>, peerId: PeerId, threadId: Int64?, operation: SynchronizeChatInputStateOperation) -> Signal<Void, NoError> {
+private func synchronizeChatInputState(transaction: Transaction, postbox: Postbox, network: Network, messageMediaPreuploadManager: MessageMediaPreuploadManager, auxiliaryMethods: AccountAuxiliaryMethods, helper: Atomic<ManagedSynchronizeChatInputStateOperationsHelper>, peerId: PeerId, threadId: Int64?, operation: SynchronizeChatInputStateOperation, once: SyncCoreOutboxAttempt? = nil) -> Signal<Void, NoError> {
     var inputState: SynchronizeableChatInputState?
     let peerChatInterfaceState: StoredPeerChatInterfaceState?
     if let threadId {
@@ -165,7 +194,7 @@ private func synchronizeChatInputState(transaction: Transaction, postbox: Postbo
 
     var draftMedia: [Media] = []
     if case let .instantPage(page) = inputState?.content {
-        for (_, media) in page.media where isPreuploadableMedia(media) {
+        for (_, media) in page.rawMedia where isPreuploadableMedia(media) {
             draftMedia.append(media)
         }
     }
@@ -210,27 +239,7 @@ private func synchronizeChatInputState(transaction: Transaction, postbox: Postbo
                 }
             }
             
-            var quoteText: String?
-            var quoteEntities: [Api.MessageEntity]?
-            var quoteOffset: Int32?
-            if let replyQuote = replySubject.quote {
-                quoteText = replyQuote.text
-                quoteOffset = replyQuote.offset.flatMap { Int32(clamping: $0) }
-                
-                if !replyQuote.entities.isEmpty {
-                    var associatedPeers = SimpleDictionary<PeerId, Peer>()
-                    for entity in replyQuote.entities {
-                        for associatedPeerId in entity.associatedPeerIds {
-                            if associatedPeers[associatedPeerId] == nil {
-                                if let associatedPeer = transaction.getPeer(associatedPeerId) {
-                                    associatedPeers[associatedPeerId] = associatedPeer
-                                }
-                            }
-                        }
-                    }
-                    quoteEntities = apiEntitiesFromMessageTextEntities(replyQuote.entities, associatedPeers: associatedPeers)
-                }
-            }
+            let quoteFields = apiReplyQuoteFields(replySubject.quote, peer: { transaction.getPeer($0) })
             
             var replyTodoItemId: Int32?
             var replyPollOption: Buffer?
@@ -246,15 +255,7 @@ private func synchronizeChatInputState(transaction: Transaction, postbox: Postbo
             if replyToPeer != nil {
                 innerFlags |= 1 << 1
             }
-            if quoteText != nil {
-                innerFlags |= 1 << 2
-            }
-            if quoteEntities != nil {
-                innerFlags |= 1 << 3
-            }
-            if quoteOffset != nil {
-                innerFlags |= 1 << 4
-            }
+            innerFlags |= quoteFields.flags
             if let _ = replyTodoItemId {
                 innerFlags |= 1 << 6
             }
@@ -262,14 +263,14 @@ private func synchronizeChatInputState(transaction: Transaction, postbox: Postbo
                 innerFlags |= 1 << 7
             }
             if !discard {
-                replyTo = .inputReplyToMessage(.init(flags: innerFlags, replyToMsgId: replySubject.messageId.id, topMsgId: topMsgId, replyToPeerId: replyToPeer, quoteText: quoteText, quoteEntities: quoteEntities, quoteOffset: quoteOffset, monoforumPeerId: monoforumPeerId, todoItemId: replyTodoItemId, pollOption: replyPollOption))
+                replyTo = .inputReplyToMessage(.init(flags: innerFlags, replyToMsgId: replySubject.messageId.id, topMsgId: topMsgId, replyToPeerId: replyToPeer, quoteText: quoteFields.text, quoteEntities: quoteFields.entities, quoteOffset: quoteFields.offset, monoforumPeerId: monoforumPeerId, todoItemId: replyTodoItemId, pollOption: replyPollOption, quoteRich: quoteFields.rich))
             }
         } else if let topMsgId {
             flags |= 1 << 0
             
             var innerFlags: Int32 = 0
             innerFlags |= 1 << 0
-            replyTo = .inputReplyToMessage(.init(flags: innerFlags, replyToMsgId: topMsgId, topMsgId: topMsgId, replyToPeerId: nil, quoteText: nil, quoteEntities: nil, quoteOffset: nil, monoforumPeerId: nil, todoItemId: nil, pollOption: nil))
+            replyTo = .inputReplyToMessage(.init(flags: innerFlags, replyToMsgId: topMsgId, topMsgId: topMsgId, replyToPeerId: nil, quoteText: nil, quoteEntities: nil, quoteOffset: nil, monoforumPeerId: nil, todoItemId: nil, pollOption: nil, quoteRich: nil))
         } else if let monoforumPeerId {
             flags |= 1 << 0
             replyTo = .inputReplyToMonoForum(.init(monoforumPeerId: monoforumPeerId))
@@ -303,7 +304,7 @@ private func synchronizeChatInputState(transaction: Transaction, postbox: Postbo
                 flags |= 1 << 9
                 // The rich content (text + structure) is fully carried by `richMessage`; the flat
                 // `message`/`entities` would duplicate the text the InstantPage already holds, and the
-                // receiver ignores them when `richMessage` is present (AccountStateManagementUtils draft
+                // receiver ignores them when `richMessage` is present (UpdateInterpreter draft
                 // parse builds `.instantPage` purely from `richMessage`). Send them empty + clear the
                 // entities flag, mirroring the send path's `.message(text: "", ...)` for rich content.
                 flags &= ~(Int32(1) << 3)
@@ -313,8 +314,35 @@ private func synchronizeChatInputState(transaction: Transaction, postbox: Postbo
                 requestMessage = savedMessage
                 requestEntities = savedEntities
             }
-            return network.request(Api.functions.messages.saveDraft(flags: flags, replyTo: replyTo, peer: inputPeer, message: requestMessage, entities: requestEntities, media: nil, effect: nil, suggestedPost: suggestedPost, richMessage: apiRichMessage))
-            |> delay(2.0, queue: Queue.concurrentDefaultQueue())
+            // Each attempt (the first after the delay, and every retry) sends only while the stored draft is still the one
+            // read above (the truth server's drafts, core 114 and old 188, traced at old 107; a recommended fix taken under
+            // the owner's standing instruction of 2026-11-05): a newer draft made elsewhere, stored meanwhile, is already
+            // the server's, and a newer local one queued its own sync; sending this one would put the older draft back.
+            let readState = inputState
+            let attempt: Signal<Api.Bool, MTRpcError> = postbox.transaction { transaction -> Bool in
+                let stored: StoredPeerChatInterfaceState?
+                if let threadId {
+                    stored = transaction.getPeerChatThreadInterfaceState(peerId, threadId: threadId)
+                } else {
+                    stored = transaction.getPeerChatInterfaceState(peerId)
+                }
+                let current = stored?.data.flatMap { try? AdaptedPostboxDecoder().decode(InternalChatInterfaceState.self, from: $0) }?.synchronizeableInputState
+                return current == readState
+            }
+            |> castError(MTRpcError.self)
+            |> mapToSignal { unchanged -> Signal<Api.Bool, MTRpcError> in
+                guard unchanged else {
+                    Logger.shared.log("SynchronizeChatInputState", "\(peerId) thread \(String(describing: threadId)): the stored draft changed since it was read; not sent")
+                    return .single(.boolTrue)
+                }
+                return network.request(Api.functions.messages.saveDraft(flags: flags, replyTo: replyTo, peer: inputPeer, message: requestMessage, entities: requestEntities, media: nil, effect: nil, suggestedPost: suggestedPost, richMessage: apiRichMessage))
+            }
+            var request = requestRetryingTransientErrors(attempt, once: once, logTag: "SynchronizeChatInputState", describe: { "messages.saveDraft" })
+            if once == nil {
+                // On the core path the outbox's 2 s timer comes before the send (the tag's delay), the upload in it.
+                request = request |> delay(2.0, queue: Queue.concurrentDefaultQueue())
+            }
+            return request
             |> `catch` { _ -> Signal<Api.Bool, NoError> in
                 return .single(.boolFalse)
             }

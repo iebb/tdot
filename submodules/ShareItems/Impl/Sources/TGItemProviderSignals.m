@@ -9,6 +9,9 @@
 #import <PassKit/PassKit.h>
 
 #import <MimeTypes/MimeTypes.h>
+// MARK: NAGRAM — Not the umbrella header: TGImageUtils.h declares the helpers this file defines as static.
+#import <LegacyComponents/TGMediaEditingContext.h>
+#import <MozjpegBinding/MozjpegBinding.h>
 
 @implementation TGItemProviderSignals
 
@@ -169,13 +172,41 @@ __unused static CGSize TGFitSize(CGSize size, CGSize maxSize) {
     return size;
 }
 
+// MARK: NAGRAM
++ (CGFloat)photoMaxPixelSizeForHD:(BOOL)hd
+{
+    return hd ? 2560.0 : 1280.0;
+}
+
+// MARK: NAGRAM
+static NSData *TGItemProviderJPEGData(CGImageRef image, BOOL hd)
+{
+    NSString *tempFilePath = [NSTemporaryDirectory() stringByAppendingPathComponent:[[NSUUID UUID] UUIDString]];
+    int quality = photoJPEGQuality(hd);
+    NSData *data = compressJPEGData([UIImage imageWithCGImage:image], tempFilePath, quality);
+    if (data != nil) {
+        return data;
+    }
+    NSMutableData *result = [[NSMutableData alloc] init];
+    CGImageDestinationRef destination = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)result, (__bridge CFStringRef)UTTypeJPEG.identifier, 1, NULL);
+    if (destination == NULL) {
+        return nil;
+    }
+    CGImageDestinationAddImage(destination, image, (__bridge CFDictionaryRef)@{(id)kCGImageDestinationLossyCompressionQuality: @(quality / 100.0)});
+    BOOL success = CGImageDestinationFinalize(destination);
+    CFRelease(destination);
+    return (success && result.length != 0) ? result : nil;
+}
+
 // MARK: NAGRAM — Screenshot providers may return UIImage, NSData, or NSURL.
 + (MTSignal *)signalForImageItemProvider:(NSItemProvider *)itemProvider
 {
     return [[MTSignal alloc] initWithGenerator:^id<MTDisposable>(MTSubscriber *subscriber)
     {
+        BOOL hd = [TGMediaEditingContext savedHighQualityPhoto];
+        CGFloat maxPixelSize = [TGItemProviderSignals photoMaxPixelSizeForHD:hd];
         NSDictionary *imageOptions = @{
-            NSItemProviderPreferredImageSizeKey: [NSValue valueWithCGSize:CGSizeMake(1280.0, 1280.0)]
+            NSItemProviderPreferredImageSizeKey: [NSValue valueWithCGSize:CGSizeMake(maxPixelSize, maxPixelSize)]
         };
         void (^consumeImage)(id<NSSecureCoding>, NSError *) = ^(id<NSSecureCoding> item, NSError *error) {
             MTLog(@"[SharePreparation] image callback class=%@ errorDomain=%@ errorCode=%ld", item == nil ? @"nil" : NSStringFromClass([(NSObject *)item class]), error.domain, (long)error.code);
@@ -203,7 +234,7 @@ __unused static CGSize TGFitSize(CGSize size, CGSize maxSize) {
             NSDictionary *options = @{
                 (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
                 (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
-                (id)kCGImageSourceThumbnailMaxPixelSize: @1280
+                (id)kCGImageSourceThumbnailMaxPixelSize: @(maxPixelSize)
             };
             CGImageRef image = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)options);
             CFRelease(source);
@@ -212,20 +243,10 @@ __unused static CGSize TGFitSize(CGSize size, CGSize maxSize) {
                 return;
             }
             CGSize dimensions = CGSizeMake(CGImageGetWidth(image), CGImageGetHeight(image));
-            NSMutableData *data = [[NSMutableData alloc] init];
-            CGImageDestinationRef destination = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)data, (__bridge CFStringRef)UTTypeJPEG.identifier, 1, NULL);
-            if (destination == NULL) {
-                CGImageRelease(image);
-                [subscriber putError:[NSError errorWithDomain:@"NagramShareImage" code:4 userInfo:nil]];
-                return;
-            }
-            NSDictionary *properties = @{(id)kCGImageDestinationLossyCompressionQuality: @0.52};
-            CGImageDestinationAddImage(destination, image, (__bridge CFDictionaryRef)properties);
-            BOOL success = CGImageDestinationFinalize(destination);
-            CFRelease(destination);
+            NSData *data = TGItemProviderJPEGData(image, hd); // MARK: NAGRAM
             CGImageRelease(image);
-            if (!success || data.length == 0) {
-                [subscriber putError:[NSError errorWithDomain:@"NagramShareImage" code:5 userInfo:nil]];
+            if (data == nil) {
+                [subscriber putError:[NSError errorWithDomain:@"NagramShareImage" code:4 userInfo:nil]];
                 return;
             }
             MTLog(@"[SharePreparation] image decoded width=%.0f height=%.0f bytes=%lu", dimensions.width, dimensions.height, (unsigned long)data.length);

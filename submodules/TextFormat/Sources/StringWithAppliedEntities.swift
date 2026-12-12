@@ -9,6 +9,36 @@ import TelegramPresentationData
 // MARK: NAGRAM — Render-time synthetic slant for glyphs without native italic faces.
 private let nagramMessageItalicObliqueness: NSNumber = NSNumber(value: 0.16)
 
+/// `range` widened so that neither end falls between the two halves of a surrogate pair. `range` must lie inside
+/// `string`; an empty range only has its location moved.
+///
+/// Entity offsets are counted in text that may not be the text being rendered (a sender can send any offsets, and
+/// text decoded differently from how they were counted shifts them all), so an end can land inside an emoji. A
+/// substring cut there holds a lone surrogate, which has no UTF-8 form: Objective-C consumers get NULL from
+/// `UTF8String` (issue #260).
+func rangeWideningSplitSurrogatePairs(_ range: NSRange, in string: NSString) -> NSRange {
+    let length = string.length
+    var lowerBound = range.location
+    var upperBound = range.location + range.length
+    guard lowerBound >= 0, lowerBound <= upperBound, upperBound <= length else {
+        return range
+    }
+    func splitsSurrogatePair(_ index: Int) -> Bool {
+        return index > 0 && index < length && UTF16.isTrailSurrogate(string.character(at: index)) && UTF16.isLeadSurrogate(string.character(at: index - 1))
+    }
+    let isEmpty = lowerBound == upperBound
+    if splitsSurrogatePair(lowerBound) {
+        lowerBound -= 1
+    }
+    if isEmpty {
+        return NSRange(location: lowerBound, length: 0)
+    }
+    if splitsSurrogatePair(upperBound) {
+        upperBound += 1
+    }
+    return NSRange(location: lowerBound, length: upperBound - lowerBound)
+}
+
 public func chatInputStateStringWithAppliedEntities(_ text: String, entities: [MessageTextEntity]) -> NSAttributedString {
     var nsString: NSString?
     let string = NSMutableAttributedString(string: text)
@@ -24,12 +54,13 @@ public func chatInputStateStringWithAppliedEntities(_ text: String, entities: [M
         if nsString == nil {
             nsString = text as NSString
         }
-        if range.location >= stringLength {
+        if range.location < 0 || range.location >= stringLength {
             continue
         }
         if range.location + range.length > stringLength {
             range.length = stringLength - range.location
         }
+        range = rangeWideningSplitSurrogatePairs(range, in: nsString!)
         switch entity.type {
         case .Url, .Email, .PhoneNumber, .Mention, .Hashtag, .BotCommand:
             break
@@ -67,7 +98,18 @@ public func chatInputStateStringWithAppliedEntities(_ text: String, entities: [M
         string.enumerateAttribute(ChatTextInputAttributes.block, in: NSRange(location: 0, length: string.length), using: { value, range, stop in
             if let value = value as? ChatTextInputTextQuoteAttribute, value.isCollapsed {
                 found = true
-                let blockString = string.attributedSubstring(from: range)
+                let blockString = NSMutableAttributedString(attributedString: string.attributedSubstring(from: range))
+                // MARK: NAGRAM — the placeholder already is the quote; drop its quote attribute from the content, as the
+                // composer's collapse does, or the restored draft parses as a collapsed quote inside a collapsed quote.
+                var quoteRanges: [NSRange] = []
+                blockString.enumerateAttribute(ChatTextInputAttributes.block, in: NSRange(location: 0, length: blockString.length), options: []) { innerValue, innerRange, _ in
+                    if let innerValue = innerValue as? ChatTextInputTextQuoteAttribute, case .quote = innerValue.kind {
+                        quoteRanges.append(innerRange)
+                    }
+                }
+                for quoteRange in quoteRanges {
+                    blockString.removeAttribute(ChatTextInputAttributes.block, range: quoteRange)
+                }
                 string.replaceCharacters(in: range, with: "")
                 string.insert(NSAttributedString(string: " ", attributes: [
                     ChatTextInputAttributes.collapsedBlock: blockString
@@ -176,6 +218,7 @@ func adjustedEntityRangesApplyingSubstitutions(
         } else if range.location + range.length > stringLength {
             range.length = stringLength - range.location
         }
+        range = rangeWideningSplitSurrogatePairs(range, in: string.mutableString)
 
         switch entity.type {
         case let .FormattedDate(format, date):
@@ -193,6 +236,22 @@ func adjustedEntityRangesApplyingSubstitutions(
         }
     }
     return adjustedRanges
+}
+
+/// A range from `adjustedEntityRangesApplyingSubstitutions` limited to `string`, or nil if it starts past the end.
+///
+/// Checked again, because a substitution visited after an entity that encloses it moves that entity's end (into an
+/// emoji, possibly) without adjusting it.
+func entityRangeInSubstitutedString(_ range: NSRange, in string: NSMutableAttributedString) -> NSRange? {
+    let stringLength = string.length
+    if range.location > stringLength {
+        return nil
+    }
+    var range = range
+    if range.location + range.length > stringLength {
+        range.length = stringLength - range.location
+    }
+    return rangeWideningSplitSurrogatePairs(range, in: string.mutableString)
 }
 
 /// Attaches `ChatTextInputAttributes.customEmoji` to the ranges covered by `.CustomEmoji` entities.
@@ -223,7 +282,7 @@ public func stringWithAppliedCustomEmojiEntities(_ string: NSAttributedString, e
     return updatedString
 }
 
-public func stringWithAppliedEntities(_ text: String, entities: [MessageTextEntity], strings: PresentationStrings? = nil, dateTimeFormat: PresentationDateTimeFormat? = nil, baseColor: UIColor, linkColor: UIColor, baseQuoteTintColor: UIColor? = nil, baseQuoteSecondaryTintColor: UIColor? = nil, baseQuoteTertiaryTintColor: UIColor? = nil, codeBlockTitleColor: UIColor? = nil, codeBlockAccentColor: UIColor? = nil, codeBlockBackgroundColor: UIColor? = nil, baseFont: UIFont, linkFont: UIFont, boldFont: UIFont, italicFont: UIFont, boldItalicFont: UIFont, fixedFont: UIFont, blockQuoteFont: UIFont, underlineLinks: Bool = true, external: Bool = false, message: EngineRawMessage?, entityFiles: [EngineMedia.Id: TelegramMediaFile] = [:], adjustQuoteFontSize: Bool = false, cachedMessageSyntaxHighlight: CachedMessageSyntaxHighlight? = nil, paragraphAlignment: NSTextAlignment? = nil) -> NSAttributedString {
+public func stringWithAppliedEntities(_ text: String, entities: [MessageTextEntity], strings: PresentationStrings? = nil, dateTimeFormat: PresentationDateTimeFormat? = nil, baseColor: UIColor, linkColor: UIColor, baseQuoteTintColor: UIColor? = nil, baseQuoteSecondaryTintColor: UIColor? = nil, baseQuoteTertiaryTintColor: UIColor? = nil, codeBlockTitleColor: UIColor? = nil, codeBlockAccentColor: UIColor? = nil, codeBlockBackgroundColor: UIColor? = nil, codeBlockFillColor: UIColor? = nil, baseFont: UIFont, linkFont: UIFont, boldFont: UIFont, italicFont: UIFont, boldItalicFont: UIFont, fixedFont: UIFont, blockQuoteFont: UIFont, blockFonts: ChatMessageTextFonts? = nil, underlineLinks: Bool = true, external: Bool = false, message: EngineRawMessage?, entityFiles: [EngineMedia.Id: TelegramMediaFile] = [:], adjustQuoteFontSize: Bool = false, cachedMessageSyntaxHighlight: CachedMessageSyntaxHighlight? = nil, codeSyntaxPalette: MessageSyntaxHighlightPalette? = nil, paragraphAlignment: NSTextAlignment? = nil) -> NSAttributedString {
     let baseQuoteTintColor = baseQuoteTintColor ?? baseColor
     
     var nsString: NSString?
@@ -255,14 +314,8 @@ public func stringWithAppliedEntities(_ text: String, entities: [MessageTextEnti
             continue
         }
         let entity = entities[i]
-        guard var range = adjustedRanges[i] else {
+        guard let adjustedRange = adjustedRanges[i], let range = entityRangeInSubstitutedString(adjustedRange, in: string) else {
             continue
-        }
-        let stringLength = string.length
-        if range.location > stringLength {
-            continue
-        } else if range.location + range.length > stringLength {
-            range.length = stringLength - range.location
         }
         switch entity.type {
             case .Url:
@@ -347,13 +400,13 @@ public func stringWithAppliedEntities(_ text: String, entities: [MessageTextEnti
                     if case .Mention = entities[i + 1].type {
                         // MARK: NAGRAM
                         // `nextRange` was clamped before later date replacements could shorten the string; re-validate it before building the combined range.
-                        guard let nextRange = adjustedRanges[i + 1], nextRange.location + nextRange.length <= stringLength else {
+                        guard let nextRange = adjustedRanges[i + 1], nextRange.upperBound <= string.length else {
                             break
                         }
                         if nextRange.location == range.location + range.length + 1 && nsString!.character(at: range.location + range.length) == 43 {
                             skipEntity = true
                             if nextRange.length > 0 {
-                                let peerName: String = nsString!.substring(with: NSRange(location: nextRange.location + 1, length: nextRange.length - 1))
+                                let peerName: String = nsString!.substring(with: rangeWideningSplitSurrogatePairs(NSRange(location: nextRange.location + 1, length: nextRange.length - 1), in: nsString!))
                                 
                                 let combinedRange = NSRange(location: range.location, length: nextRange.location + nextRange.length - range.location)
                                 string.addAttribute(NSAttributedString.Key.foregroundColor, value: linkColor, range: combinedRange)
@@ -406,9 +459,10 @@ public func stringWithAppliedEntities(_ text: String, entities: [MessageTextEnti
                 if let codeBlockTitleColor, let codeBlockAccentColor, let codeBlockBackgroundColor {
                     var title: NSAttributedString?
                     if let language, !language.isEmpty {
-                        title = NSAttributedString(string: language.capitalized, font: boldFont.withSize(round(boldFont.pointSize * 0.8235294117647058)), textColor: codeBlockTitleColor)
+                        let titleFont = blockFonts?.bold ?? boldFont
+                        title = NSAttributedString(string: language.capitalized, font: titleFont.withSize(round(titleFont.pointSize * 0.8235294117647058)), textColor: codeBlockTitleColor)
                     }
-                    string.addAttribute(NSAttributedString.Key(rawValue: "Attribute__Blockquote"), value: TextNodeBlockQuoteData(kind: .code(language: language), title: title, color: codeBlockAccentColor, secondaryColor: nil, tertiaryColor: nil, backgroundColor: codeBlockBackgroundColor, isCollapsible: false), range: range)
+                    string.addAttribute(NSAttributedString.Key(rawValue: "Attribute__Blockquote"), value: TextNodeBlockQuoteData(kind: .code(language: language), title: title, color: codeBlockAccentColor, secondaryColor: nil, tertiaryColor: nil, backgroundColor: codeBlockBackgroundColor, fillColor: codeBlockFillColor, isCollapsible: false), range: range)
                 }
             case let .BlockQuote(isCollapsed):
                 addFontAttributes(range, .blockQuote)
@@ -492,18 +546,21 @@ public func stringWithAppliedEntities(_ text: String, entities: [MessageTextEnti
                 fontAttributes.remove(.blockQuote)
                 isQuote = true
             }
+            // A quote keeps the block family when the body is set in another one (New York without bubbles).
+            let quoteFonts = isQuote ? blockFonts : nil
             if fontAttributes == [.bold, .italic] {
-                font = boldItalicFont
+                font = quoteFonts?.boldItalic ?? boldItalicFont
             } else if fontAttributes == [.bold] {
-                font = boldFont
+                font = quoteFonts?.bold ?? boldFont
             } else if fontAttributes == [.italic] {
-                font = italicFont
+                font = quoteFonts?.italic ?? italicFont
             } else if fontAttributes == [.monospace] {
                 font = fixedFont
             } else if fontAttributes == [.smaller] {
-                font = baseFont.withSize(floor(baseFont.pointSize * 0.9))
+                let smallerBaseFont = quoteFonts?.regular ?? baseFont
+                font = smallerBaseFont.withSize(floor(smallerBaseFont.pointSize * 0.9))
             } else {
-                font = baseFont
+                font = quoteFonts?.regular ?? baseFont
             }
             
             if adjustQuoteFontSize, isQuote {
@@ -540,7 +597,8 @@ public func stringWithAppliedEntities(_ text: String, entities: [MessageTextEnti
         if let cachedMessageSyntaxHighlight, let entry = cachedMessageSyntaxHighlight.values[CachedMessageSyntaxHighlight.Spec(language: language, text: codeText)] {
             if let validatedEntry = validatedCachedMessageSyntaxHighlight(entry, expectedLength: range.length, language: language) {
                 for entity in validatedEntry.entities {
-                    string.addAttribute(.foregroundColor, value: UIColor(rgb: UInt32(bitPattern: entity.color)), range: NSRange(location: range.location + entity.range.lowerBound, length: entity.range.upperBound - entity.range.lowerBound))
+                    let color = codeSyntaxPalette?.color(forStoredColor: entity.color) ?? UIColor(rgb: UInt32(bitPattern: entity.color))
+                    string.addAttribute(.foregroundColor, value: color, range: NSRange(location: range.location + entity.range.lowerBound, length: entity.range.upperBound - entity.range.lowerBound))
                 }
             }
         }
@@ -710,15 +768,11 @@ public func extractMessageSyntaxHighlightSpecs(text: String, entities: [MessageT
     let nsString = text as NSString
     for entity in entities {
         if case let .Pre(language) = entity.type, let language, !language.isEmpty {
-            var range = entity.range
-            if range.lowerBound < 0 {
-                range = 0 ..< range.upperBound
-            }
-            if range.upperBound > nsString.length {
-                range = range.lowerBound ..< nsString.length
-            }
-            if range.upperBound != range.lowerBound {
-                result.append(CachedMessageSyntaxHighlight.Spec(language: language, text: nsString.substring(with: NSRange(location: range.lowerBound, length: range.upperBound - range.lowerBound))))
+            let lowerBound = max(0, entity.range.lowerBound)
+            let upperBound = min(nsString.length, entity.range.upperBound)
+            if lowerBound < upperBound {
+                let range = rangeWideningSplitSurrogatePairs(NSRange(location: lowerBound, length: upperBound - lowerBound), in: nsString)
+                result.append(CachedMessageSyntaxHighlight.Spec(language: language, text: nsString.substring(with: range)))
             }
         }
     }
@@ -758,7 +812,10 @@ public func asyncUpdateMessageSyntaxHighlight(engine: TelegramEngine, messageId:
         }
         
         if let entry = EngineCodableEntry(CachedMessageSyntaxHighlight(values: updated)) {
-            return engine.messages.storeLocallyDerivedData(messageId: messageId, data: ["code": entry]).start(completed: {
+            // Merge: replacing the whole dictionary would erase the message's other derived keys ("mps", "widget").
+            return engine.messages.updateLocallyDerivedData(messageId: messageId, update: { current in
+                return derivedDataSetting(current, key: "code", to: entry)
+            }).start(completed: {
                 subscriber.putCompletion()
             })
         } else {

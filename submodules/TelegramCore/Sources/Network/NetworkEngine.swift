@@ -16,10 +16,14 @@ public struct NetworkEngineRequestOptions: Equatable {
     /// When set, a pending request that sees no transport activity for 5 seconds triggers a
     /// secure transport reset and a new transport transaction.
     public var needsTimeoutTimer: Bool
+    /// The launch lead (launch sync time, Part 3): the account's first sync request of the process. On a main session
+    /// told to await it (`NetworkEngineSession.awaitLaunchLead`), nothing else goes until its round ends. Rust only.
+    public var isLaunchLead: Bool
     
-    public init(expectedResponseSize: Int32 = 0, needsTimeoutTimer: Bool = false) {
+    public init(expectedResponseSize: Int32 = 0, needsTimeoutTimer: Bool = false, isLaunchLead: Bool = false) {
         self.expectedResponseSize = expectedResponseSize
         self.needsTimeoutTimer = needsTimeoutTimer
+        self.isLaunchLead = isLaunchLead
     }
 }
 
@@ -46,11 +50,24 @@ public struct NetworkEngineResponseInfo: Equatable {
     public var networkType: Int32
     /// Seconds between sending the request and receiving the response, or 0 when unknown.
     public var duration: Double
-    
-    public init(timestamp: Double, networkType: Int32, duration: Double) {
+    /// The message ids the request went out under, over every engine session it was in (a message sent again
+    /// under the same id counts once). More than one: the server may have run it more than once. Meaningful on a
+    /// success; an engine reports 1 when it does not know.
+    public var transmissions: Int
+    /// The message id the answer is for: the send whose execution the answer is. 0 when the engine does not know.
+    public var answeredMessageId: Int64
+    /// The message id the answered send's `invokeAfterMsg` named, the request it depends on
+    /// (`NetworkEngineRequest.dependsOn`): the server ran this send after that message's execution. 0 when it carried
+    /// none, or when the engine cannot tell which one its message id went out with.
+    public var chainedToMessageId: Int64
+
+    public init(timestamp: Double, networkType: Int32, duration: Double, transmissions: Int = 1, answeredMessageId: Int64 = 0, chainedToMessageId: Int64 = 0) {
         self.timestamp = timestamp
         self.networkType = networkType
         self.duration = duration
+        self.transmissions = transmissions
+        self.answeredMessageId = answeredMessageId
+        self.chainedToMessageId = chainedToMessageId
     }
 }
 
@@ -98,6 +115,12 @@ public final class NetworkEngineRequest {
     public let progress: ((Float, Int) -> Void)?
     private let shouldContinueAfterErrorImpl: (NetworkEngineErrorContext) -> Bool
     private let completedImpl: (Result<NetworkEngineResponse, NetworkEngineRequestFailure>) -> Void
+    /// The message ids it went out under in the engine sessions it moved from (`networkEngineMove`), added to its
+    /// answer's `transmissions`. Written before the move adds it to the next service.
+    private(set) var transmissionsBeforeMove: Int = 0
+    /// Set on a launch lead by the switching wrapper, which carries the wait to a replacement session until it is
+    /// called: once, at the request's completion.
+    var launchLeadEnded: (() -> Void)?
     /// Set by `NetworkTelemetry` before the request reaches an engine, and only read afterwards.
     var telemetry: NetworkTelemetry?
     var telemetryInfo: NetworkTelemetryRequestInfo?
@@ -127,6 +150,29 @@ public final class NetworkEngineRequest {
         self.completedImpl = completed
     }
     
+    /// A request an engine sends on its own behalf, outside `Network` (an authorization transfer it runs
+    /// for `MTContext`): logged as `name`, no dependency, no quick ack, no progress.
+    public convenience init(
+        payload: Data,
+        name: String,
+        parse: @escaping (Data) -> Any?,
+        shouldContinueAfterError: @escaping (NetworkEngineErrorContext) -> Bool,
+        completed: @escaping (Result<NetworkEngineResponse, NetworkEngineRequestFailure>) -> Void
+    ) {
+        self.init(
+            payload: payload,
+            metadata: WrappedRequestMetadata(metadata: name, tag: nil),
+            shortMetadata: WrappedRequestShortMetadata(shortMetadata: name),
+            parse: parse,
+            options: NetworkEngineRequestOptions(),
+            shouldContinueAfterError: shouldContinueAfterError,
+            dependsOn: nil,
+            acknowledged: nil,
+            progress: nil,
+            completed: completed
+        )
+    }
+    
     /// Asked on `FLOOD_WAIT_X`, `FLOOD_PREMIUM_WAIT_X` and `500`/`-500` errors. `true` retries the
     /// request after the wait (2 seconds for server errors), `false` completes it with the error.
     public func shouldContinueAfterError(_ context: NetworkEngineErrorContext) -> Bool {
@@ -139,12 +185,33 @@ public final class NetworkEngineRequest {
     
     /// Called by the engine exactly once, unless the request is cancelled first.
     public func completed(_ result: Result<NetworkEngineResponse, NetworkEngineRequestFailure>) {
+        if let launchLeadEnded = self.launchLeadEnded {
+            self.launchLeadEnded = nil
+            launchLeadEnded()
+        }
+        var result = result
+        if self.transmissionsBeforeMove != 0 {
+            switch result {
+            case let .success(response):
+                var info = response.info
+                info.transmissions += self.transmissionsBeforeMove
+                result = .success(NetworkEngineResponse(result: response.result, info: info))
+            case let .failure(failure):
+                var info = failure.info
+                info.transmissions += self.transmissionsBeforeMove
+                result = .failure(NetworkEngineRequestFailure(error: failure.error, info: info))
+            }
+        }
         if let telemetry = self.telemetry, let info = self.telemetryInfo {
             telemetry.completed(request: self, info: info, result: result)
         }
         self.completedImpl(result)
     }
     
+    fileprivate func addTransmissionsBeforeMove(_ transmissions: Int) {
+        self.transmissionsBeforeMove += transmissions
+    }
+
     deinit {
         if let telemetry = self.telemetry, let info = self.telemetryInfo, !self.telemetryProgress.finished {
             telemetry.released(request: self, info: info)
@@ -152,11 +219,44 @@ public final class NetworkEngineRequest {
     }
 }
 
+/// The id every request gets when its `WrappedRequestMetadata` is made (launch sync time, Part 2), unique in the
+/// process: a session reset names the requests it leaves valid by it (`NetworkSessionResetValidRequests`).
+public struct NetworkRequestId: Hashable, CustomStringConvertible {
+    public let value: Int64
+
+    public init(value: Int64) {
+        self.value = value
+    }
+
+    public var description: String {
+        return "\(self.value)"
+    }
+}
+
+/// The requests a session reset leaves valid: each was still pending in the engine when it read the session change (no
+/// answer received; sent or not), so it will be answered from the new session (the new session accepted it, the engine
+/// resends it, or it has not gone out yet). A request whose answer the engine had received is never listed; neither is
+/// one the engine did not hold yet. `none` for a reset that names nothing (`updatesTooLong`, a lost update stream).
+public struct NetworkSessionResetValidRequests: Equatable {
+    public let ids: Set<NetworkRequestId>
+
+    public init(ids: Set<NetworkRequestId>) {
+        self.ids = ids
+    }
+
+    public static let none = NetworkSessionResetValidRequests(ids: Set())
+
+    public func contains(_ id: NetworkRequestId) -> Bool {
+        return self.ids.contains(id)
+    }
+}
+
 /// Receiver of non-RPC messages pushed by the server on a session.
 public protocol NetworkEngineUpdateSink: AnyObject {
     /// The session was reset on either side (a new client session, or `new_session_created`).
-    /// Updates may have been lost, so the receiver must resynchronize.
-    func networkSessionDidReset()
+    /// Updates may have been lost, so the receiver must resynchronize. `valid` lists the requests the reset leaves valid
+    /// (`NetworkSessionResetValidRequests`).
+    func networkSessionDidReset(valid: NetworkSessionResetValidRequests)
     /// A parsed message that is not an MTProto service message or an `rpc_result`, in receive
     /// order. `message` is the value produced by `MTContext.serialization.parseMessage`.
     func networkSessionDidReceive(message: Any)
@@ -214,20 +314,101 @@ public protocol NetworkEngineSession: AnyObject {
     /// may use it to choose keepalive timing. Sessions start offline; `Network` applies its current
     /// value right after creating a session.
     func setOnline(_ online: Bool)
+    /// The launch gate (launch sync time, Part 3): from now on the session sends nothing but the request marked
+    /// `isLaunchLead` (and its key's bind) until that request's first answer, its cancel, 10 s after it first went
+    /// out, or 5 s from now with none marked. `Network` calls it right after creating an authorized main-app
+    /// account's main session. Engines without the gate (MtProtoKit) do nothing; wrappers forward it.
+    func awaitLaunchLead()
     func addUpdateSink(_ sink: NetworkEngineUpdateSink)
     /// Tears a worker session down. The main session is never stopped explicitly.
     func stop()
-    /// Moves every request that has not completed to `service`, as if it had been added there:
-    /// the session never calls back for a moved request, and disposing the disposable `add`
-    /// returned for it cancels it on `service`. `completion` runs once every request has moved.
-    func movePendingRequests(to service: NetworkEngineRequestService, completion: @escaping () -> Void)
+    /// Moves every request that has not completed to `service` without running any of them twice (a
+    /// live engine switch), as if it had been added there: the session never calls back for a moved
+    /// request, and disposing the disposable `add` returned for it cancels it on `service`. A request
+    /// that never reached the server moves at once (after what is left of a flood wait it was serving);
+    /// one the server may have stays until its answer comes, which completes it as usual, for `deadline`
+    /// seconds at most (an engine may extend it while answers keep arriving, to 30 s), and then follows
+    /// `networkEngineReleaseDecision`. Requests added to the session afterwards move at once.
+    /// `completion` runs once nothing is left; the session is then stopped.
+    func movePendingRequests(to service: NetworkEngineRequestService, deadline: Double, completion: @escaping () -> Void)
     /// Calls `observer` whenever the engine gives up on one of the session's connections. Engines
     /// that cannot tell why need not call it.
     func observeConnectionDrops(_ observer: @escaping (NetworkEngineConnectionDrop) -> Void)
+    /// What the session heard from the server lately, for the local health check
+    /// (`NetworkLivenessMonitor`); nil from engines that do not tell, which the check never judges.
+    func serverActivity(_ reply: @escaping (NetworkEngineServerActivity?) -> Void)
 }
 
 public extension NetworkEngineSession {
     func observeConnectionDrops(_ observer: @escaping (NetworkEngineConnectionDrop) -> Void) {
+    }
+
+    func serverActivity(_ reply: @escaping (NetworkEngineServerActivity?) -> Void) {
+        reply(nil)
+    }
+}
+
+/// What a session heard from the server lately, in seconds of a clock that also runs while the device
+/// sleeps (the Rust bridge's monotonic clock).
+public struct NetworkEngineServerActivity: Equatable {
+    /// Since the server last sent the session anything (an answer, an update, a pong, a bind's answer);
+    /// nil if it never did.
+    public var silentFor: Double?
+    /// How long the session has had requests waiting for answers without a break; nil while none waits.
+    public var waitingFor: Double?
+    /// The session's connection is up and the server answered on it.
+    public var connected: Bool
+
+    public init(silentFor: Double?, waitingFor: Double?, connected: Bool) {
+        self.silentFor = silentFor
+        self.waitingFor = waitingFor
+        self.connected = connected
+    }
+}
+
+/// What a session that hands its requests over to another (`movePendingRequests`) does with one it let go.
+public enum NetworkEngineReleaseDecision: Equatable {
+    /// Send it on the other session, after this many seconds.
+    case move(after: Double)
+    /// Complete it with `networkEngineSwitchedError`.
+    case fail
+}
+
+/// The error a request fails with when it may have run under the session it was on and its policy
+/// does not allow running it again: `500 ENGINE_SWITCHED`, as `500 TEMP_KEY_ROTATED` after a key
+/// rotation.
+public let networkEngineSwitchedError: MTRpcError = MTRpcError(errorCode: 500, errorDescription: "ENGINE_SWITCHED")
+
+/// A request that never reached the server moves, after what is left of the wait it was serving. One
+/// that may have reached it moves only if `allowsServerError` (the request's
+/// `shouldContinueAfterError` with one more internal server error) allows it: the server may have run it
+/// and its answer is lost with the old session.
+public func networkEngineReleaseDecision(mayHaveRun: Bool, retryAfter: Double, allowsServerError: () -> Bool) -> NetworkEngineReleaseDecision {
+    if !mayHaveRun {
+        return .move(after: retryAfter.isFinite ? max(0.0, retryAfter) : 0.0)
+    }
+    return allowsServerError() ? .move(after: 0.0) : .fail
+}
+
+/// Adds `request` to `service` now, or after `delay` seconds. The returned disposable cancels it in
+/// either case; disposed before the delay ends, the request never reaches `service`. `transmissions`: the message
+/// ids it already went out under (at least 1 when it may have reached the server), added to its answer's.
+public func networkEngineMove(_ request: NetworkEngineRequest, to service: NetworkEngineRequestService, after delay: Double, transmissions: Int = 0) -> Disposable {
+    request.addTransmissionsBeforeMove(transmissions)
+    if !(delay > 0.0) {
+        return service.add(request)
+    }
+    let cancelled = Atomic<Bool>(value: false)
+    let moved = MetaDisposable()
+    Queue.concurrentDefaultQueue().after(delay, {
+        if cancelled.with({ $0 }) {
+            return
+        }
+        moved.set(service.add(request))
+    })
+    return ActionDisposable {
+        let _ = cancelled.swap(true)
+        moved.dispose()
     }
 }
 
@@ -259,6 +440,27 @@ public protocol NetworkEngine: AnyObject {
     var kind: NetworkEngineKind { get }
     /// `delegate` is held weakly and must be set before the session can report anything.
     func makeSession(datacenterId: Int, role: NetworkEngineSessionRole, usageCalculationInfo: MTNetworkUsageCalculationInfo?, delegate: NetworkEngineSessionDelegate?) -> NetworkEngineSession
+    /// The engine carries the network from now on: it may take over what `MTContext` does on the network
+    /// besides sessions (making auth keys, transferring authorizations). Called once when the network
+    /// starts on it and whenever a live switch moves the network to it.
+    func activate()
+    /// The network moved to another engine: what `activate` took over goes back to `MTContext`'s own.
+    func deactivate()
+    /// A name for the network the device is on now (no address in it), which the local health check
+    /// rate-limits its probes by; nil when the engine cannot tell.
+    func networkIdentity() -> String?
+}
+
+public extension NetworkEngine {
+    func activate() {
+    }
+
+    func deactivate() {
+    }
+
+    func networkIdentity() -> String? {
+        return nil
+    }
 }
 
 /// Supplies an alternative engine. Passed through `NetworkInitializationArguments`, so a process

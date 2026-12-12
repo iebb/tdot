@@ -40,9 +40,40 @@ final class ChatListRichTextPreviewTests: XCTestCase {
         return EngineMessage(stableId: 1, stableVersion: 0, id: MessageId(peerId: peerId, namespace: Namespaces.Message.Cloud, id: 1), globallyUniqueId: nil, groupingKey: nil, groupInfo: nil, threadId: nil, timestamp: 0, flags: [], tags: [], globalTags: [], localTags: [], customTags: [], forwardInfo: nil, author: nil, text: text, attributes: attributes + extraAttributes, media: media, peers: [:], associatedMessages: [:], associatedMessageIds: [], associatedMedia: [:], associatedThreadInfo: nil, associatedStories: [:])
     }
 
+    // MARK: NAGRAM
+    func testRuleChangesInvalidateTheSameMessagePreview() {
+        let original = message("My private number")
+        let replaced = message("My new label")
+        let spoiler = TextEntitiesMessageAttribute(entities: [MessageTextEntity(range: 3 ..< 10, type: .Spoiler)])
+        let masked = message("My private number", extraAttributes: [spoiler])
+        XCTAssertTrue(nagramChatListPreviewMatches(original, message("My private number")))
+        XCTAssertTrue(nagramChatListPreviewMatches(masked, message("My private number", extraAttributes: [spoiler])))
+        XCTAssertFalse(nagramChatListPreviewMatches(original, replaced))
+        XCTAssertFalse(nagramChatListPreviewMatches(original, masked))
+        XCTAssertFalse(nagramChatListPreviewMatches(masked, nil))
+    }
+
     private func selected(_ messages: [EngineMessage]) -> (String, NSAttributedString?) {
         let value = chatListItemStrings(strings: defaultPresentationStrings, nameDisplayOrder: .firstLast, dateTimeFormat: dateFormat, contentSettings: .default, messages: messages, chatPeer: EngineRenderedPeer(peerId: peerId, peers: [:], associatedMedia: [:]), accountPeerId: peerId)
         return (value.messageText, value.richTextPreview)
+    }
+
+    private func describe(_ message: EngineMessage) -> String {
+        return descriptionStringForMessage(contentSettings: .default, message: message, strings: defaultPresentationStrings, nameDisplayOrder: .firstLast, dateTimeFormat: dateFormat, accountPeerId: peerId).0.string
+    }
+
+    /// A widget message's preview text is its caption, else the localized "Widget" stub (widget-sandbox v0.1.0,
+    /// integration.md "Caption and preview"): in the chat list and in the reply, pinned and notification headers.
+    func testACaptionedWidgetPreviewsItsCaption() {
+        let widget = EngineMedia(TelegramMediaWidget(width: 0, height: 0, payload: Data([0x1f, 0x8b])))
+        XCTAssertEqual(selected([message("Weekly report", media: [widget])]).0, "Weekly report")
+        XCTAssertEqual(describe(message("Weekly report", media: [widget])), "Weekly report")
+    }
+
+    func testAWidgetWithoutCaptionIsTheWidgetStub() {
+        let widget = EngineMedia(TelegramMediaWidget(width: 0, height: 0, payload: Data([0x1f, 0x8b])))
+        XCTAssertEqual(selected([message("", media: [widget])]).0, "Widget")
+        XCTAssertEqual(describe(message("", media: [widget])), "Widget")
     }
 
     func testLocalizationResourcesAvailable() {

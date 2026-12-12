@@ -43,6 +43,7 @@ static const void *disableAutomaticKeyboardHandlingKey = &disableAutomaticKeyboa
 static const void *setNeedsStatusBarAppearanceUpdateKey = &setNeedsStatusBarAppearanceUpdateKey;
 static const void *inputAccessoryHeightProviderKey = &inputAccessoryHeightProviderKey;
 static const void *interactiveTransitionGestureRecognizerTestKey = &interactiveTransitionGestureRecognizerTestKey;
+static const void *takesHorizontalDragTestKey = &takesHorizontalDragTestKey;
 static const void *UIViewControllerHintWillBePresentedInPreviewingContextKey = &UIViewControllerHintWillBePresentedInPreviewingContextKey;
 static const void *disablesInteractiveModalDismissKey = &disablesInteractiveModalDismissKey;
 static const void *forceFullRefreshRateKey = &forceFullRefreshRateKey;
@@ -396,26 +397,142 @@ static NSString *TGEncodeText(NSString *string, int key) {
     return result;
 }
 
-static void registerEffectViewOverrides(void) {
-    NSMutableArray<NSString *> *nameList = [[NSMutableArray alloc] init];
-    [nameList addObject:TGEncodeText(@"_TtC5UIKitP33_ACD4A08F4BE9D00246F2A9C24A80CA8817UISDFBackdropView", 0)];
-    NSString *selectorString = [@"backdropLayer" stringByAppendingString:@":didChangeLuma:"];
-    
-    for (NSString *name in nameList) {
-        Class classValue = NSClassFromString(name);
-        if (classValue == nil) {
+static char glassBlurRadiusKey;
+static NSString *glassBackgroundFilterName = nil;
+static NSString *inputBlurRadiusKey = nil;
+static NSString *morphContainerClassSuffix = nil;
+
+static void (*original_backdropSetFilters)(CALayer *, SEL, NSArray *) = NULL;
+static double morphGlassBlurRadius = 0.0;
+
+static double glassBlurRadiusForView(UIView *view) {
+    UIView *current = view;
+    for (int i = 0; current != nil && i < 12; i++) {
+        if ([current isKindOfClass:[EffectSettingsContainerView class]]) {
+            return ((EffectSettingsContainerView *)current).glassBlurRadius;
+        }
+        if (morphGlassBlurRadius > 0.0 && [NSStringFromClass([current class]) hasSuffix:morphContainerClassSuffix]) {
+            return morphGlassBlurRadius;
+        }
+        current = current.superview;
+    }
+    return 0.0;
+}
+
+static void replacement_backdropSetFilters(CALayer *self, SEL selector, NSArray *filters) {
+    id delegate = self.delegate;
+    if (filters.count != 0 && [delegate isKindOfClass:[UIView class]]) {
+        double radius = glassBlurRadiusForView((UIView *)delegate);
+        if (radius > 0.0) {
+            for (id filter in filters) {
+                if ([[filter valueForKey:@"name"] isEqual:glassBackgroundFilterName]) {
+                    objc_setAssociatedObject(filter, &glassBlurRadiusKey, @(radius), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    [filter setValue:@(radius) forKey:inputBlurRadiusKey];
+                }
+            }
+        }
+    }
+    original_backdropSetFilters(self, selector, filters);
+}
+
+static void applyGlassBlurRadiusToBackdropLayer(double radius, CALayer *layer) {
+    NSArray *filters = layer.filters;
+    for (id filter in filters) {
+        if (![[filter valueForKey:@"name"] isEqual:glassBackgroundFilterName]) {
             continue;
         }
-        
-        Method method = (Method)[RuntimeUtils getMethodOfClass:classValue selector:NSSelectorFromString(selectorString)];
+        objc_setAssociatedObject(filter, &glassBlurRadiusKey, radius > 0.0 ? @(radius) : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (radius <= 0.0) {
+            return;
+        }
+        NSNumber *current = [filter valueForKey:inputBlurRadiusKey];
+        if (current == nil || current.doubleValue != radius) {
+            layer.filters = @[];
+            [filter setValue:@(radius) forKey:inputBlurRadiusKey];
+            layer.filters = filters;
+        }
+        return;
+    }
+}
+
+static void (*original_backdropViewDidMoveToWindow)(UIView *, SEL) = NULL;
+static void replacement_backdropViewDidMoveToWindow(UIView *self, SEL selector) {
+    original_backdropViewDidMoveToWindow(self, selector);
+    if (self.window != nil) {
+        double radius = glassBlurRadiusForView(self);
+        if (radius > 0.0) {
+            applyGlassBlurRadiusToBackdropLayer(radius, self.layer);
+        }
+    }
+}
+
+static void (*original_filterSetValueForKey)(NSObject *, SEL, id, NSString *) = NULL;
+static void replacement_filterSetValueForKey(NSObject *self, SEL selector, id value, NSString *key) {
+    if ([key isEqualToString:inputBlurRadiusKey]) {
+        NSNumber *radius = objc_getAssociatedObject(self, &glassBlurRadiusKey);
+        if (radius != nil) {
+            value = radius;
+        }
+    }
+    original_filterSetValueForKey(self, selector, value, key);
+}
+
+static void registerEffectViewOverrides(void) {
+    glassBackgroundFilterName = TGEncodeText(@"hmbttCbdlhspvoe", -1);
+    inputBlurRadiusKey = TGEncodeText(@"joqvuCmvsSbejvt", -1);
+    morphContainerClassSuffix = TGEncodeText(@"NpsqiBojnbujpoDpoubjofsWjfx", -1);
+    Class filterClass = NSClassFromString(TGEncodeText(@"DBGjmufs", -1));
+    if (filterClass != nil) {
+        Method m = class_getInstanceMethod(filterClass, @selector(setValue:forKey:));
+        if (m) {
+            original_filterSetValueForKey = (void (*)(NSObject *, SEL, id, NSString *))method_getImplementation(m);
+            class_replaceMethod(filterClass, @selector(setValue:forKey:), (IMP)&replacement_filterSetValueForKey, method_getTypeEncoding(m));
+        }
+    }
+    Class backdropClass = NSClassFromString(TGEncodeText(@"DBCbdlespqMbzfs", -1));
+    if (backdropClass != nil) {
+        Method filtersMethod = class_getInstanceMethod(backdropClass, @selector(setFilters:));
+        if (filtersMethod) {
+            original_backdropSetFilters = (void (*)(CALayer *, SEL, NSArray *))method_getImplementation(filtersMethod);
+            class_replaceMethod(backdropClass, @selector(setFilters:), (IMP)&replacement_backdropSetFilters, method_getTypeEncoding(filtersMethod));
+        }
+    }
+
+    // UIKit's SDF glass backdrop view is file-private on iOS 26 and module-level from iOS 27, where its old name
+    // resolves to nil (which left the luma limits uninstalled there before both names were tried). Only the name that
+    // exists on this OS is looked up: this runs in +load, before main, and a Swift class name that does not exist
+    // makes NSClassFromString fall back to the Swift runtime, which scans every loaded image's type metadata records.
+    // In TelegramUIFramework that took ~210 ms of every launch (release build, iPhone 17 Pro Max, iOS 27.0.1).
+    NSString *privateBackdropViewClassName = TGEncodeText(@"_TtC5UIKitP33_ACD4A08F4BE9D00246F2A9C24A80CA8817UISDFBackdropView", 0);
+    NSString *moduleBackdropViewClassName = TGEncodeText(@"_TtC5UIKit17UISDFBackdropView", 0);
+    Class privateBackdropViewClass = nil;
+    Class moduleBackdropViewClass = nil;
+    if (@available(iOS 27.0, *)) {
+        moduleBackdropViewClass = NSClassFromString(moduleBackdropViewClassName);
+    } else {
+        privateBackdropViewClass = NSClassFromString(privateBackdropViewClassName);
+    }
+
+    Class backdropViewClass = privateBackdropViewClass;
+    if (backdropViewClass != nil) {
+        Method moveMethod = class_getInstanceMethod(backdropViewClass, @selector(didMoveToWindow));
+        if (moveMethod) {
+            original_backdropViewDidMoveToWindow = (void (*)(UIView *, SEL))method_getImplementation(moveMethod);
+            class_replaceMethod(backdropViewClass, @selector(didMoveToWindow), (IMP)&replacement_backdropViewDidMoveToWindow, method_getTypeEncoding(moveMethod));
+        }
+    }
+    NSString *selectorString = [@"backdropLayer" stringByAppendingString:@":didChangeLuma:"];
+
+    Class lumaClass = moduleBackdropViewClass ?: privateBackdropViewClass;
+    if (lumaClass != nil) {
+        Method method = (Method)[RuntimeUtils getMethodOfClass:lumaClass selector:NSSelectorFromString(selectorString)];
         if (method) {
             const char *typeEncoding = method_getTypeEncoding(method);
             if (strcmp(typeEncoding, "v32@0:8@16d24") == 0) {
                 original_backdropLayerDidChangeLuma = (id (*)(id, SEL, CALayer *, double))method_getImplementation(method);
-                [RuntimeUtils replaceMethodImplementationOfClass:classValue selector:NSSelectorFromString(selectorString) replacement:(IMP)&replacement_backdropLayerDidChangeLuma];
+                [RuntimeUtils replaceMethodImplementationOfClass:lumaClass selector:NSSelectorFromString(selectorString) replacement:(IMP)&replacement_backdropLayerDidChangeLuma];
             }
         }
-        break;
     }
 }
 
@@ -835,6 +952,14 @@ static NSMutableDictionary<NSString *, TrustedWebRecord *> *trustedWebRecords() 
     [self setAssociatedObject:[block copy] forKey:interactiveTransitionGestureRecognizerTestKey];
 }
 
+- (BOOL (^)(CGPoint))takesHorizontalDragTest {
+    return [self associatedObjectForKey:takesHorizontalDragTestKey];
+}
+
+- (void)setTakesHorizontalDragTest:(BOOL (^)(CGPoint))block {
+    [self setAssociatedObject:[block copy] forKey:takesHorizontalDragTestKey];
+}
+
 - (UIResponderDisableAutomaticKeyboardHandling)disableAutomaticKeyboardHandling {
     return (UIResponderDisableAutomaticKeyboardHandling)[[self associatedObjectForKey:disableAutomaticKeyboardHandlingKey] unsignedIntegerValue];
 }
@@ -959,10 +1084,30 @@ void snapshotViewByDrawingInContext(UIView * _Nonnull view) {
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self != nil) {
+        // No limit until the owner sets one: a luma that arrives first passes through instead of clamping to 0.
         _lumaMin = 0.0;
-        _lumaMax = 0.0;
+        _lumaMax = 1.0;
     }
     return self;
 }
+
++ (double)morphGlassBlurRadius {
+    return morphGlassBlurRadius;
+}
+
++ (void)setMorphGlassBlurRadius:(double)radius {
+    morphGlassBlurRadius = radius;
+}
+
++ (void)applyGlassBlurRadius:(double)radius toLayerTree:(CALayer *)layer depth:(int)depth {
+    if (depth > 12) {
+        return;
+    }
+    applyGlassBlurRadiusToBackdropLayer(radius, layer);
+    for (CALayer *sublayer in layer.sublayers) {
+        [self applyGlassBlurRadius:radius toLayerTree:sublayer depth:depth + 1];
+    }
+}
+
 
 @end

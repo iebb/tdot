@@ -25,6 +25,8 @@ public class ChatMessagePaymentAlertController: AlertScreen {
     private let chatPeerId: EnginePeer.Id
     private let showBalance: Bool
     private let animateBalanceOverlay: Bool
+    /// Replaces the account's TON balance in the balance overlay, such as the built-in wallet's for an on-chain purchase.
+    private let tonBalance: Signal<Int64, NoError>?
     
     private var didUpdateCurrency = false
     
@@ -47,8 +49,10 @@ public class ChatMessagePaymentAlertController: AlertScreen {
         chatPeerId: EnginePeer.Id,
         showBalance: Bool = true,
         currencySignal: Signal<CurrencyAmount.Currency, NoError> = .single(.stars),
-        animateBalanceOverlay: Bool = true
+        animateBalanceOverlay: Bool = true,
+        tonBalance: Signal<Int64, NoError>? = nil
     ) {
+        self.tonBalance = tonBalance
         self.context = context
         self.presentationData = presentationData
         self.parentNavigationController = navigationController
@@ -167,6 +171,7 @@ public class ChatMessagePaymentAlertController: AlertScreen {
                         peerId: self.chatPeerId.namespace == Namespaces.Peer.CloudChannel ? self.chatPeerId : context.account.peerId,
                         theme: self.presentationData.theme,
                         currency: currency,
+                        tonBalance: self.tonBalance,
                         action: { [weak self] in
                             guard let self, let starsContext = context.starsContext, let navigationController = self.parentNavigationController, let currency = self.currency else {
                                 return
@@ -211,7 +216,10 @@ public class ChatMessagePaymentAlertController: AlertScreen {
                         view.layer.animateAlpha(from: 0.0, to: 1.0, duration: 0.25)
                     }
                 }
-                balanceTransition.setFrame(view: view, frame: CGRect(origin: CGPoint(x: floorToScreenPixels((layout.size.width - balanceSize.width) / 2.0), y: insets.top + 5.0), size: balanceSize))
+                // Centered in the band between the side safe insets, on the alert's own axis (iPhone Duo's side
+                // strip); with equal insets this is the full width's center.
+                let balanceX = layout.safeInsets.left + floorToScreenPixels((layout.size.width - layout.safeInsets.left - layout.safeInsets.right - balanceSize.width) / 2.0)
+                balanceTransition.setFrame(view: view, frame: CGRect(origin: CGPoint(x: balanceX, y: insets.top + 5.0), size: balanceSize))
             }
         }
     }

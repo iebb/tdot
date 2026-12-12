@@ -15,6 +15,9 @@ public struct PeerStatusSettings: PostboxCoding, Equatable {
         public static let addExceptionWhenAddingContact = Flags(rawValue: 1 << 5)
         public static let autoArchived = Flags(rawValue: 1 << 7)
         public static let suggestAddMembers = Flags(rawValue: 1 << 8)
+        /// The server marked the chat as spam (`peerSettings.spam`, `dialog.spam`): the SPAM badge and the spam bar.
+        /// Only "Not Spam" (`messages.reportNotSpam`) clears it; hiding the bar and unarchiving keep it.
+        public static let spam = Flags(rawValue: 1 << 9)
 
     }
     
@@ -42,6 +45,8 @@ public struct PeerStatusSettings: PostboxCoding, Equatable {
     public var phoneCountry: String?
     public var nameChangeDate: Int32?
     public var photoChangeDate: Int32?
+    public var botInviterId: PeerId?
+    public var botOwnerId: PeerId?
     
     public init() {
         self.flags = PeerStatusSettings.Flags()
@@ -53,6 +58,8 @@ public struct PeerStatusSettings: PostboxCoding, Equatable {
         self.phoneCountry = nil
         self.nameChangeDate = nil
         self.photoChangeDate = nil
+        self.botInviterId = nil
+        self.botOwnerId = nil
     }
     
     public init(
@@ -65,7 +72,9 @@ public struct PeerStatusSettings: PostboxCoding, Equatable {
         registrationDate: String? = nil,
         phoneCountry: String? = nil,
         nameChangeDate: Int32? = nil,
-        photoChangeDate: Int32? = nil
+        photoChangeDate: Int32? = nil,
+        botInviterId: PeerId? = nil,
+        botOwnerId: PeerId? = nil
     ) {
         self.flags = flags
         self.requestChatTitle = requestChatTitle
@@ -77,6 +86,8 @@ public struct PeerStatusSettings: PostboxCoding, Equatable {
         self.phoneCountry = phoneCountry
         self.nameChangeDate = nameChangeDate
         self.photoChangeDate = photoChangeDate
+        self.botInviterId = botInviterId
+        self.botOwnerId = botOwnerId
     }
     
     public init(decoder: PostboxDecoder) {
@@ -90,6 +101,8 @@ public struct PeerStatusSettings: PostboxCoding, Equatable {
         self.phoneCountry = decoder.decodeOptionalStringForKey("phoneCountry")
         self.nameChangeDate = decoder.decodeOptionalInt32ForKey("nameChangeDate")
         self.photoChangeDate = decoder.decodeOptionalInt32ForKey("photoChangeDate")
+        self.botInviterId = decoder.decodeOptionalInt64ForKey("botInviterId").map(PeerId.init)
+        self.botOwnerId = decoder.decodeOptionalInt64ForKey("botOwnerId").map(PeerId.init)
     }
     
     public func encode(_ encoder: PostboxEncoder) {
@@ -139,9 +152,47 @@ public struct PeerStatusSettings: PostboxCoding, Equatable {
         } else {
             encoder.encodeNil(forKey: "photoChangeDate")
         }
+        if let botInviterId = self.botInviterId {
+            encoder.encodeInt64(botInviterId.toInt64(), forKey: "botInviterId")
+        }
+        if let botOwnerId = self.botOwnerId {
+            encoder.encodeInt64(botOwnerId.toInt64(), forKey: "botOwnerId")
+        }
     }
-    
+
     public func contains(_ member: PeerStatusSettings.Flags) -> Bool {
         return self.flags.contains(member)
+    }
+}
+
+public extension PeerStatusSettings.Flags {
+    /// The flags that keep a user's chat suspicious (`CachedUserData.isSuspiciousPeer`).
+    static let suspiciousPeer: PeerStatusSettings.Flags = [.canReport, .canBlock]
+}
+
+public extension CachedUserData {
+    /// The user's chat still shows the report/block panel: they wrote first, and the account has
+    /// neither dismissed the panel nor sent them a message (`enqueueMessages` clears these flags
+    /// locally). Until then the chat shows their links as plain text, hides their buttons and
+    /// emoji status, and marks nothing read.
+    var isSuspiciousPeer: Bool {
+        guard let flags = self.peerStatusSettings?.flags else {
+            return false
+        }
+        return !flags.isDisjoint(with: .suspiciousPeer)
+    }
+}
+
+public extension MessageTextEntity {
+    /// Whether a suspicious peer's text keeps this entity (`CachedUserData.isSuspiciousPeer`). Links,
+    /// mentions, hashtags (cashtags arrive as hashtags), emails, bank cards and TON addresses show as
+    /// plain text.
+    var isShownFromSuspiciousPeer: Bool {
+        switch self.type {
+        case .Url, .TextUrl, .Mention, .TextMention, .Hashtag, .Email, .BankCard, .TonAddress:
+            return false
+        default:
+            return true
+        }
     }
 }

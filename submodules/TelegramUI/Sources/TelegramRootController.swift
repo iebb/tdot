@@ -6,6 +6,7 @@ import TelegramCore
 import SwiftSignalKit
 import TelegramPresentationData
 import AccountContext
+import ProfileScreen
 import ContactListUI
 import CallListUI
 import ChatListUI
@@ -21,26 +22,33 @@ import MediaEditorScreen
 import LegacyComponents
 import LegacyMediaPickerUI
 import LegacyCamera
+import ChatMediaSend
 import AvatarNode
 import LocalMediaResources
 import ImageCompression
 import TextFormat
 import MediaEditor
+import MediaEditorBottomControls
 import PeerInfoScreen
 import PeerInfoStoryGridScreen
 import ShareWithPeersScreen
 import ChatEmptyNode
+import NewsScreen
 // MARK: NAGRAM
+import CoreList // MARK: NAGRAM
 import NagramSettings
 import NagramSettingsSignal
 
 // MARK: NAGRAM
-private func updateNagramGlassOverlayTransparencySettings() {
+private func updateNagramGlassOverlayTransparencySettings(notify: Bool = false) {
     currentGlassOverlayTransparencySettings = {
         return GlassOverlayTransparencySettings(
             followsSystemTransparency: NagramSettings.shared.glassTransparencyFollowsSystem,
             tintStrength: CGFloat(NagramSettings.shared.glassTransparencyFactor)
         )
+    }
+    if notify {
+        NotificationCenter.default.post(name: glassOverlayTransparencySettingsDidChangeNotification, object: nil)
     }
 }
 
@@ -89,18 +97,22 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
     public var rootTabController: TabBarController?
     
     public var contactsController: ContactsController?
+    private weak var pushedContactsController: ContactsController?
     public var callListController: CallListController?
     public var chatListController: ChatListController?
     public var accountSettingsController: PeerInfoScreen?
+    public var newsController: NewsScreen?
     
     private var permissionsDisposable: Disposable?
     private var presentationDataDisposable: Disposable?
     // MARK: NAGRAM
     private var nagramTabBarSettingsDisposable: Disposable?
     private var nagramGlassTransparencyDisposable: Disposable?
+    private var nagramHighRefreshRateScrollingDisposable: Disposable? // MARK: NAGRAM
     private var presentationData: PresentationData
     // MARK: NAGRAM
     private var rootShowCallsTab: Bool = true
+    private var rootShowNewsTab: Bool = false
     
     private var detailsPlaceholderNode: DetailsChatPlaceholderNode?
     
@@ -144,11 +156,11 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
             guard let strongSelf = self else {
                 return
             }
-            strongSelf.updateRootControllers(showCallsTab: strongSelf.rootShowCallsTab)
+            strongSelf.updateRootControllers(showCallsTab: strongSelf.rootShowCallsTab, showNewsTab: strongSelf.rootShowNewsTab)
         })
         self.nagramGlassTransparencyDisposable = (nagramGlassTransparencySignal()
-        |> deliverOnMainQueue).startStrict(next: { [weak self] _ in
-            updateNagramGlassOverlayTransparencySettings()
+        |> deliverOnMainQueue).startStrict(next: { [weak self] version in
+            updateNagramGlassOverlayTransparencySettings(notify: version > 0)
             guard let strongSelf = self else {
                 return
             }
@@ -156,11 +168,24 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
             (strongSelf.rootTabController as? TabBarControllerImpl)?.updateLayout(transition: .immediate)
         })
         
+        // MARK: NAGRAM — the list view lives in Display and the chat history's scroll engine in CoreList, neither of
+        // which can read Nagram settings itself.
+        self.nagramHighRefreshRateScrollingDisposable = (nagramBoolSignal("nagram.highRefreshRateScrolling", defaultValue: false)
+        |> deliverOnMainQueue).startStrict(next: { value in
+            nagramListViewHighFrameRateDragging = value
+            nagramPhysicsScrollHighFrameRateDragging = value
+        })
+        
         if context.sharedContext.applicationBindings.isMainApp {
-            self.applicationInFocusDisposable = (context.sharedContext.applicationBindings.applicationIsActive
+            // MARK: NAGRAM — Show the status bar badge only while the app is active and the setting is on.
+            self.applicationInFocusDisposable = (combineLatest(
+                context.sharedContext.applicationBindings.applicationIsActive,
+                nagramShowAppBadgeSignal()
+            )
+            |> map { isActive, showBadge in isActive && showBadge }
             |> distinctUntilChanged
-            |> deliverOn(Queue.mainQueue())).startStrict(next: { value in
-                context.sharedContext.mainWindow?.setForceBadgeHidden(!value)
+            |> deliverOnMainQueue).startStrict(next: { isVisible in
+                context.sharedContext.mainWindow?.setForceBadgeHidden(!isVisible)
             })
             
             self.storyUploadEventsDisposable = (context.engine.messages.allStoriesUploadEvents()
@@ -183,12 +208,16 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
         self.presentationDataDisposable?.dispose()
         self.nagramTabBarSettingsDisposable?.dispose() // MARK: NAGRAM
         self.nagramGlassTransparencyDisposable?.dispose() // MARK: NAGRAM
+        self.nagramHighRefreshRateScrollingDisposable?.dispose() // MARK: NAGRAM
         self.applicationInFocusDisposable?.dispose()
         self.storyUploadEventsDisposable?.dispose()
     }
     
     public func getContactsController() -> ViewController? {
-        return self.contactsController
+        if let contactsController = self.contactsController, let rootTabController = self.rootTabController, rootTabController.controllers.contains(where: { $0 === contactsController }) {
+            return contactsController
+        }
+        return self.pushedContactsController
     }
     
     public func getChatsController() -> ViewController? {
@@ -234,46 +263,51 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
     }
     
     // MARK: NAGRAM
-    private func nagramRootControllers(showCallsTab: Bool) -> [ViewController] {
+    private func nagramRootControllers(showCallsTab: Bool, showNewsTab: Bool) -> [ViewController] {
         guard let contactsController = self.contactsController, let callListController = self.callListController, let chatListController = self.chatListController, let accountSettingsController = self.accountSettingsController else {
             return []
         }
 
-        let bottomBarSettings = NagramSettings.shared.bottomBarSettings
-        var controllers: [ViewController] = []
-        if !bottomBarSettings.isBottomBarVisible || bottomBarSettings.visibleNavigationItems.contains(.contacts) {
-            controllers.append(contactsController)
+        let items = NagramSettings.shared.bottomBarSettings.rootNavigationItems(showCallsTab: showCallsTab, showNewsTab: showNewsTab)
+        return items.compactMap { item -> ViewController? in
+            switch item {
+            case .contacts: return contactsController
+            case .calls: return callListController
+            case .chats: return chatListController
+            case .news: return self.newsController
+            case .settings: return accountSettingsController
+            case .search: return nil
+            }
         }
-        if showCallsTab && (!bottomBarSettings.isBottomBarVisible || bottomBarSettings.visibleNavigationItems.contains(.calls)) {
-            controllers.append(callListController)
-        }
-        if !bottomBarSettings.isBottomBarVisible || bottomBarSettings.visibleNavigationItems.contains(.chats) || bottomBarSettings.isVisible(.search) {
-            controllers.append(chatListController)
-        }
-        if !bottomBarSettings.isBottomBarVisible || bottomBarSettings.visibleNavigationItems.contains(.settings) {
-            controllers.append(accountSettingsController)
-        }
-        if controllers.isEmpty {
-            controllers.append(chatListController)
-        }
-        return controllers
     }
     
-    public func addRootControllers(showCallsTab: Bool) {
+    public func addRootControllers(showCallsTab: Bool, showNewsTab: Bool) {
         // MARK: NAGRAM
         self.rootShowCallsTab = showCallsTab
+        self.rootShowNewsTab = showNewsTab
         let tabBarController = TabBarControllerImpl(theme: self.presentationData.theme, strings: self.presentationData.strings)
         tabBarController.navigationPresentation = .master
+        // The server's killswitch for swipes between tabs: any value turns them off, from the next swipe on.
+        tabBarController.swipesBetweenTabsDisabled = { [weak self] in
+            guard let self else {
+                return false
+            }
+            return self.context.getAppConfigValue("ios_killswitch_disable_tab_swipe") != nil
+        }
         // MARK: NAGRAM — never expose Telegram's intentional chat-tab crash action.
-        let chatListController = self.context.sharedContext.makeChatListController(context: self.context, location: .chatList(groupId: .root), controlsHistoryPreload: true, hideNetworkActivityStatus: false, previewing: false, enableDebugActions: false)
+        let chatListController = self.context.sharedContext.makeChatListController(context: self.context, location: .chatList(groupId: .root), controlsHistoryPreload: true, hideNetworkActivityStatus: false, previewing: false, enableDebugActions: false, isSideList: false)
         if let sharedContext = self.context.sharedContext as? SharedAccountContextImpl {
             chatListController.tabBarItem.badgeValue = sharedContext.switchingData.chatListBadge
+            chatListController.tabBarItem.accessibilityValue = sharedContext.switchingData.chatListBadgeAccessibilityValue
         }
         let callListController = CallListController(context: self.context, mode: .tab)
+        // Created even when hidden, like the calls tab: `updateRootControllers` shows and hides it.
+        let newsController = NewsScreen(context: self.context)
         
         var controllers: [ViewController] = []
         
-        let contactsController = ContactsController(context: self.context)
+        // MARK: NAGRAM — Contacts is a tab only when Nagram's bottom bar shows it.
+        let contactsController = ContactsController(context: self.context, mode: .tab)
         contactsController.switchToChatsController = {  [weak self] in
             self?.openChatsController(activateSearch: false)
         }
@@ -284,18 +318,32 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
         }
         restoreSettignsController?.updateContext(context: self.context)
         if let sharedContext = self.context.sharedContext as? SharedAccountContextImpl {
-            sharedContext.switchingData = (nil, nil, nil)
+            sharedContext.switchingData = (nil, nil, nil, nil)
         }
         
-        let accountSettingsController = PeerInfoScreenImpl(context: self.context, updatedPresentationData: nil, peerId: self.context.account.peerId, avatarInitiallyExpanded: false, isOpenedFromChat: false, reactionSourceMessageId: nil, callMessages: [], isSettings: true)
+        // Settings v2 (`SettingsScreen`) when the process latched it (`SharedAccountContextImpl.latchSettingsV2`), else
+        // today's tab.
+        let accountSettingsController: PeerInfoScreen
+        if (self.context.sharedContext as? SharedAccountContextImpl)?.settingsV2Enabled == true {
+            let settingsScreen = SettingsScreen(context: self.context)
+            settingsScreen.parentController = self
+            accountSettingsController = settingsScreen
+        } else {
+            let peerInfoScreen = PeerInfoScreenImpl(context: self.context, updatedPresentationData: nil, peerId: self.context.account.peerId, avatarInitiallyExpanded: false, isOpenedFromChat: false, reactionSourceMessageId: nil, callMessages: [], isSettings: true)
+            peerInfoScreen.parentController = self
+            accountSettingsController = peerInfoScreen
+        }
         // MARK: NAGRAM — reuse the settings tab account switcher from the hidden-tab-bar header button.
-        (chatListController as? ChatListControllerImpl)?.settingsContextAction = { [weak self, weak accountSettingsController] sourceView, gesture in
-            accountSettingsController?.presentAccountSwitcher(sourceView: sourceView, gesture: gesture, addAccount: { [weak self] in
-                guard let self else {
-                    return
-                }
+        chatListController.settingsContextAction = { [weak self, weak accountSettingsController] sourceView, gesture in
+            let addAccount = { [weak self] in
+                guard let self else { return }
                 self.context.sharedContext.beginNewAuth(testingEnvironment: self.context.account.testingEnvironment)
-            })
+            }
+            if let screen = accountSettingsController as? SettingsScreen {
+                screen.presentAccountSwitcher(sourceView: sourceView, gesture: gesture, addAccount: addAccount)
+            } else if let screen = accountSettingsController as? PeerInfoScreenImpl {
+                screen.presentAccountSwitcher(sourceView: sourceView, gesture: gesture, addAccount: addAccount)
+            }
         }
         accountSettingsController.tabBarItemDebugTapAction = { [weak self] in
             guard let strongSelf = self else {
@@ -303,13 +351,20 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
             }
             strongSelf.pushViewController(debugController(sharedContext: strongSelf.context.sharedContext, context: strongSelf.context))
         }
-        accountSettingsController.parentController = self
         
+        // MARK: NAGRAM — tab identity stays the same with static icons and animated icons.
+        contactsController.tabBarItem.nagramBottomBarItemId = .contacts
+        callListController.tabBarItem.nagramBottomBarItemId = .calls
+        chatListController.tabBarItem.nagramBottomBarItemId = .chats
+        newsController.tabBarItem.nagramBottomBarItemId = .news
+        accountSettingsController.tabBarItem.nagramBottomBarItemId = .settings
+
         self.contactsController = contactsController
         self.callListController = callListController
+        self.newsController = newsController
         self.chatListController = chatListController
         self.accountSettingsController = accountSettingsController
-        controllers = self.nagramRootControllers(showCallsTab: showCallsTab)
+        controllers = self.nagramRootControllers(showCallsTab: showCallsTab, showNewsTab: showNewsTab)
         let selectedIndex: Int
         if restoreSettignsController != nil, let settingsIndex = controllers.firstIndex(where: { $0 === accountSettingsController }) {
             selectedIndex = settingsIndex
@@ -325,15 +380,21 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
         self.pushViewController(tabBarController, animated: false)
     }
         
-    public func updateRootControllers(showCallsTab: Bool) {
+    public func updateRootControllers(showCallsTab: Bool, showNewsTab: Bool) {
         // MARK: NAGRAM
         self.rootShowCallsTab = showCallsTab
+        self.rootShowNewsTab = showNewsTab
         guard let rootTabController = self.rootTabController as? TabBarControllerImpl else {
             return
         }
-        let controllers = self.nagramRootControllers(showCallsTab: showCallsTab)
+        let controllers = self.nagramRootControllers(showCallsTab: showCallsTab, showNewsTab: showNewsTab)
         
-        rootTabController.setControllers(controllers, selectedIndex: nil)
+        // A removed selected tab would otherwise fall back to index 0: select Chats instead.
+        var selectedIndex: Int?
+        if let currentController = rootTabController.currentController, !controllers.contains(where: { $0 === currentController }) {
+            selectedIndex = controllers.firstIndex(where: { $0 === self.chatListController })
+        }
+        rootTabController.setControllers(controllers, selectedIndex: selectedIndex)
         rootTabController.updateIsTabBarHidden(NagramSettings.shared.hideTabBar, transition: .animated(duration: 0.3, curve: .linear)) // MARK: NAGRAM
     }
     
@@ -364,7 +425,76 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
             return
         }
         controller.view.endEditing(true)
+        if self.context.routesToChatMediaEditorV2(.shortcutCamera) {
+            self.openRootChatCamera(parentController: controller)
+            return
+        }
         presentedLegacyShortcutCamera(context: self.context, saveCapturedMedia: false, saveEditedPhotos: false, mediaGrouping: true, parentController: controller)
+    }
+
+    private func openRootChatCamera(parentController: ViewController) {
+        let context = self.context
+        var hasActiveCall = false
+        if let callManager = context.sharedContext.callManager, callManager.hasActiveCall {
+            hasActiveCall = true
+        }
+        guard let modes = chatCameraModes(isPhotoBanned: false, isVideoBanned: false, hasActiveCall: hasActiveCall) else {
+            return
+        }
+        let options = chatCameraSessionOptions(entry: .shortcut, isEditingMessage: false)
+        let parameters = ChatCameraFlowParameters(
+            camera: ChatCameraParams(
+                allowPhoto: modes.allowPhoto,
+                allowVideo: modes.allowVideo,
+                isSingleShot: options.isSingleShot,
+                hasAudio: modes.hasAudio,
+                saveCapturedMedia: false,
+                recognizedQRCode: { _ in
+                    return false
+                }
+            ),
+            peer: nil,
+            isEditingMessage: false,
+            mediaGrouping: options.mediaGrouping,
+            initialCaption: NSAttributedString(),
+            hasSchedule: false,
+            getCaptionPanelView: {
+                return nil
+            },
+            presentSchedulePicker: { _ in
+            },
+            presentTimerPicker: { _ in
+            }
+        )
+        let camera = makeChatCameraScreen(context: context, parameters: parameters, completion: { [weak parentController] _, messages, _, _, _, _, _, completion in
+            if let parentController {
+                parentController.present(context.sharedContext.makeShareScreen(context: context, params: ShareControllerParams(subject: .fromExternal(1, { peerIds, _, _, _, account, _ in
+                    guard let account = account as? ShareControllerAppAccountContext else {
+                        return .single(.done)
+                    }
+                    return messages
+                    |> `catch` { _ -> Signal<[LegacyAssetPickerEnqueueMessage], ShareControllerError> in
+                        return .single([])
+                    }
+                    |> mapToSignal { messages -> Signal<ShareControllerExternalStatus, ShareControllerError> in
+                        let resultSignals = peerIds.map({ peerId in
+                            return enqueueMessages(account: account.context.account, peerId: peerId, messages: messages.map { $0.message })
+                            |> castError(ShareControllerError.self)
+                            |> mapToSignal { _ -> Signal<ShareControllerExternalStatus, ShareControllerError> in
+                                return .complete()
+                            }
+                        })
+                        return combineLatest(resultSignals)
+                        |> mapToSignal { _ -> Signal<ShareControllerExternalStatus, ShareControllerError> in
+                            return .complete()
+                        }
+                        |> then(.single(ShareControllerExternalStatus.done))
+                    }
+                }), showInChat: nil, externalShare: false)), in: .window(.root))
+            }
+            completion()
+        })
+        parentController.push(camera)
     }
     
     public func openAppIcon() {
@@ -374,7 +504,7 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
         
         self.popToRoot(animated: false)
         
-        if let index = rootTabController.controllers.firstIndex(where: { $0 is PeerInfoScreenImpl }) {
+        if let index = rootTabController.controllers.firstIndex(where: { $0 === self.accountSettingsController }) {
             rootTabController.selectedIndex = index
         }
         
@@ -423,6 +553,8 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
         
         var presentImpl: ((ViewController) -> Void)?
         var returnToCameraImpl: (() -> Void)?
+        var makeEditorBottomHandoffImpl: (() -> CameraScreenEditorBottomHandoff?)?
+        var editorReturnTargetsImpl: (() -> CameraScreenEditorReturnTargets?)?
         var resetCollageImpl: (() -> Void)?
         var dismissCameraImpl: (() -> Void)?
         var showDraftTooltipImpl: (() -> Void)?
@@ -520,6 +652,12 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
                 } else {
                     transitionIn = .camera
                 }
+                let cameraBottomHandoff = transitionIn.flatMap { transitionIn -> CameraScreenEditorBottomHandoff? in
+                    if case .camera = transitionIn {
+                        return makeEditorBottomHandoffImpl?()
+                    }
+                    return nil
+                }
                 
                 let controller = MediaEditorScreenImpl(
                     context: context,
@@ -597,6 +735,16 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
                 controller.collageDraftSaved = {
                     resetCollageImpl?()
                 }
+                if let cameraBottomHandoff {
+                    controller.cameraBottomHandoff = mediaEditorBottomControlsHandoff(cameraBottomHandoff)
+                    controller.cameraBottomHandBack = {
+                        return editorReturnTargetsImpl?().flatMap(mediaEditorBottomControlsHandBack)
+                    }
+                    controller.cameraPreviewFrame = cameraBottomHandoff.previewFrame
+                    controller.cameraReturnPreviewFrame = {
+                        return editorReturnTargetsImpl?()?.previewFrame
+                    }
+                }
                 controller.cancelled = { showDraftTooltip in
                     if showDraftTooltip {
                         showDraftTooltipImpl?()
@@ -620,6 +768,12 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
         }
         dismissCameraImpl = { [weak cameraController] in
             cameraController?.dismiss(animated: false)
+        }
+        makeEditorBottomHandoffImpl = { [weak cameraController] in
+            return cameraController?.makeEditorBottomHandoff()
+        }
+        editorReturnTargetsImpl = { [weak cameraController] in
+            return cameraController?.editorReturnTargets()
         }
         returnToCameraImpl = { [weak cameraController] in
             if let cameraController {
@@ -724,12 +878,12 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
                 return
             }
             
-            var chatListController: ChatListControllerImpl?
+            var chatListController: ChatListController?
             
             if externalState.isPeerArchived {
                 var viewControllers = self.viewControllers
                 
-                let archiveController = ChatListControllerImpl(context: context, location: .chatList(groupId: .archive), controlsHistoryPreload: false, hideNetworkActivityStatus: false, previewing: false, enableDebugActions: false)
+                let archiveController = context.sharedContext.makeChatListController(context: context, location: .chatList(groupId: .archive), controlsHistoryPreload: false, hideNetworkActivityStatus: false, previewing: false, enableDebugActions: false, isSideList: false)
                 if !externalState.isForcedTarget {
                     externalState.transitionOut = archiveController.storyCameraTransitionOut()
                 }
@@ -737,7 +891,7 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
                 viewControllers.insert(archiveController, at: 1)
                 self.setViewControllers(viewControllers, animated: false)
             } else {
-                chatListController = self.chatListController as? ChatListControllerImpl
+                chatListController = self.chatListController
                 if !externalState.isForcedTarget {
                     externalState.transitionOut = chatListController?.storyCameraTransitionOut()
                 }
@@ -767,7 +921,7 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
             }
         }
         
-        if let _ = self.chatListController as? ChatListControllerImpl {
+        if self.chatListController != nil {
             var index: Int32 = 0
             let groupingId = Int32.random(in: 2000000 ..< Int32.max)
             for result in results {
@@ -885,7 +1039,15 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
     
         if let index = rootTabController.controllers.firstIndex(where: { $0 is ContactsController }) {
             rootTabController.selectedIndex = index
+            return
         }
+        
+        if let index = rootTabController.controllers.firstIndex(where: { $0 === self.accountSettingsController }) {
+            rootTabController.selectedIndex = index
+        }
+        let contactsController = ContactsController(context: self.context, mode: .navigation)
+        self.pushedContactsController = contactsController
+        self.pushViewController(contactsController)
     }
         
     public func openSettings(edit: Bool) {
@@ -895,7 +1057,7 @@ public final class TelegramRootController: NavigationController, TelegramRootCon
         
         self.popToRoot(animated: false)
     
-        if let index = rootTabController.controllers.firstIndex(where: { $0 is PeerInfoScreenImpl }) {
+        if let index = rootTabController.controllers.firstIndex(where: { $0 === self.accountSettingsController }) {
             rootTabController.selectedIndex = index
         }
         

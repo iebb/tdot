@@ -9,6 +9,7 @@ import AccountContext
 import OpenInExternalAppUI
 import TelegramUIPreferences
 import UrlWhitelist
+import ContextUI
 
 class InstantPageReferenceControllerNode: ViewControllerTracingNode, ASScrollViewDelegate {
     private let context: AccountContext
@@ -192,14 +193,18 @@ class InstantPageReferenceControllerNode: ViewControllerTracingNode, ASScrollVie
         let titleAreaHeight: CGFloat = 54.0
         var contentHeight = titleAreaHeight + bottomInset
         
-        let width = horizontalContainerFillingSizeForLayout(layout: layout, sideInset: layout.safeInsets.left)
+        // Centered, or in the band beside a side strip (iPhone Duo). The panel is anchored at the bottom: placed as
+        // `horizontalContainerFillingPlacementForLayout(anchoredAtBottom:)` describes (it spans iPhone Duo's side strip
+        // in compact width, clear only of a corner block at the bottom).
+        let placement = horizontalContainerFillingPlacementForLayout(layout: layout, margin: 0.0, includesSafeInsets: true, anchoredAtBottom: true)
+        let width = placement.width
         
         if self.contentNode == nil || self.contentNode?.frame.width != width {
             self.contentNode?.removeFromSupernode()
             
             var media: [EngineMedia.Id: EngineMedia] = [:]
             if let instantPage = self.webPage.instantPage  {
-                media = instantPage.media.mapValues(EngineMedia.init)
+                media = instantPage.media
             }
             
             let sideInset: CGFloat = 16.0
@@ -214,7 +219,7 @@ class InstantPageReferenceControllerNode: ViewControllerTracingNode, ASScrollVie
             contentNode.updateVisibleItems(visibleBounds: contentNode.bounds, animated: false)
         }
         
-        let sideInset = floor((layout.size.width - width) / 2.0)
+        let sideInset = placement.left
         let contentContainerFrame = CGRect(origin: CGPoint(x: sideInset, y: layout.size.height - contentHeight), size: CGSize(width: width, height: contentHeight))
         let contentFrame = contentContainerFrame
         
@@ -345,36 +350,19 @@ class InstantPageReferenceControllerNode: ViewControllerTracingNode, ASScrollVie
                             if let url = self.urlForTapLocation(location) {
                                 let canOpenIn = availableOpenInOptions(context: self.context, item: .url(url: url.url)).count > 1
                                 let openText = canOpenIn ? self.presentationData.strings.Conversation_FileOpenIn : self.presentationData.strings.Conversation_LinkDialogOpen
-                                let actionSheet = ActionSheetController(instantPageTheme: self.theme)
-                                actionSheet.setItemGroups([ActionSheetItemGroup(items: [
-                                    ActionSheetTextItem(title: displayUrlRevealingLoginPart(url.url) ?? url.url),
-                                    ActionSheetButtonItem(title: openText, color: .accent, action: { [weak self, weak actionSheet] in
-                                        actionSheet?.dismissAnimated()
-                                        if let strongSelf = self {
-                                            strongSelf.close?()
-                                            if canOpenIn {
-                                                strongSelf.openUrlIn(url)
-                                            } else {
-                                                strongSelf.openUrl(url)
-                                            }
+                                let presentationData = instantPageLinkContextMenuPresentationData(context: self.context, theme: self.theme)
+                                let items = instantPageLinkContextMenuItems(presentationData: presentationData, url: url.url, openText: openText, open: { [weak self] in
+                                    if let strongSelf = self {
+                                        strongSelf.close?()
+                                        if canOpenIn {
+                                            strongSelf.openUrlIn(url)
+                                        } else {
+                                            strongSelf.openUrl(url)
                                         }
-                                    }),
-                                    ActionSheetButtonItem(title: self.presentationData.strings.ShareMenu_CopyShareLink, color: .accent, action: { [weak actionSheet] in
-                                        actionSheet?.dismissAnimated()
-                                        UIPasteboard.general.string = url.url
-                                    }),
-                                    ActionSheetButtonItem(title: self.presentationData.strings.Conversation_AddToReadingList, color: .accent, action: { [weak actionSheet] in
-                                        actionSheet?.dismissAnimated()
-                                        if let link = URL(string: url.url) {
-                                            let _ = try? SSReadingList.default()?.addItem(with: link, title: nil, previewText: nil)
-                                        }
-                                    })
-                                    ]), ActionSheetItemGroup(items: [
-                                        ActionSheetButtonItem(title: self.presentationData.strings.Common_Cancel, color: .accent, font: .bold, action: { [weak actionSheet] in
-                                            actionSheet?.dismissAnimated()
-                                        })
-                                    ])])
-                                self.present(actionSheet, nil)
+                                    }
+                                })
+                                let contextController = makeContextController(presentationData: presentationData, source: .location(InstantPageLinkContextLocationContentSource(location: contentNode.view.convert(location, to: nil))), items: .single(ContextController.Items(content: .list(items))), gesture: nil)
+                                self.present(contextController, nil)
                             } else if let (item, parentOffset) = self.textItemAtLocation(location) {
                                 let textFrame = item.frame
                                 var itemRects = item.lineRects()
@@ -415,7 +403,7 @@ class InstantPageReferenceControllerNode: ViewControllerTracingNode, ASScrollVie
                 UIPasteboard.general.string = text
             }), ContextMenuAction(content: .text(title: self.presentationData.strings.Conversation_ContextMenuShare, accessibilityLabel: self.presentationData.strings.Conversation_ContextMenuShare), action: { [weak self] in
                 if let strongSelf = self, case let .Loaded(content) = strongSelf.webPage.webPage.content {
-                    strongSelf.present(strongSelf.context.sharedContext.makeShareController(context: strongSelf.context, params: ShareControllerParams(subject: .quote(text: text, url: content.url))), nil)
+                    strongSelf.present(strongSelf.context.sharedContext.makeShareScreen(context: strongSelf.context, params: ShareControllerParams(subject: .quote(text: text, url: content.url))), nil)
                 }
             })])
             controller.dismissed = { [weak self] in

@@ -15,6 +15,8 @@ import PeerNameColorItem
 import WalletContext
 // MARK: NAGRAM
 import NagramSettings
+import NewsFeedSupport
+import PeerInfoData
 
 // MARK: NAGRAM — nagram 为独立设置分组，排在「我的资料」之后
 enum SettingsSection: Int, CaseIterable {
@@ -235,14 +237,16 @@ func settingsItems(data: PeerInfoScreenData?, context: AccountContext, presentat
     // MARK: NAGRAM — 联系人 / 通话记录入口只在对应 tab 不在底栏时显示
     let nagramBottomBarSettings = NagramSettings.shared.bottomBarSettings
     let nagramVisibleTabs = nagramBottomBarSettings.isBottomBarVisible ? nagramBottomBarSettings.visibleNavigationItems : []
-    if !nagramVisibleTabs.contains(.contacts) {
-        items[.shortcuts]!.append(PeerInfoScreenDisclosureItem(id: 51, text: presentationData.strings.Contacts_Title, icon: PresentationResourcesSettings.clearSynced, action: {
-            interaction.openSettings(.nagramContacts)
-        }))
-    }
     if !(nagramShowCallsTab && nagramVisibleTabs.contains(.calls)) {
         items[.shortcuts]!.append(PeerInfoScreenDisclosureItem(id: 2, text: presentationData.strings.CallSettings_RecentCalls, icon: PresentationResourcesSettings.recentCalls, action: {
             interaction.openSettings(.recentCalls)
+        }))
+    }
+    if !nagramVisibleTabs.contains(.contacts) {
+        // Contacts live here rather than in the tab bar, which News took; so does its tab's "!" for contacts access.
+        let contactsWarning = data.globalSettings?.contactsWarning ?? false
+        items[.shortcuts]!.append(PeerInfoScreenDisclosureItem(id: 21, label: contactsWarning ? .badge("!", presentationData.theme.list.itemDestructiveColor) : .none, text: presentationData.strings.Contacts_Title, icon: PresentationResourcesSettings.contacts, action: {
+            interaction.openSettings(.contacts)
         }))
     }
     
@@ -271,13 +275,8 @@ func settingsItems(data: PeerInfoScreenData?, context: AccountContext, presentat
         interaction.openSettings(.nagram)
     }))
 
-    let notificationsWarning: Bool
-    if let settings = data.globalSettings {
-        notificationsWarning = shouldDisplayNotificationsPermissionWarning(status: settings.notificationAuthorizationStatus, suppressed:  settings.notificationWarningSuppressed)
-    } else {
-        notificationsWarning = false
-    }
-    items[.advanced]!.append(PeerInfoScreenDisclosureItem(id: 0, label: notificationsWarning ? .badge("!", presentationData.theme.list.itemDestructiveColor) : .none, text: presentationData.strings.Settings_NotificationsAndSounds, icon: PresentationResourcesSettings.notifications, action: {
+    let notificationsWarning = data.globalSettings?.notificationsWarning ?? false // MARK: NAGRAM
+    items[.advanced]!.append(PeerInfoScreenDisclosureItem(id: 0, label: notificationsWarning ? .badge("!", presentationData.theme.list.itemDestructiveColor) : .none, text: presentationData.strings.Settings_NotificationsAndSounds, icon: PresentationResourcesSettings.notifications, labelAccessibilityText: notificationsWarning ? presentationData.strings.VoiceOver_TabBar_AttentionRequired : nil, action: {
         interaction.openSettings(.notificationsAndSounds)
     }))
     items[.advanced]!.append(PeerInfoScreenDisclosureItem(id: 1, text: presentationData.strings.Settings_PrivacySettings, icon: PresentationResourcesSettings.security, action: {
@@ -376,6 +375,19 @@ func settingsItems(data: PeerInfoScreenData?, context: AccountContext, presentat
         interaction.openSettings(.tips)
     }))
     
+    // MARK: NAGRAM — 去掉用户在「自定义设置页项目」里关闭的条目。
+    let nagramHiddenItems = NagramSettings.shared.hiddenSettingsPageItems
+    if !nagramHiddenItems.isEmpty {
+        for section in SettingsSection.allCases {
+            items[section] = items[section]?.filter { item in
+                guard let pageItem = nagramSettingsPageItem(section: section, id: item.id) else {
+                    return true
+                }
+                return !nagramHiddenItems.contains(pageItem)
+            }
+        }
+    }
+    
     var result: [(AnyHashable, [PeerInfoScreenItem])] = []
     for section in SettingsSection.allCases {
         if let sectionItems = items[section], !sectionItems.isEmpty {
@@ -383,6 +395,85 @@ func settingsItems(data: PeerInfoScreenData?, context: AccountContext, presentat
         }
     }
     return result
+}
+
+// MARK: NAGRAM — 设置页条目到可隐藏项的对应关系，id 与上面 settingsItems 中各条目一致。
+private func nagramSettingsPageItem(section: SettingsSection, id: AnyHashable) -> NagramSettingsPageItem? {
+    switch section {
+    case .phone:
+        return .suggestions
+    case .accounts:
+        return (id.base as? Int) == 100 ? .addAccount : .accounts
+    case .apps:
+        return .miniApps
+    case .wallet:
+        return .wallet
+    case .proxy:
+        return .proxy
+    case .myProfile:
+        return .myProfile
+    case .nagram:
+        return nil
+    default:
+        break
+    }
+    guard let id = id.base as? Int else {
+        return nil
+    }
+    switch (section, id) {
+    case (.edit, 0):
+        return .emojiStatus
+    case (.edit, 1):
+        return .profileColor
+    case (.edit, 2):
+        return .setAvatar
+    case (.edit, 3):
+        return .setUsername
+    case (.shortcuts, 1):
+        return .savedMessages
+    case (.shortcuts, 2):
+        return .recentCalls
+    case (.shortcuts, 21):
+        return .contacts
+    case (.shortcuts, 3):
+        return .devices
+    case (.shortcuts, 4):
+        return .chatFolders
+    case (.advanced, 0):
+        return .notifications
+    case (.advanced, 1):
+        return .privacy
+    case (.advanced, 2):
+        return .dataAndStorage
+    case (.advanced, 3):
+        return .appearance
+    case (.advanced, 6):
+        return .powerSaving
+    case (.advanced, 4):
+        return .language
+    case (.payment, 100):
+        return .premium
+    case (.payment, 102):
+        return .stars
+    case (.payment, 103):
+        return .ton
+    case (.payment, 104):
+        return .business
+    case (.payment, 105):
+        return .sendGift
+    case (.extra, 0):
+        return .passport
+    case (.extra, 1):
+        return .appleWatch
+    case (.support, 0):
+        return .support
+    case (.support, 1):
+        return .faq
+    case (.support, 2):
+        return .tips
+    default:
+        return nil
+    }
 }
 
 func settingsEditingItems(data: PeerInfoScreenData?, state: PeerInfoState, context: AccountContext, presentationData: PresentationData, interaction: PeerInfoInteraction, isMyProfile: Bool) -> [(AnyHashable, [PeerInfoScreenItem])] {

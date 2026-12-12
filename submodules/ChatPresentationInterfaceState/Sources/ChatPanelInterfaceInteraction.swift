@@ -9,6 +9,7 @@ import ContextUI
 import TooltipUI
 import UndoUI
 import TextFormat
+import ChatInterfaceState
 
 public enum ChatLoadingMessageSubject {
     case generic
@@ -20,6 +21,9 @@ public enum ChatFinishMediaRecordingAction {
     case preview
     case pause
     case send(viewOnce: Bool)
+    /// A voice recording turns into dictation: the chat lets go of the recorder without stopping it. The input panel
+    /// holds on to it, feeds what it hears to the speech recognizer, and stops it when the dictation ends.
+    case dictate
 }
 
 public final class ChatPanelInterfaceInteractionStatuses {
@@ -63,6 +67,11 @@ public enum ChatTranslationDisplayType {
 }
 
 public final class ChatPanelInterfaceInteraction {
+    /// Puts `mediaDraft` (or none) in place of the voice draft and `textState` in the field, in one update laid out on
+    /// `transition`: dictation trades a voice draft for its text and back, moving its own pieces on the same transition.
+    /// Set by the chat.
+    public var replaceVoiceDraft: ((_ mediaDraft: ChatInterfaceMediaDraftState?, _ textState: ChatTextInputState, _ transition: ContainedViewLayoutTransition) -> Void)?
+
     public enum OpenSuggestPostMode {
         case `default`
         case editMessage
@@ -84,6 +93,7 @@ public final class ChatPanelInterfaceInteraction {
     public let forwardMessages: ([EngineRawMessage]) -> Void
     public let forwardMessagesWithOptions: ([EngineRawMessage], ChatInterfaceForwardOptionsState?) -> Void
     public let saveMessagesToSavedMessages: ([EngineRawMessage]) -> Void
+    public let replyPrivately: ((EngineRawMessage) -> Void)? // MARK: NAGRAM — 私下回复
     public let updateForwardOptionsState: ((ChatInterfaceForwardOptionsState) -> ChatInterfaceForwardOptionsState) -> Void
     public let presentForwardOptions: (UIView) -> Void
     public let presentReplyOptions: (UIView) -> Void
@@ -156,6 +166,8 @@ public final class ChatPanelInterfaceInteraction {
     public let openScheduledMessages: () -> Void
     public let displaySearchResultsTooltip: (ASDisplayNode, CGRect) -> Void
     public let unarchivePeer: () -> Void
+    /// "Not Spam" on the bar of a chat the server marked as spam.
+    public let reportPeerNotSpam: () -> Void
     public let scrollToTop: () -> Void
     public let viewReplies: (EngineMessage.Id?, ChatReplyThreadMessage) -> Void
     public let activatePinnedListPreview: (ASDisplayNode, ContextGesture) -> Void
@@ -220,6 +232,7 @@ public final class ChatPanelInterfaceInteraction {
         forwardMessages: @escaping ([EngineRawMessage]) -> Void,
         forwardMessagesWithOptions: (([EngineRawMessage], ChatInterfaceForwardOptionsState?) -> Void)? = nil,
         saveMessagesToSavedMessages: (([EngineRawMessage]) -> Void)? = nil,
+        replyPrivately: ((EngineRawMessage) -> Void)? = nil, // MARK: NAGRAM
         updateForwardOptionsState: @escaping ((ChatInterfaceForwardOptionsState) -> ChatInterfaceForwardOptionsState) -> Void,
         presentForwardOptions: @escaping (UIView) -> Void,
         presentReplyOptions: @escaping (UIView) -> Void,
@@ -292,6 +305,7 @@ public final class ChatPanelInterfaceInteraction {
         openScheduledMessages: @escaping () -> Void,
         displaySearchResultsTooltip: @escaping (ASDisplayNode, CGRect) -> Void,
         unarchivePeer: @escaping () -> Void,
+        reportPeerNotSpam: @escaping () -> Void = {},
         scrollToTop: @escaping () -> Void,
         viewReplies: @escaping (EngineMessage.Id?, ChatReplyThreadMessage) -> Void,
         activatePinnedListPreview: @escaping (ASDisplayNode, ContextGesture) -> Void,
@@ -357,6 +371,7 @@ public final class ChatPanelInterfaceInteraction {
             forwardMessages(messages)
         }
         self.saveMessagesToSavedMessages = saveMessagesToSavedMessages ?? forwardMessages
+        self.replyPrivately = replyPrivately // MARK: NAGRAM
         self.updateForwardOptionsState = updateForwardOptionsState
         self.presentForwardOptions = presentForwardOptions
         self.presentReplyOptions = presentReplyOptions
@@ -429,6 +444,7 @@ public final class ChatPanelInterfaceInteraction {
         self.openScheduledMessages = openScheduledMessages
         self.displaySearchResultsTooltip = displaySearchResultsTooltip
         self.unarchivePeer = unarchivePeer
+        self.reportPeerNotSpam = reportPeerNotSpam
         self.scrollToTop = scrollToTop
         self.viewReplies = viewReplies
         self.activatePinnedListPreview = activatePinnedListPreview

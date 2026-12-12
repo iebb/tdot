@@ -254,16 +254,15 @@ public final class DirectMediaImageCache {
                 representationId = "shm\(width)-\(aspectRatio)"
             }
         }
-        return self.account.postbox.mediaBox.cachedRepresentationPathForId(resourceId.stringRepresentation, representationId: representationId, keepDuration: .general)
+        return TelegramEngine(account: self.account).resources.cachedRepresentationPath(id: resourceId.stringRepresentation, representationId: representationId, keepDuration: .general)
     }
 
     private func getLoadSignal(width: Int, aspectRatio: CGFloat, userLocation: MediaResourceUserLocation, userContentType: MediaResourceUserContentType, resource: MediaResourceReference, resourceSizeLimit: Int64) -> Signal<UIImage?, NoError>? {
         return Signal { subscriber in
-            let fetch = fetchedMediaResource(
-                mediaBox: self.account.postbox.mediaBox,
+            let fetch = TelegramEngine(account: self.account).resources.fetch(
+                reference: resource,
                 userLocation: userLocation,
                 userContentType: userContentType,
-                reference: resource,
                 ranges: [(0 ..< resourceSizeLimit, .default)],
                 statsCategory: .image,
                 reportResultStatus: false,
@@ -273,14 +272,14 @@ public final class DirectMediaImageCache {
 
             let dataSignal: Signal<Data?, NoError>
             if resourceSizeLimit < Int64.max {
-                dataSignal = self.account.postbox.mediaBox.resourceData(resource.resource, size: resourceSizeLimit, in: 0 ..< resourceSizeLimit)
+                dataSignal = TelegramEngine(account: self.account).resources.rangeData(resource: EngineMediaResource(resource.resource), size: resourceSizeLimit, range: 0 ..< resourceSizeLimit)
                 |> map { data, _ -> Data? in
                     return data
                 }
             } else {
-                dataSignal = self.account.postbox.mediaBox.resourceData(resource.resource)
+                dataSignal = TelegramEngine(account: self.account).resources.data(resource: EngineMediaResource(resource.resource))
                 |> filter { data in
-                    return data.complete
+                    return data.isComplete
                 }
                 |> take(1)
                 |> map { data -> Data? in
@@ -317,27 +316,25 @@ public final class DirectMediaImageCache {
     }
 
     private func getProgressiveSize(mediaReference: AnyMediaReference, width: Int, representations: [TelegramMediaImageRepresentation]) -> (resource: MediaResourceReference, size: Int64)? {
+        // MARK: NAGRAM — Use the same rendered representation and scan for sensitive-media evidence.
+        return Self.displayRepresentation(width: width, representations: representations).map {
+            (mediaReference.resourceReference($0.representation.resource), $0.size)
+        }
+    }
+
+    // MARK: NAGRAM
+    public static func displayRepresentation(width: Int, representations: [TelegramMediaImageRepresentation]) -> (representation: TelegramMediaImageRepresentation, size: Int64)? {
         if let representation = representations.first(where: { !$0.progressiveSizes.isEmpty }) {
-            let selectedSize: Int64
-            let progressiveSizes = representation.progressiveSizes
-            if progressiveSizes.count > 0 && width <= 64 {
-                selectedSize = Int64(progressiveSizes[0])
-            } else if progressiveSizes.count > 2 && width <= 160 {
-                selectedSize = Int64(progressiveSizes[2])
-            } else if progressiveSizes.count > 4 && width <= 400 {
-                selectedSize = Int64(progressiveSizes[4])
-            } else {
-                selectedSize = Int64.max
-            }
-            return (mediaReference.resourceReference(representation.resource), selectedSize)
+            let selectedSize = directMediaProgressiveSize(width: width, sizes: representation.progressiveSizes)
+            return (representation, selectedSize)
         } else {
             for representation in representations.sorted(by: { $0.dimensions.width < $1.dimensions.width }) {
                 if Int(Float(representation.dimensions.width) * 1.2) >= width {
-                    return (mediaReference.resourceReference(representation.resource), Int64.max)
+                    return (representation, Int64.max)
                 }
             }
             if let representation = representations.last {
-                return (mediaReference.resourceReference(representation.resource), Int64.max)
+                return (representation, Int64.max)
             }
             return nil
         }
@@ -404,6 +401,24 @@ public final class DirectMediaImageCache {
         }
         
         return GetMediaResult(image: resultImage, blurredImage: blurredImage, loadSignal: self.getLoadSignal(width: width, aspectRatio: aspectRatio, userLocation: userLocation, userContentType: .image, resource: resource.resource, resourceSizeLimit: resource.size))
+    }
+
+    // MARK: NAGRAM — use the grid's spoiler blur for already available media previews.
+    public static func spoilerThumbnail(_ image: CGImage) -> UIImage? {
+        return generateBlurredThumbnail(image: UIImage(cgImage: image), adjustSaturation: true)
+    }
+
+    public func blurredImmediateThumbnail(media: Media) -> UIImage? {
+        var immediateThumbnailData: Data?
+        if let image = media as? TelegramMediaImage {
+            immediateThumbnailData = image.immediateThumbnailData
+        } else if let file = media as? TelegramMediaFile {
+            immediateThumbnailData = file.immediateThumbnailData
+        }
+        guard let data = immediateThumbnailData.flatMap(decodeTinyThumbnail), let image = loadImage(data: data) else {
+            return nil
+        }
+        return generateBlurredThumbnail(image: image)
     }
 
     public func getImage(message: Message, media: Media, width: Int, possibleWidths: [Int], includeBlurred: Bool = false, synchronous: Bool) -> GetMediaResult? {

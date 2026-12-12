@@ -1,12 +1,12 @@
 import Foundation
 import Display
-import Postbox
 import SwiftSignalKit
 import AccountContext
 import TelegramCore
 import TelegramUIPreferences
 import GalleryUI
 import LocationUI
+import NagramSensitiveMedia // MARK: NAGRAM
 
 /// Routes a media tap (originating from V1's full-page Instant View, or from V2's in-bubble preview)
 /// to the appropriate viewer:
@@ -37,6 +37,9 @@ public func openInstantPageMedia(
     webPage: TelegramMediaWebpage,
     context: AccountContext,
     userLocation: MediaResourceUserLocation,
+    sensitiveMediaPeerId: EnginePeer.Id? = nil, // MARK: NAGRAM
+    sensitiveMediaSurface: NagramSensitiveMediaSurface = .instantView, // MARK: NAGRAM
+    allowsSensitiveMediaDiskCache: Bool = true, // MARK: NAGRAM
     captureProtected: Bool = false,
     present: (ViewController, Any?) -> Void,
     push: (ViewController) -> Void,
@@ -51,10 +54,10 @@ public func openInstantPageMedia(
         }, openUrl: { _ in }, openPeer: { _ in
         }, showAll: false)
 
-        let peer = TelegramUser(id: PeerId(namespace: Namespaces.Peer.CloudUser, id: PeerId.Id._internalFromInt64Value(0)), accessHash: nil, firstName: "", lastName: nil, username: nil, phone: nil, photo: [], botInfo: nil, restrictionInfo: nil, flags: [], emojiStatus: nil, usernames: [], storiesHidden: nil, nameColor: nil, backgroundEmojiId: nil, profileColor: nil, profileBackgroundEmojiId: nil, subscriberCount: nil, verificationIconFileId: nil)
-        let message = Message(stableId: 0, stableVersion: 0, id: MessageId(peerId: peer.id, namespace: 0, id: 0), globallyUniqueId: nil, groupingKey: nil, groupInfo: nil, threadId: nil, timestamp: 0, flags: [], tags: [], globalTags: [], localTags: [], customTags: [], forwardInfo: nil, author: peer, text: "", attributes: [], media: [map], peers: SimpleDictionary(), associatedMessages: SimpleDictionary(), associatedMessageIds: [], associatedMedia: [:], associatedThreadInfo: nil, associatedStories: [:])
+        let peer = TelegramUser(id: EnginePeer.Id(namespace: Namespaces.Peer.CloudUser, id: EnginePeer.Id.Id._internalFromInt64Value(0)), accessHash: nil, firstName: "", lastName: nil, username: nil, phone: nil, photo: [], botInfo: nil, restrictionInfo: nil, flags: [], emojiStatus: nil, usernames: [], storiesHidden: nil, nameColor: nil, backgroundEmojiId: nil, profileColor: nil, profileBackgroundEmojiId: nil, subscriberCount: nil, verificationIconFileId: nil)
+        let message = EngineMessage(stableId: 0, stableVersion: 0, id: EngineMessage.Id(peerId: peer.id, namespace: 0, id: 0), globallyUniqueId: nil, groupingKey: nil, groupInfo: nil, threadId: nil, timestamp: 0, flags: [], tags: [], globalTags: [], localTags: [], customTags: [], forwardInfo: nil, author: .user(peer), text: "", attributes: [], media: [.geo(map)], peers: [:], associatedMessages: [:], associatedMessageIds: [], associatedMedia: [:], associatedThreadInfo: nil, associatedStories: [:])
 
-        let controller = LocationViewController(context: context, subject: EngineMessage(message), params: controllerParams)
+        let controller = LocationViewController(context: context, subject: message, params: controllerParams)
         push(controller)
         return
     }
@@ -114,7 +117,8 @@ public func openInstantPageMedia(
     }
 
     if let centralIndex = centralIndex {
-        let controller = InstantPageGalleryController(context: context, userLocation: userLocation, webPage: webPage, entries: entries, centralIndex: centralIndex, fromPlayingVideo: fromPlayingVideo, captureProtected: captureProtected, replaceRootController: { _, _ in
+        // MARK: NAGRAM — Carry the article policy into the gallery.
+        let controller = InstantPageGalleryController(context: context, userLocation: userLocation, sensitiveMediaPeerId: sensitiveMediaPeerId, sensitiveMediaSurface: sensitiveMediaSurface, allowsSensitiveMediaDiskCache: allowsSensitiveMediaDiskCache, webPage: webPage, entries: entries, centralIndex: centralIndex, fromPlayingVideo: fromPlayingVideo, captureProtected: captureProtected, replaceRootController: { _, _ in
         }, baseNavigationController: baseNavigationController())
         let hiddenMediaDisposable = MetaDisposable()
         hiddenMediaDisposable.set((controller.hiddenMedia |> deliverOnMainQueue).start(next: { entry in

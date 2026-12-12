@@ -1,5 +1,5 @@
 import Foundation
-#if canImport(AppKit)
+#if canImport(AppKit) && !targetEnvironment(macCatalyst)
 import AppKit
 #endif
 import SwiftSignalKit
@@ -43,10 +43,15 @@ final class RustEngineLock {
     }
 }
 
+/// Receives the events of one engine session on its mailbox's queue.
+protocol RustEngineEventHandler: AnyObject {
+    func handleEngineEvent(_ event: RustEngineEvent)
+}
+
 final class RustEngineMailbox {
     let queue: Queue
     private let lock = RustEngineLock()
-    private weak var session: RustNetworkSession?
+    private weak var session: RustEngineEventHandler?
     private var isAttached = false
     private var pending: [RustEngineEvent] = []
     private var isDrainScheduled = false
@@ -55,7 +60,7 @@ final class RustEngineMailbox {
         self.queue = queue
     }
 
-    func attach(_ session: RustNetworkSession) {
+    func attach(_ session: RustEngineEventHandler) {
         self.lock.lock()
         self.session = session
         self.isAttached = true
@@ -159,11 +164,16 @@ final class RustEngineRuntime: NSObject, MTNetworkAvailabilityDelegate {
         rustEngineVerifyAssumptions()
 
         let abiVersion = mt_engine_abi_version()
-        if abiVersion != 3 {
+        if abiVersion != 5 {
             rustEngineImportantLog("[MTProtoRust] unsupported engine ABI version \(abiVersion)")
             return
         }
-        self.engine = mt_engine_create(0, Unmanaged.passUnretained(self).toOpaque(), rustEngineEventCallback, rustEngineLogCallback)
+        #if os(macOS)
+        let workerThreads: UInt32 = 2
+        #else
+        let workerThreads: UInt32 = 0
+        #endif
+        self.engine = mt_engine_create(workerThreads, Unmanaged.passUnretained(self).toOpaque(), rustEngineEventCallback, rustEngineLogCallback)
     }
 
     private func start() {
@@ -191,7 +201,8 @@ final class RustEngineRuntime: NSObject, MTNetworkAvailabilityDelegate {
             mt_engine_set_stream_host(engine, &callbacks)
         }
         self.networkAvailability = MTNetworkAvailability(delegate: self)
-        #if canImport(AppKit)
+        #if canImport(AppKit) && !targetEnvironment(macCatalyst)
+        // NSWorkspace is unavailable in Mac Catalyst; the app's scene activation covers wake there as on iOS.
         let engine = self.engine
         self.wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: nil, using: { [weak self] _ in
             guard let engine = engine else {
@@ -390,6 +401,9 @@ private func rustEngineVerifyAssumptions() {
     assert(RustEngineEventKind.completed.rawValue == MTEventKindCompleted.rawValue)
     assert(RustEngineEventKind.update.rawValue == MTEventKindUpdate.rawValue)
     assert(RustEngineEventKind.connectionState.rawValue == MTEventKindConnectionState.rawValue)
+    assert(RustEngineEventKind.authKeyCreated.rawValue == MTEventKindAuthKeyCreated.rawValue)
+    assert(RustEngineAuthKeyCreatedFlags.temporary == UInt32(MTAuthKeyCreatedTemporary))
+    assert(RustEngineAuthKeyCreatedFlags.permanent == UInt32(MTAuthKeyCreatedPermanent))
     assert(RustEngineVerificationKind.apns.rawValue == Int32(MTVerificationKindApns))
     assert(RustEngineVerificationKind.recaptcha.rawValue == Int32(MTVerificationKindRecaptcha))
     assert(RustContextListener.instancesRespond(to: NSSelectorFromString("contextDatacenterAuthInfoUpdated:datacenterId:authInfo:selector:")))

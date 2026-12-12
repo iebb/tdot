@@ -1,9 +1,37 @@
-import Postbox
 import TelegramCore
 import Foundation
+import Display
+import SwiftSignalKit
+import AccountContext
+import WalletContext
+import WalletAuthorizationUI
 
-func walletTonConnectRequestRoute(message: Message, accountPeerId: PeerId) -> WalletTonConnectRequestMessage? {
-    let servicePeerId = PeerId(namespace: Namespaces.Peer.CloudUser, id: PeerId.Id._internalFromInt64Value(777000))
+private let walletTonConnectSigningAccessDisposable = MetaDisposable()
+
+/// TON Connect derives its session keys from the wallet secret: without the phrase on this device nothing can be
+/// connected or answered, so a link or request first restores it (2FA password for a server backup, otherwise
+/// recovery-phrase entry) and only then reaches the wallet core. A newer link replaces a pending restore.
+func openWalletTonConnect(context: AccountContext, _ action: @escaping (WalletContext) -> Void) {
+    guard let walletContext = context.walletContext else { return }
+    walletTonConnectSigningAccessDisposable.set(requestWalletSigningAccess(
+        context: context,
+        walletContext: walletContext,
+        present: { [weak context] controller in
+            context?.sharedContext.presentGlobalController(controller, nil)
+        },
+        push: { [weak context] controller in
+            (context?.sharedContext.mainWindow?.viewController as? NavigationController)?.pushViewController(controller)
+        },
+        completion: { [weak walletContext] granted in
+            guard granted, let walletContext else { return }
+            action(walletContext)
+        }
+    ))
+}
+
+func walletTonConnectRequestRoute(message: EngineMessage, accountPeerId: EnginePeer.Id) -> WalletTonConnectRequestMessage? {
+    let message = message._asMessage()
+    let servicePeerId = EnginePeer.Id(namespace: Namespaces.Peer.CloudUser, id: EnginePeer.Id.Id._internalFromInt64Value(777000))
     guard message.id.namespace == Namespaces.Message.Cloud,
           message.id.peerId == servicePeerId,
           message.author?.id == servicePeerId,

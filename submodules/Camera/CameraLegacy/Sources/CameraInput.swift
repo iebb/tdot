@@ -15,6 +15,13 @@ class CameraInput {
         }
     }
     
+    func hasAudioInput(in session: CameraSession) -> Bool {
+        guard let audioInput = self.audioInput else {
+            return false
+        }
+        return session.session.inputs.contains(where: { $0 === audioInput })
+    }
+    
     func invalidate(for session: CameraSession, switchAudio: Bool = true) {
         if let videoInput = self.videoInput, session.session.inputs.contains(where: { $0 === videoInput }) {
             session.session.removeInput(videoInput)
@@ -32,17 +39,21 @@ class CameraInput {
             session.session.removeInput(currentVideoInput)
             self.videoInput = nil
         }
-        if let videoInput = try? AVCaptureDeviceInput(device: device) {
-            self.videoInput = videoInput
-            if session.session.canAddInput(videoInput) {
-                if session.hasMultiCam {
-                    session.session.addInputWithNoConnections(videoInput)
-                } else {
-                    session.session.addInput(videoInput)
-                }
-            } else {
+        // MARK: NAGRAM — only expose inputs that belong to the session.
+        do {
+            let videoInput = try AVCaptureDeviceInput(device: device)
+            guard session.session.canAddInput(videoInput) else {
                 Logger.shared.log("Camera", "Can't add video input")
+                return
             }
+            if session.hasMultiCam {
+                session.session.addInputWithNoConnections(videoInput)
+            } else {
+                session.session.addInput(videoInput)
+            }
+            self.videoInput = videoInput
+        } catch {
+            Logger.shared.log("Camera", "Can't create video input: \(error.localizedDescription)")
         }
     }
     

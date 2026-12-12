@@ -62,14 +62,29 @@ class EnergyUsageBatteryLevelItem: ListViewItem, ItemListItem {
     }
 }
 
-private func rescaleBatteryValueToSlider(_ value: CGFloat) -> CGFloat {
-    var result = (value - 0.04) / (0.96 - 0.04)
-    result = max(0.0, min(1.0, result))
-    return result
+// The threshold's positions on the slider: off (4), 5% to 95% in 5% steps, always (96). iOS reports the battery level
+// in 5% steps (`automaticEnergyUsageShouldBeOn`), so a finer threshold could not be told apart from the step below it.
+let energyUsageBatteryLevelSliderPositionCount = 21
+
+// A threshold stored before the steps (44) shows at the nearest step until the slider moves.
+func energyUsageBatteryLevelSliderPosition(threshold: Int32) -> Int {
+    if threshold <= 4 {
+        return 0
+    } else if threshold >= 96 {
+        return energyUsageBatteryLevelSliderPositionCount - 1
+    } else {
+        return max(1, min(energyUsageBatteryLevelSliderPositionCount - 2, Int((Double(threshold) / 5.0).rounded())))
+    }
 }
 
-private func rescaleSliderToBatteryValue(_ value: CGFloat) -> CGFloat {
-    return 0.04 + (0.96 - 0.04) * value
+func energyUsageBatteryLevelThreshold(sliderPosition: Int) -> Int32 {
+    if sliderPosition <= 0 {
+        return 4
+    } else if sliderPosition >= energyUsageBatteryLevelSliderPositionCount - 1 {
+        return 96
+    } else {
+        return Int32(sliderPosition * 5)
+    }
 }
 
 class EnergyUsageBatteryLevelItemNode: ListViewItemNode {
@@ -188,7 +203,7 @@ class EnergyUsageBatteryLevelItemNode: ListViewItemNode {
                     strongSelf.maskNode.image = hasCorners ? PresentationResourcesItemList.cornersImage(item.theme, top: hasTopCorners, bottom: hasBottomCorners, glass: item.systemStyle == .glass) : nil
                     
                     strongSelf.backgroundNode.frame = CGRect(origin: CGPoint(x: 0.0, y: -min(insets.top, separatorHeight)), size: CGSize(width: params.width, height: contentSize.height + min(insets.top, separatorHeight) + min(insets.bottom, separatorHeight)))
-                    strongSelf.maskNode.frame = strongSelf.backgroundNode.frame.insetBy(dx: params.leftInset, dy: 0.0)
+                    strongSelf.maskNode.frame = strongSelf.backgroundNode.frame.inset(by: UIEdgeInsets(top: 0.0, left: params.leftInset, bottom: 0.0, right: params.rightInset))
                     strongSelf.topStripeNode.frame = CGRect(origin: CGPoint(x: 0.0, y: -min(insets.top, separatorHeight)), size: CGSize(width: layoutSize.width, height: separatorHeight))
                     strongSelf.bottomStripeNode.frame = CGRect(origin: CGPoint(x: bottomStripeInset, y: contentSize.height + bottomStripeOffset), size: CGSize(width: layoutSize.width - bottomStripeInset - params.rightInset - separatorRightInset, height: separatorHeight))
                     
@@ -222,9 +237,9 @@ class EnergyUsageBatteryLevelItemNode: ListViewItemNode {
                     let sideInset: CGFloat = 18.0
                     
                     strongSelf.leftTextNode.frame = CGRect(origin: CGPoint(x: params.leftInset + sideInset, y: 15.0 + verticalInset), size: leftTextSize)
-                    strongSelf.rightTextNode.frame = CGRect(origin: CGPoint(x: params.width - params.leftInset - sideInset - rightTextSize.width, y: 15.0 + verticalInset), size: rightTextSize)
+                    strongSelf.rightTextNode.frame = CGRect(origin: CGPoint(x: params.width - params.rightInset - sideInset - rightTextSize.width, y: 15.0 + verticalInset), size: rightTextSize)
                     
-                    var centerFrame = CGRect(origin: CGPoint(x: floor((params.width - centerMeasureTextSize.width) / 2.0), y: 11.0 + verticalInset), size: centerTextSize)
+                    var centerFrame = CGRect(origin: CGPoint(x: params.leftInset + floor((params.width - params.leftInset - params.rightInset - centerMeasureTextSize.width) / 2.0), y: 11.0 + verticalInset), size: centerTextSize)
                     if !strongSelf.batteryBackgroundNode.isHidden {
                         centerFrame.origin.x -= 12.0
                     }
@@ -283,16 +298,19 @@ class EnergyUsageBatteryLevelItemNode: ListViewItemNode {
                         transition: .immediate,
                         component: AnyComponent(
                             SliderComponent(
-                                content: .continuous(.init(
-                                    value: rescaleBatteryValueToSlider(CGFloat(item.value) / 100.0),
-                                    minValue: nil,
-                                    valueUpdated: { [weak self] value in
-                                        self?.item?.updated(Int32(rescaleSliderToBatteryValue(value) * 100.0))
+                                content: .discrete(.init(
+                                    valueCount: energyUsageBatteryLevelSliderPositionCount,
+                                    value: energyUsageBatteryLevelSliderPosition(threshold: item.value),
+                                    markPositions: false,
+                                    valueUpdated: { [weak self] position in
+                                        self?.item?.updated(energyUsageBatteryLevelThreshold(sliderPosition: position))
                                     }
                                 )),
                                 useNative: true,
                                 trackBackgroundColor: item.theme.list.itemSwitchColors.frameColor,
-                                trackForegroundColor: item.theme.list.itemAccentColor
+                                trackForegroundColor: item.theme.list.itemAccentColor,
+                                accessibilityLabel: item.strings.Settings_PowerSaving,
+                                accessibilityValue: centralText
                             )
                         ),
                         environment: {},
@@ -302,7 +320,7 @@ class EnergyUsageBatteryLevelItemNode: ListViewItemNode {
                         if sliderView.superview == nil {
                             strongSelf.view.addSubview(sliderView)
                         }
-                        sliderView.frame = CGRect(origin: CGPoint(x: floorToScreenPixels((params.width - sliderSize.width) / 2.0), y: 36.0 + verticalInset), size: sliderSize)
+                        sliderView.frame = CGRect(origin: CGPoint(x: floorToScreenPixels(params.leftInset + (params.width - params.leftInset - params.rightInset - sliderSize.width) / 2.0), y: 36.0 + verticalInset), size: sliderSize)
                     }
                 }
             })

@@ -1,13 +1,16 @@
 import Foundation
 import UIKit
 
-private enum HorizontalGestures {
+/// What the view under a touch says about horizontal drags of its own, from it up to the window.
+enum InteractiveTransitionHorizontalGestures {
     case none
+    /// `disablesInteractiveTransitionGestureRecognizer`, `interactiveTransitionGestureRecognizerTest`, a sideways list.
     case some
+    /// `disablesInteractiveTransitionGestureRecognizerNow`.
     case strict
 }
 
-private func hasHorizontalGestures(_ view: UIView, point: CGPoint?) -> HorizontalGestures {
+private func hasHorizontalGestures(_ view: UIView, point: CGPoint?) -> InteractiveTransitionHorizontalGestures {
     if let disablesInteractiveTransitionGestureRecognizerNow = view.disablesInteractiveTransitionGestureRecognizerNow, disablesInteractiveTransitionGestureRecognizerNow() {
         return .strict
     }
@@ -38,6 +41,24 @@ private func hasHorizontalGestures(_ view: UIView, point: CGPoint?) -> Horizonta
     }
 }
 
+/// A view whose own tap tolerates some drift (the chat title, a navigation bar's buttons): a navigation swipe that starts
+/// on it validates only past `interactiveTransitionMinimumMovement` points, not after the usual 2pt, so a tap that drifts
+/// a little sideways stays a tap, and a real swipe from it still navigates back.
+public protocol InteractiveTransitionGestureRecognizerTapTarget: AnyObject {
+    var interactiveTransitionMinimumMovement: CGFloat { get }
+}
+
+private func interactiveTransitionMinimumMovement(_ view: UIView) -> CGFloat? {
+    var current: UIView? = view
+    while let view = current {
+        if let target = view as? InteractiveTransitionGestureRecognizerTapTarget {
+            return target.interactiveTransitionMinimumMovement
+        }
+        current = view.superview
+    }
+    return nil
+}
+
 public struct InteractiveTransitionGestureRecognizerDirections: OptionSet {
     public var rawValue: Int
     
@@ -55,6 +76,32 @@ public struct InteractiveTransitionGestureRecognizerDirections: OptionSet {
     public static let right: InteractiveTransitionGestureRecognizerDirections = [.rightEdge, .rightCenter]
 }
 
+/// The directions a touch keeps over content with horizontal gestures of its own. `.strict` content fails the
+/// recognizer. `.some` content keeps the edges and takes the centre directions from a recognizer that also allows an edge
+/// direction, or from any when `centerDirectionsYield`; otherwise a recognizer with centre directions only takes those
+/// drags from the content. A recognizer that allows `.down` is not narrowed.
+func interactiveTransitionDirections(_ directions: InteractiveTransitionGestureRecognizerDirections, over horizontalGestures: InteractiveTransitionHorizontalGestures, centerDirectionsYield: Bool) -> InteractiveTransitionGestureRecognizerDirections {
+    var directions = directions
+    switch horizontalGestures {
+    case .some, .strict:
+        if directions.contains(.down) {
+        } else {
+            if case .strict = horizontalGestures {
+                directions = []
+            } else if directions.contains(.leftEdge) || directions.contains(.rightEdge) {
+                directions.remove(.leftCenter)
+                directions.remove(.rightCenter)
+            } else if centerDirectionsYield {
+                directions.remove(.leftCenter)
+                directions.remove(.rightCenter)
+            }
+        }
+    case .none:
+        break
+    }
+    return directions
+}
+
 public enum InteractiveTransitionGestureRecognizerEdgeWidth {
     case constant(CGFloat)
     case widthMultiplier(factor: CGFloat, min: CGFloat, max: CGFloat)
@@ -65,11 +112,22 @@ public class InteractiveTransitionGestureRecognizer: UIPanGestureRecognizer {
     private let allowedDirections: (CGPoint) -> InteractiveTransitionGestureRecognizerDirections
     
     private var validatedGesture = false
+    private var minimumCenterMovement: CGFloat = 2.0
     private var firstLocation: CGPoint = CGPoint()
     public private(set) var currentAllowedDirections: InteractiveTransitionGestureRecognizerDirections = []
-    // MARK: NAGRAM — Opt-in: claim only clearly horizontal movement, in the edge zones too.
+    // MARK: NAGRAM
     private let requiresClearHorizontalIntent: Bool
-
+    public var sharesCenterSwipesWithRowActions = false
+    
+    /// The view whose restrictions (horizontal gestures, `disablesInteractiveTransitionGestureRecognizer…`) apply at a
+    /// point, when it is not the one `view.hitTest` returns (a container that takes every touch during a transition).
+    public var gestureRestrictionsHitTest: ((CGPoint, UIEvent?) -> UIView?)?
+    /// The centre directions give way to content with horizontal gestures of its own (a message widget's slider, a playing
+    /// round video, a sideways scroll view) even when no edge direction is allowed, as they do beside one. Off, a
+    /// recognizer with centre directions only takes those drags from the content. A pager without edge directions
+    /// (News: no page swipe starts in the screen's edge strips) sets it.
+    public var centerDirectionsYieldToHorizontalGestures = false
+    
     public init(target: Any?, action: Selector?, allowedDirections: @escaping (CGPoint) -> InteractiveTransitionGestureRecognizerDirections, edgeWidth: InteractiveTransitionGestureRecognizerEdgeWidth = .constant(16.0), requiresClearHorizontalIntent: Bool = false) {
         self.allowedDirections = allowedDirections
         self.edgeWidth = edgeWidth
@@ -85,11 +143,59 @@ public class InteractiveTransitionGestureRecognizer: UIPanGestureRecognizer {
         super.reset()
         
         self.validatedGesture = false
+        self.minimumCenterMovement = 2.0
         self.currentAllowedDirections = []
     }
 
     public func cancel() {
         self.state = .cancelled
+    }
+
+    // MARK: NAGRAM
+    static func allowsHorizontalTranslation(
+        _ translationX: CGFloat,
+        firstLocationX: CGFloat,
+        width: CGFloat,
+        edgeWidth: CGFloat,
+        allowedDirections: InteractiveTransitionGestureRecognizerDirections
+    ) -> Bool {
+        let isInLeftEdge = firstLocationX < edgeWidth && allowedDirections.contains(.rightEdge)
+        let isInRightEdge = firstLocationX > width - edgeWidth && allowedDirections.contains(.leftEdge)
+        if isInLeftEdge || isInRightEdge {
+            if translationX < 0.0 {
+                return isInRightEdge
+            }
+            if translationX > 0.0 {
+                return isInLeftEdge
+            }
+            return true
+        }
+        if translationX < 0.0 {
+            return allowedDirections.contains(.leftCenter)
+        }
+        if translationX > 0.0 {
+            return allowedDirections.contains(.rightCenter)
+        }
+        return true
+    }
+
+    static func horizontalIntentState(absTranslationX: CGFloat, absTranslationY: CGFloat, sharesSwipeWithRowActions: Bool) -> UIGestureRecognizer.State {
+        if absTranslationX > 8.0 && absTranslationX > absTranslationY * 2.5 {
+            return .began
+        }
+        let totalMovement = hypot(absTranslationX, absTranslationY)
+        if sharesSwipeWithRowActions {
+            if totalMovement > 12.0 && absTranslationX > absTranslationY {
+                return .began
+            }
+            // The row waits for us to fail. Release a vertical swipe when the row itself rejects it.
+            if absTranslationY > 10.0 && absTranslationY >= absTranslationX {
+                return .failed
+            }
+        } else if (absTranslationY > 4.0 && absTranslationY * 1.5 > absTranslationX) || totalMovement > 12.0 {
+            return .failed
+        }
+        return .possible
     }
     
     override public func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
@@ -106,22 +212,10 @@ public class InteractiveTransitionGestureRecognizer: UIPanGestureRecognizer {
         
         self.firstLocation = point
         
-        if let target = self.view?.hitTest(self.firstLocation, with: event) {
+        if let target = self.gestureRestrictionsHitTest?(self.firstLocation, event) ?? self.view?.hitTest(self.firstLocation, with: event) {
+            self.minimumCenterMovement = max(2.0, interactiveTransitionMinimumMovement(target) ?? 2.0)
             let horizontalGestures = hasHorizontalGestures(target, point: self.view?.convert(self.firstLocation, to: target))
-            switch horizontalGestures {
-            case .some, .strict:
-                if allowedDirections.contains(.down) {
-                } else {
-                    if case .strict = horizontalGestures {
-                        allowedDirections = []
-                    } else if allowedDirections.contains(.leftEdge) || allowedDirections.contains(.rightEdge) {
-                        allowedDirections.remove(.leftCenter)
-                        allowedDirections.remove(.rightCenter)
-                    }
-                }
-            case .none:
-                break
-            }
+            allowedDirections = interactiveTransitionDirections(allowedDirections, over: horizontalGestures, centerDirectionsYield: self.centerDirectionsYieldToHorizontalGestures)
         }
         
         if allowedDirections.isEmpty {
@@ -181,23 +275,22 @@ public class InteractiveTransitionGestureRecognizer: UIPanGestureRecognizer {
                 
                 let isInEdgeZone = (self.currentAllowedDirections.contains(.rightEdge) && self.firstLocation.x < edgeWidth) || (self.currentAllowedDirections.contains(.leftEdge) && self.firstLocation.x > size.width - edgeWidth)
                 if self.requiresClearHorizontalIntent {
-                    // MARK: NAGRAM — Vertical priority. Claim only on clearly horizontal movement
-                    // (>8pt and at least 2.5:1); fail on diagonal/vertical movement so the list scrolls.
-                    if !isInEdgeZone {
-                        if !self.currentAllowedDirections.contains(.leftCenter) && translation.x < 0.0 {
-                            self.state = .failed
-                            return
-                        }
-                        if !self.currentAllowedDirections.contains(.rightCenter) && translation.x > 0.0 {
-                            self.state = .failed
-                            return
-                        }
+                    // MARK: NAGRAM
+                    if !Self.allowsHorizontalTranslation(
+                        translation.x,
+                        firstLocationX: self.firstLocation.x,
+                        width: size.width,
+                        edgeWidth: edgeWidth,
+                        allowedDirections: self.currentAllowedDirections
+                    ) {
+                        self.state = .failed
+                        return
                     }
-                    let totalMovement = sqrt(absTranslationX * absTranslationX + absTranslationY * absTranslationY)
-                    if absTranslationX > 8.0 && absTranslationX > absTranslationY * 2.5 {
+                    let intent = Self.horizontalIntentState(absTranslationX: absTranslationX, absTranslationY: absTranslationY, sharesSwipeWithRowActions: !isInEdgeZone && self.sharesCenterSwipesWithRowActions)
+                    if intent == .began {
                         self.validatedGesture = true
                         fireBegan = true
-                    } else if (absTranslationY > 4.0 && absTranslationY * 1.5 > absTranslationX) || totalMovement > 12.0 {
+                    } else if intent == .failed {
                         self.state = .failed
                     }
                 } else if self.currentAllowedDirections.contains(.rightEdge) && self.firstLocation.x < edgeWidth {
@@ -220,7 +313,7 @@ public class InteractiveTransitionGestureRecognizer: UIPanGestureRecognizer {
                         }
                     } else if absTranslationY > 2.0 && absTranslationY > absTranslationX * 2.0 {
                         self.state = .failed
-                    } else if absTranslationX > 2.0 && absTranslationY * 2.0 < absTranslationX {
+                    } else if absTranslationX > self.minimumCenterMovement && absTranslationY * 2.0 < absTranslationX {
                         self.validatedGesture = true
                         fireBegan = true
                     }

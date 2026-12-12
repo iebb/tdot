@@ -10,6 +10,8 @@ swift_library(
         "-warnings-as-errors",
     ],
     deps = [
+        "//Nagram/SensitiveMedia:NagramSensitiveMedia", # MARK: NAGRAM
+        "//Nagram/SettingsSignal:NagramSettingsSignal",  # MARK: NAGRAM
         "//submodules/TelegramPresentationData",
         "//submodules/ComponentFlow",
         "//submodules/AccountContext",
@@ -25,6 +27,7 @@ swift_library(
         "//submodules/TextFormat",
         "//submodules/TelegramUI/Components/CompositeTextNode",
         "//submodules/ChatInterfaceState",
+        "//submodules/TelegramNotices",
     ],
     visibility = [
         "//visibility:public",

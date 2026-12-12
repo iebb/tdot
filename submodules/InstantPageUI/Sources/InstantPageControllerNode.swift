@@ -1,6 +1,5 @@
 import Foundation
 import UIKit
-import Postbox
 import TelegramCore
 import SwiftSignalKit
 import AsyncDisplayKit
@@ -19,6 +18,7 @@ import TranslateUI
 import Pasteboard
 import ChatRichTextEditorComposer
 import UrlWhitelist
+import AppBundle
 
 final class InstantPageControllerNode: ASDisplayNode, ASScrollViewDelegate {
     private weak var controller: InstantPageController?
@@ -68,8 +68,8 @@ final class InstantPageControllerNode: ASDisplayNode, ASScrollViewDelegate {
     var currentWebEmbedHeights: [Int : CGFloat] = [:]
     var currentExpandedDetails: [Int : Bool]?
     var currentDetailsItems: [InstantPageDetailsItem] = []
-    private var resolvedExternalMediaDimensions: [MediaId: PixelDimensions] = [:]
-    private var pendingResolvedExternalMediaDimensions = Set<MediaId>()
+    private var resolvedExternalMediaDimensions: [EngineMedia.Id: PixelDimensions] = [:]
+    private var pendingResolvedExternalMediaDimensions = Set<EngineMedia.Id>()
     
     var currentAccessibilityAreas: [AccessibilityAreaNode] = []
     
@@ -147,7 +147,7 @@ final class InstantPageControllerNode: ASDisplayNode, ASScrollViewDelegate {
         self.navigationBar.back = navigateBack
         self.navigationBar.share = { [weak self] in
             if let strongSelf = self, let (webPage, _) = strongSelf.webPage, case let .Loaded(content) = webPage.content {
-                let shareController = context.sharedContext.makeShareController(context: context, params: ShareControllerParams(subject: .url(content.url), actionCompleted: { [weak self] in
+                let shareController = context.sharedContext.makeShareScreen(context: context, params: ShareControllerParams(subject: .url(content.url), actionCompleted: { [weak self] in
                     if let strongSelf = self {
                         let presentationData = context.sharedContext.currentPresentationData.with { $0 }
                         strongSelf.present(UndoOverlayController(presentationData: presentationData, content: .linkCopied(title: nil, text: presentationData.strings.Conversation_LinkCopied), elevatedLayout: false, animateInAsReplacement: false, action: { _ in return false }), nil)
@@ -414,7 +414,10 @@ final class InstantPageControllerNode: ASDisplayNode, ASScrollViewDelegate {
         }
         
         let maxBarHeight: CGFloat
-        if !layout.safeInsets.top.isZero {
+        if layout.topBarStatusIsland != nil, let statusBarHeight = layout.navigationBarStatusBarHeight {
+            // iPhone Duo, unfolded portrait: a compact bar beside the status island, whose buttons clear it.
+            maxBarHeight = statusBarHeight + 44.0
+        } else if !layout.safeInsets.top.isZero {
             if let statusBarHeight = layout.statusBarHeight, statusBarHeight > 34.0 {
                 maxBarHeight = statusBarHeight + 44.0
             } else {
@@ -805,7 +808,11 @@ final class InstantPageControllerNode: ASDisplayNode, ASScrollViewDelegate {
         
         let maxBarHeight: CGFloat
         let minBarHeight: CGFloat
-        if !containerLayout.safeInsets.top.isZero {
+        if containerLayout.topBarStatusIsland != nil, let statusBarHeight = containerLayout.navigationBarStatusBarHeight {
+            // iPhone Duo, unfolded portrait: a compact bar beside the status island, whose buttons clear it.
+            maxBarHeight = statusBarHeight + 44.0
+            minBarHeight = statusBarHeight + 28.0
+        } else if !containerLayout.safeInsets.top.isZero {
             if let statusBarHeight = containerLayout.statusBarHeight, statusBarHeight > 34.0 {
                 maxBarHeight = statusBarHeight + 44.0
             } else {
@@ -884,7 +891,7 @@ final class InstantPageControllerNode: ASDisplayNode, ASScrollViewDelegate {
         }
         
         transition.updateFrame(node: self.navigationBar, frame: navigationBarFrame)
-        self.navigationBar.updateLayout(size: navigationBarFrame.size, minHeight: minBarHeight, maxHeight: maxBarHeight, topInset: containerLayout.safeInsets.top, leftInset: containerLayout.safeInsets.left, rightInset: containerLayout.safeInsets.right, title: title, pageProgress: pageProgress, transition: transition)
+        self.navigationBar.updateLayout(size: navigationBarFrame.size, minHeight: minBarHeight, maxHeight: maxBarHeight, topInset: containerLayout.safeInsets.top, leftInset: containerLayout.safeInsets.left, rightInset: containerLayout.safeInsets.right + containerLayout.navigationBarTrailingButtonsInset, title: title, pageProgress: pageProgress, transition: transition)
         
         transition.animateView {
             self.scrollNode.view.scrollIndicatorInsets = UIEdgeInsets(top: navigationBarFrame.size.height, left: 0.0, bottom: containerLayout.intrinsicInsets.bottom, right: 0.0)
@@ -1032,7 +1039,7 @@ final class InstantPageControllerNode: ASDisplayNode, ASScrollViewDelegate {
     }
     
     private func configureExternalMediaDimensionsUpdates(for itemNode: InstantPageNode) {
-        let update: (MediaId, PixelDimensions) -> Void = { [weak self] mediaId, dimensions in
+        let update: (EngineMedia.Id, PixelDimensions) -> Void = { [weak self] mediaId, dimensions in
             self?.updateExternalMediaDimensions(mediaId, dimensions)
         }
         if let itemNode = itemNode as? InstantPageExternalMediaDimensionsNode {
@@ -1043,7 +1050,7 @@ final class InstantPageControllerNode: ASDisplayNode, ASScrollViewDelegate {
         }
     }
     
-    private func updateExternalMediaDimensions(_ mediaId: MediaId, _ dimensions: PixelDimensions) {
+    private func updateExternalMediaDimensions(_ mediaId: EngineMedia.Id, _ dimensions: PixelDimensions) {
         if self.resolvedExternalMediaDimensions[mediaId] == dimensions {
             return
         }
@@ -1066,7 +1073,7 @@ final class InstantPageControllerNode: ASDisplayNode, ASScrollViewDelegate {
         
         let detailsStateMaps = self.captureExpandedDetailsStateMaps()
         let viewportTop = self.scrollNode.view.contentOffset.y + self.scrollNode.view.contentInset.top
-        var oldFrames: [MediaId: CGRect] = [:]
+        var oldFrames: [EngineMedia.Id: CGRect] = [:]
         for mediaId in mediaIds {
             if let frame = self.effectiveFrameForMedia(mediaId, detailsStateMaps: detailsStateMaps) {
                 oldFrames[mediaId] = frame
@@ -1075,7 +1082,7 @@ final class InstantPageControllerNode: ASDisplayNode, ASScrollViewDelegate {
         
         self.updateLayout()
         
-        var newFrames: [MediaId: CGRect] = [:]
+        var newFrames: [EngineMedia.Id: CGRect] = [:]
         for mediaId in mediaIds {
             if let frame = self.effectiveFrameForMedia(mediaId, detailsStateMaps: detailsStateMaps) {
                 newFrames[mediaId] = frame
@@ -1101,7 +1108,7 @@ final class InstantPageControllerNode: ASDisplayNode, ASScrollViewDelegate {
         }
     }
     
-    private func compensatedViewportTop(oldFrames: [MediaId: CGRect], newFrames: [MediaId: CGRect], viewportTop: CGFloat) -> CGFloat? {
+    private func compensatedViewportTop(oldFrames: [EngineMedia.Id: CGRect], newFrames: [EngineMedia.Id: CGRect], viewportTop: CGFloat) -> CGFloat? {
         var pairedFrames: [(old: CGRect, new: CGRect)] = []
         for (mediaId, oldFrame) in oldFrames {
             if let newFrame = newFrames[mediaId] {
@@ -1163,14 +1170,14 @@ final class InstantPageControllerNode: ASDisplayNode, ASScrollViewDelegate {
         return path.map(String.init).joined(separator: ".")
     }
     
-    private func effectiveFrameForMedia(_ mediaId: MediaId, detailsStateMaps: [String: [Int: Bool]]) -> CGRect? {
+    private func effectiveFrameForMedia(_ mediaId: EngineMedia.Id, detailsStateMaps: [String: [Int: Bool]]) -> CGRect? {
         guard let currentLayout = self.currentLayout else {
             return nil
         }
         return self.effectiveFrameForMedia(mediaId, items: currentLayout.items, origin: .zero, expandedDetails: self.currentExpandedDetails, path: [], detailsStateMaps: detailsStateMaps)
     }
     
-    private func effectiveFrameForMedia(_ mediaId: MediaId, items: [InstantPageItem], origin: CGPoint, expandedDetails: [Int: Bool]?, path: [Int], detailsStateMaps: [String: [Int: Bool]]) -> CGRect? {
+    private func effectiveFrameForMedia(_ mediaId: EngineMedia.Id, items: [InstantPageItem], origin: CGPoint, expandedDetails: [Int: Bool]?, path: [Int], detailsStateMaps: [String: [Int: Bool]]) -> CGRect? {
         var collapseOffset: CGFloat = 0.0
         var detailsIndex = -1
         
@@ -1222,7 +1229,7 @@ final class InstantPageControllerNode: ASDisplayNode, ASScrollViewDelegate {
         return contentHeight
     }
     
-    private func itemContainsMedia(_ item: InstantPageItem, mediaId: MediaId) -> Bool {
+    private func itemContainsMedia(_ item: InstantPageItem, mediaId: EngineMedia.Id) -> Bool {
         for media in item.medias {
             if media.media.id == mediaId {
                 return true
@@ -1242,8 +1249,9 @@ final class InstantPageControllerNode: ASDisplayNode, ASScrollViewDelegate {
         var instantPageUpdated = false
         var effectiveInstantPage = instantPage
         if let instantPage {
-            var media = instantPage.media
-            for (mediaId, currentMedia) in instantPage.media {
+            let currentMediaById = instantPage.media
+            var media = currentMediaById
+            for (mediaId, currentMedia) in currentMediaById {
                 if let updatedMedia = self.updatedMediaIfNeeded(currentMedia) {
                     media[mediaId] = updatedMedia
                     instantPageUpdated = true
@@ -1302,12 +1310,13 @@ final class InstantPageControllerNode: ASDisplayNode, ASScrollViewDelegate {
         return (TelegramMediaWebpage(webpageId: webPage.webpageId, content: .Loaded(effectiveContent)), effectiveInstantPage)
     }
     
-    private func updatedMediaIfNeeded(_ media: Media) -> Media? {
-        if let image = media as? TelegramMediaImage {
-            return self.updatedImageIfNeeded(image)
-        } else if let file = media as? TelegramMediaFile {
-            return self.updatedFileIfNeeded(file)
-        } else {
+    private func updatedMediaIfNeeded(_ media: EngineMedia) -> EngineMedia? {
+        switch media {
+        case let .image(image):
+            return self.updatedImageIfNeeded(image).flatMap(EngineMedia.image)
+        case let .file(file):
+            return self.updatedFileIfNeeded(file).flatMap(EngineMedia.file)
+        default:
             return nil
         }
     }
@@ -1416,17 +1425,17 @@ final class InstantPageControllerNode: ASDisplayNode, ASScrollViewDelegate {
     private func longPressMedia(_ media: InstantPageMedia) {
         let controller = makeContextMenuController(actions: [ContextMenuAction(content: .text(title: self.strings.Conversation_ContextMenuCopy, accessibilityLabel: self.strings.Conversation_ContextMenuCopy), action: { [weak self] in
             if let strongSelf = self, case let .image(image) = media.media {
-                let media = TelegramMediaImage(imageId: MediaId(namespace: 0, id: 0), representations: image.representations, immediateThumbnailData: image.immediateThumbnailData, reference: nil, partialReference: nil, flags: [])
+                let media = TelegramMediaImage(imageId: EngineMedia.Id(namespace: 0, id: 0), representations: image.representations, immediateThumbnailData: image.immediateThumbnailData, reference: nil, partialReference: nil, flags: [])
                 let _ = copyToPasteboard(context: strongSelf.context, userLocation: strongSelf.sourceLocation.userLocation, mediaReference: .standalone(media: media)).start()
             }
         }), ContextMenuAction(content: .text(title: self.strings.Conversation_LinkDialogSave, accessibilityLabel: self.strings.Conversation_LinkDialogSave), action: { [weak self] in
             if let strongSelf = self, case let .image(image) = media.media {
-                let media = TelegramMediaImage(imageId: MediaId(namespace: 0, id: 0), representations: image.representations, immediateThumbnailData: image.immediateThumbnailData, reference: nil, partialReference: nil, flags: [])
+                let media = TelegramMediaImage(imageId: EngineMedia.Id(namespace: 0, id: 0), representations: image.representations, immediateThumbnailData: image.immediateThumbnailData, reference: nil, partialReference: nil, flags: [])
                 let _ = saveToCameraRoll(context: strongSelf.context, userLocation: strongSelf.sourceLocation.userLocation, mediaReference: .standalone(media: media)).start()
             }
         }), ContextMenuAction(content: .text(title: self.strings.Conversation_ContextMenuShare, accessibilityLabel: self.strings.Conversation_ContextMenuShare), action: { [weak self] in
             if let strongSelf = self, let (webPage, _) = strongSelf.webPage, case let .image(image) = media.media {
-                strongSelf.present(strongSelf.context.sharedContext.makeShareController(context: strongSelf.context, params: ShareControllerParams(subject: .image(image.representations.map({ ImageRepresentationWithReference(representation: $0, reference: MediaResourceReference.media(media: .webPage(webPage: WebpageReference(webPage), media: image), resource: $0.resource)) })))), nil)
+                strongSelf.present(strongSelf.context.sharedContext.makeShareScreen(context: strongSelf.context, params: ShareControllerParams(subject: .image(image.representations.map({ ImageRepresentationWithReference(representation: $0, reference: MediaResourceReference.media(media: .webPage(webPage: WebpageReference(webPage), media: image), resource: $0.resource)) })))), nil)
             }
         })], catchTapsOutside: true)
         self.present(controller, ContextMenuControllerPresentationArguments(sourceNodeAndRect: { [weak self] in
@@ -1454,35 +1463,23 @@ final class InstantPageControllerNode: ASDisplayNode, ASScrollViewDelegate {
                             if let theme = self.theme, let url = self.urlForTapLocation(location) {
                                 let canOpenIn = availableOpenInOptions(context: self.context, item: .url(url: url.url)).count > 1
                                 let openText = canOpenIn ? self.strings.Conversation_FileOpenIn : self.strings.Conversation_LinkDialogOpen
-                                let actionSheet = ActionSheetController(instantPageTheme: theme)
-                                actionSheet.setItemGroups([ActionSheetItemGroup(items: [
-                                    ActionSheetTextItem(title: displayUrlRevealingLoginPart(url.url) ?? url.url),
-                                    ActionSheetButtonItem(title: openText, color: .accent, action: { [weak self, weak actionSheet] in
-                                        actionSheet?.dismissAnimated()
-                                        if let strongSelf = self {
-                                            if canOpenIn {
-                                                strongSelf.openUrlIn(url)
-                                            } else {
-                                                strongSelf.openUrl(url)
-                                            }
+                                let presentationData = instantPageLinkContextMenuPresentationData(context: self.context, theme: theme)
+                                let items = instantPageLinkContextMenuItems(presentationData: presentationData, url: url.url, openText: openText, open: { [weak self] in
+                                    if let strongSelf = self {
+                                        if canOpenIn {
+                                            strongSelf.openUrlIn(url)
+                                        } else {
+                                            strongSelf.openUrl(url)
                                         }
-                                    }),
-                                    ActionSheetButtonItem(title: self.strings.ShareMenu_CopyShareLink, color: .accent, action: { [weak actionSheet] in
-                                        actionSheet?.dismissAnimated()
-                                        UIPasteboard.general.string = url.url
-                                    }),
-                                    ActionSheetButtonItem(title: self.strings.Conversation_AddToReadingList, color: .accent, action: { [weak actionSheet] in
-                                        actionSheet?.dismissAnimated()
-                                        if let link = URL(string: url.url) {
-                                            let _ = try? SSReadingList.default()?.addItem(with: link, title: nil, previewText: nil)
-                                        }
-                                    })
-                                ]), ActionSheetItemGroup(items: [
-                                    ActionSheetButtonItem(title: self.strings.Common_Cancel, color: .accent, font: .bold, action: { [weak actionSheet] in
-                                        actionSheet?.dismissAnimated()
-                                    })
-                                ])])
-                                self.present(actionSheet, nil)
+                                    }
+                                })
+                                let sourceView: UIView = recognizer.view ?? self.view
+                                let contextController = makeContextController(presentationData: presentationData, source: .location(InstantPageLinkContextLocationContentSource(location: sourceView.convert(location, to: nil))), items: .single(ContextController.Items(content: .list(items))), gesture: nil)
+                                if let controller = self.controller {
+                                    controller.presentInGlobalOverlay(contextController)
+                                } else {
+                                    self.present(contextController, nil)
+                                }
                             } else if let (item, parentOffset) = self.textItemAtLocation(location) {
                                 let textFrame = item.frame
                                 var itemRects = item.lineRects()
@@ -1540,7 +1537,7 @@ final class InstantPageControllerNode: ASDisplayNode, ASScrollViewDelegate {
                     }
                 }), ContextMenuAction(content: .text(title: strings.Conversation_ContextMenuShare, accessibilityLabel: strings.Conversation_ContextMenuShare), action: { [weak self] in
                     if let strongSelf = self, let (webPage, _) = strongSelf.webPage, case let .Loaded(content) = webPage.content {
-                        strongSelf.present(strongSelf.context.sharedContext.makeShareController(context: strongSelf.context, params: ShareControllerParams(subject: .quote(text: text, url: content.url))), nil)
+                        strongSelf.present(strongSelf.context.sharedContext.makeShareScreen(context: strongSelf.context, params: ShareControllerParams(subject: .quote(text: text, url: content.url))), nil)
                     }
                 })]
                 
@@ -1773,8 +1770,14 @@ final class InstantPageControllerNode: ASDisplayNode, ASScrollViewDelegate {
                                     let _ = (strongSelf.context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: peer.id))
                                     |> deliverOnMainQueue).start(next: { peer in
                                         if let strongSelf = self, let peer = peer {
-                                            if let controller = strongSelf.context.sharedContext.makePeerInfoController(context: strongSelf.context, updatedPresentationData: nil, peer: peer, mode: .generic, avatarInitiallyExpanded: false, fromChat: false, requestsContext: nil) {
-                                                strongSelf.getNavigationController()?.pushViewController(controller)
+                                            // The node isn't on the main actor.
+                                            let context = strongSelf.context
+                                            let sourceController = strongSelf.controller
+                                            let getNavigationController = strongSelf.getNavigationController
+                                            Task { @MainActor [weak sourceController] in
+                                                context.sharedContext.pushPeerInfoController(context: context, peer: peer, source: sourceController, push: { controller in
+                                                    getNavigationController()?.pushViewController(controller)
+                                                })
                                             }
                                         }
                                     })
@@ -1851,6 +1854,8 @@ final class InstantPageControllerNode: ASDisplayNode, ASScrollViewDelegate {
             webPage: webPage,
             context: self.context,
             userLocation: self.sourceLocation.userLocation,
+            sensitiveMediaPeerId: self.sourceLocation.sensitiveMediaPeerId, // MARK: NAGRAM
+            allowsSensitiveMediaDiskCache: self.sourceLocation.allowsSensitiveMediaDiskCache, // MARK: NAGRAM
             present: { [weak self] controller, args in
                 self?.present(controller, args)
             },
@@ -1971,4 +1976,65 @@ final class InstantPageControllerNode: ASDisplayNode, ASScrollViewDelegate {
             transition.updateAlpha(node: self.statusBar, alpha: 1.0)
         }
     }
+}
+
+final class InstantPageLinkContextLocationContentSource: ContextLocationContentSource {
+    private let location: CGPoint
+    
+    init(location: CGPoint) {
+        self.location = location
+    }
+    
+    func transitionInfo() -> ContextControllerLocationViewInfo? {
+        return ContextControllerLocationViewInfo(location: self.location, contentAreaInScreenSpace: mainWindowScreenBounds)
+    }
+}
+
+final class InstantPageLinkContextReferenceContentSource: ContextReferenceContentSource {
+    private let sourceView: UIView
+    
+    init(sourceView: UIView) {
+        self.sourceView = sourceView
+    }
+    
+    func transitionInfo() -> ContextControllerReferenceViewInfo? {
+        return ContextControllerReferenceViewInfo(referenceView: self.sourceView, contentAreaInScreenSpace: mainWindowScreenBounds)
+    }
+}
+
+/// The link menu follows the page: a dark instant page theme gets a dark menu.
+func instantPageLinkContextMenuPresentationData(context: AccountContext, theme: InstantPageTheme?) -> PresentationData {
+    var presentationData = context.sharedContext.currentPresentationData.with { $0 }
+    if let theme, theme.type == .dark, !presentationData.theme.overallDarkAppearance {
+        presentationData = presentationData.withUpdated(theme: defaultDarkColorPresentationTheme)
+    }
+    return presentationData
+}
+
+/// The long-pressed link's menu: the link itself as a header, then Open (or Open In), Copy Link and Add to Reading List.
+func instantPageLinkContextMenuItems(presentationData: PresentationData, url: String, openText: String, open: @escaping () -> Void) -> [ContextMenuItem] {
+    var items: [ContextMenuItem] = []
+    items.append(.action(ContextMenuActionItem(text: displayUrlRevealingLoginPart(url) ?? url, textLayout: .multiline, textFont: .small, icon: { _ in return nil }, action: nil as ((ContextMenuActionItem.Action) -> Void)?)))
+    items.append(.separator)
+    items.append(.action(ContextMenuActionItem(text: openText, icon: { theme in
+        return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Browser"), color: theme.contextMenu.primaryColor)
+    }, action: { _, f in
+        f(.default)
+        open()
+    })))
+    items.append(.action(ContextMenuActionItem(text: presentationData.strings.ShareMenu_CopyShareLink, icon: { theme in
+        return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Copy"), color: theme.contextMenu.primaryColor)
+    }, action: { _, f in
+        f(.default)
+        UIPasteboard.general.string = url
+    })))
+    items.append(.action(ContextMenuActionItem(text: presentationData.strings.Conversation_AddToReadingList, icon: { theme in
+        return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/ReadingList"), color: theme.contextMenu.primaryColor)
+    }, action: { _, f in
+        f(.default)
+        if let link = URL(string: url) {
+            let _ = try? SSReadingList.default()?.addItem(with: link, title: nil, previewText: nil)
+        }
+    })))
+    return items
 }

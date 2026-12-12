@@ -2,7 +2,6 @@ import Foundation
 import UIKit
 import AsyncDisplayKit
 import TelegramCore
-import Postbox
 import SwiftSignalKit
 import Display
 import ComponentFlow
@@ -24,6 +23,7 @@ import OpenInExternalAppUI
 import GalleryUI
 import TextFormat
 import UrlWhitelist
+import TextSelectionNode
 
 final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDelegate {
     private let context: AccountContext
@@ -53,10 +53,14 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
     private var initialState: InstantPageStoredState?
     
     private let wrapperNode: ASDisplayNode
-    fileprivate let scrollNode: ASScrollNode
+    let scrollNode: ASScrollNode
     private let scrollNodeFooter: ASDisplayNode
     private var linkHighlightingNode: LinkHighlightingNode?
-    private var textSelectionNode: LinkHighlightingNode?
+    private var textSelectionNode: TextSelectionNode?
+    private var textSelectionAdapter: InstantPageMultiTextAdapter?
+    private var textSelectionHighlightArea: CGRect?
+    private var textSelectionNeedsRelayout = false
+    var searchState: BrowserInstantPageSearchState?
     
     var currentLayout: InstantPageLayout?
     var currentLayoutTiles: [InstantPageTile] = []
@@ -69,8 +73,8 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
     var currentWebEmbedHeights: [Int : CGFloat] = [:]
     var currentExpandedDetails: [Int : Bool]?
     var currentDetailsItems: [InstantPageDetailsItem] = []
-    private var resolvedExternalMediaDimensions: [MediaId: PixelDimensions] = [:]
-    private var pendingResolvedExternalMediaDimensions = Set<MediaId>()
+    private var resolvedExternalMediaDimensions: [EngineMedia.Id: PixelDimensions] = [:]
+    private var pendingResolvedExternalMediaDimensions = Set<EngineMedia.Id>()
     private var codeHighlight: CachedMessageSyntaxHighlight?
     private var codeHighlightState: (specs: [CachedMessageSyntaxHighlight.Spec], disposable: Disposable)?
     
@@ -217,6 +221,10 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
     }
     
     func updatePresentationData(_ presentationData: PresentationData) {
+        if presentationData.theme !== self.presentationData.theme {
+            // The selection is drawn in the theme's colours.
+            self.endTextSelection(animated: false)
+        }
         self.presentationData = presentationData
         
         self.theme = instantPageThemeForType(presentationData.theme.overallDarkAppearance ? .dark : .light, settings: self.settings)
@@ -227,6 +235,10 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
     }
     
     func tapActionAtPoint(_ point: CGPoint) -> TapLongTapOrDoubleTapGestureRecognizerAction {
+        if self.textSelectionNode != nil {
+            // The selection node takes the touches while a selection is shown.
+            return .fail
+        }
         if let currentLayout = self.currentLayout {
             for item in currentLayout.items {
                 let frame = self.effectiveFrameForItem(item)
@@ -422,15 +434,19 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
     }
         
     func setSearch(_ query: String?, completion: ((Int) -> Void)?) {
-        
+        // Closing search passes no completion, and `completion?(self.updateSearch(…))` would then not search at all.
+        let count = self.updateSearch(query: query)
+        completion?(count)
     }
     
     func scrollToPreviousSearchResult(completion: ((Int, Int) -> Void)?) {
-        
+        let (index, count) = self.moveToSearchResult(offset: -1)
+        completion?(index, count)
     }
     
     func scrollToNextSearchResult(completion: ((Int, Int) -> Void)?) {
-        
+        let (index, count) = self.moveToSearchResult(offset: 1)
+        completion?(index, count)
     }
     
     func scrollToTop() {
@@ -448,16 +464,22 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
         var updateVisibleItems = false
         let resetContentOffset = self.scrollNode.bounds.size.width.isZero || self.setupScrollOffsetOnLayout || !(self.initialAnchor ?? "").isEmpty
         
-        let scrollInsets = fullInsets
+        let band = self.pageBand(size: size, insets: insets)
+        var scrollInsets = fullInsets
+        if band.width != size.width {
+            // The scroll view is framed in the band already; side content insets would let it scroll sideways.
+            scrollInsets.left = 0.0
+            scrollInsets.right = 0.0
+        }
         if self.scrollNode.view.contentInset != scrollInsets {
             self.scrollNode.view.contentInset = scrollInsets
             self.scrollNode.view.scrollIndicatorInsets = scrollInsets
         }
-        
+
         self.wrapperNode.frame = CGRect(origin: .zero, size: size)
-        
-        let scrollFrame = CGRect(origin: CGPoint(x: 0.0, y: 0.0), size: CGSize(width: size.width, height: size.height))
-        let scrollFrameUpdated = self.scrollNode.bounds.size != scrollFrame.size
+
+        let scrollFrame = CGRect(origin: CGPoint(x: band.minX, y: 0.0), size: CGSize(width: band.width, height: size.height))
+        let scrollFrameUpdated = self.scrollNode.bounds.size != scrollFrame.size || self.scrollNode.frame.minX != scrollFrame.minX
         if scrollFrameUpdated {
             let widthUpdated = self.scrollNode.bounds.size.width != scrollFrame.width
             self.scrollNode.frame = scrollFrame
@@ -465,6 +487,8 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
                 self.updatePageLayout()
             }
             updateVisibleItems = true
+            self.updateTextSelectionFrames()
+            self.updateTextSelectionHighlightArea()
         }
         
         if resetContentOffset {
@@ -498,14 +522,33 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
         }
     }
     
+    /// The horizontal band the page is laid out in, in this view's coordinates, and the safe inset the layout keeps
+    /// on both sides of it. Beside iPhone Duo's side strip (the side insets differ) the page keeps to the band
+    /// between the insets, where the symmetric layout inset would leave text under the strip on one side and a gap
+    /// on the other; equal insets keep the full-width page with its symmetric safe inset.
+    private func pageBand(size: CGSize, insets: UIEdgeInsets) -> (minX: CGFloat, width: CGFloat, safeInset: CGFloat) {
+        if insets.left != insets.right {
+            return (insets.left, size.width - insets.left - insets.right, 0.0)
+        }
+        return (0.0, size.width, insets.left)
+    }
+
     private func updatePageLayout() {
         guard let (size, insets, _) = self.containerLayout, let (webPage, instantPage) = self.resolvedWebPage() else {
+            self.endTextSelection(animated: false)
             return
         }
-        
-        let currentLayout = instantPageLayoutForWebPage(webPage, instantPage: instantPage, userLocation: self.sourceLocation.userLocation, boundingWidth: size.width, sideInset: 17.0, safeInset: insets.left, strings: self.presentationData.strings, theme: self.theme, dateTimeFormat: self.presentationData.dateTimeFormat, webEmbedHeights: self.currentWebEmbedHeights, cachedMessageSyntaxHighlight: self.codeHighlight)
-        
-        let currentLayoutTiles = instantPageTilesFromLayout(currentLayout, boundingWidth: size.width)
+        // A selection holds the previous layout's text items and frames. It is moved onto the new ones once their item
+        // nodes are in place (`updateVisibleItems`), in place and with its range: a relayout for an embed's height or a
+        // media's size only moves the text, and comes while the reader scrolls or drags a handle to extend it.
+        if self.textSelectionNode != nil {
+            self.textSelectionNeedsRelayout = true
+        }
+
+        let band = self.pageBand(size: size, insets: insets)
+        let currentLayout = instantPageLayoutForWebPage(webPage, instantPage: instantPage, userLocation: self.sourceLocation.userLocation, boundingWidth: band.width, sideInset: 17.0, safeInset: band.safeInset, strings: self.presentationData.strings, theme: self.theme, dateTimeFormat: self.presentationData.dateTimeFormat, webEmbedHeights: self.currentWebEmbedHeights, cachedMessageSyntaxHighlight: self.codeHighlight)
+
+        let currentLayoutTiles = instantPageTilesFromLayout(currentLayout, boundingWidth: band.width)
         
         var currentDetailsItems: [InstantPageDetailsItem] = []
         var currentLayoutItemsWithNodes: [InstantPageItem] = []
@@ -545,7 +588,7 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
             self.currentExpandedDetails = expandedDetails
         }
         
-        let accessibilityAreas = instantPageAccessibilityAreasFromLayout(currentLayout, boundingWidth: size.width)
+        let accessibilityAreas = instantPageAccessibilityAreasFromLayout(currentLayout, boundingWidth: band.width)
         
         self.currentLayout = currentLayout
         self.currentLayoutTiles = currentLayoutTiles
@@ -562,7 +605,9 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
         self.currentAccessibilityAreas = accessibilityAreas
         
         self.scrollNode.view.contentSize = currentLayout.contentSize
-        self.scrollNodeFooter.frame = CGRect(origin: CGPoint(x: 0.0, y: currentLayout.contentSize.height), size: CGSize(width: size.width, height: 2000.0))
+        self.scrollNodeFooter.frame = CGRect(origin: CGPoint(x: 0.0, y: currentLayout.contentSize.height), size: CGSize(width: band.width, height: 2000.0))
+        
+        self.updateSearchAfterPageLayout()
     }
 
     private func updateCodeHighlight() {
@@ -714,6 +759,9 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
                         self.visibleItemsWithNodes[itemIndex] = newNode
                         itemNode = newNode
                         self.configureExternalMediaDimensionsUpdates(for: newNode)
+                        if newNode is InstantPageDetailsNode {
+                            self.textSelectionItemNodeUpdated()
+                        }
                         
                         if let itemNode = itemNode as? InstantPageDetailsNode {
                             itemNode.requestLayoutUpdate = { [weak self] animated in
@@ -784,6 +832,9 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
         if let currentLayout = self.currentLayout {
             let effectiveContentHeight = currentLayout.contentSize.height - collapseOffset
             if effectiveContentHeight != self.scrollNode.view.contentSize.height {
+                if self.textSelectionNode != nil {
+                    self.textSelectionNeedsRelayout = true
+                }
                 transition.animateView {
                     self.scrollNode.view.contentSize = CGSize(width: currentLayout.contentSize.width, height: effectiveContentHeight)
                 }
@@ -809,6 +860,14 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
             if !visibleItemIndices.contains(index) {
                 removeItemIndices.append(index)
                 itemNode.removeFromSupernode()
+                if let scrollableNode = itemNode as? InstantPageScrollableNode {
+                    // It comes back at its initial scroll, where an unloaded block is measured.
+                    if scrollableNode.contentOffset != instantPageScrollableInitialContentOffset(scrollableNode.item) {
+                        self.textSelectionItemNodeUpdated()
+                    }
+                } else if itemNode is InstantPageDetailsNode {
+                    self.textSelectionItemNodeUpdated()
+                }
             } else {
                 var itemFrame = itemNode.frame
                 let itemThreshold: CGFloat = 200.0
@@ -820,6 +879,12 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
         for index in removeItemIndices {
             self.visibleItemsWithNodes.removeValue(forKey: index)
         }
+        
+        if self.textSelectionNeedsRelayout {
+            self.textSelectionNeedsRelayout = false
+            self.relayoutTextSelection()
+        }
+        self.updateSearchHighlights()
     }
     
     private func getPreloadedResource(_ url: String) -> Data? {
@@ -849,6 +914,7 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
     
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         self.updateVisibleItems(visibleBounds: self.scrollNode.view.bounds)
+        self.updateTextSelectionHighlightArea()
         self.updateScrollingOffset(isReset: false, transition: .immediate)
     }
     
@@ -899,8 +965,8 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
         self.updateScrollingOffset(isReset: true, transition: .spring(duration: 0.4))
     }
     
-    private func scrollableContentOffset(item: InstantPageScrollableItem) -> CGPoint {
-        var contentOffset = CGPoint()
+    func scrollableContentOffset(item: InstantPageScrollableItem) -> CGPoint {
+        var contentOffset = instantPageScrollableInitialContentOffset(item)
         for (_, itemNode) in self.visibleItemsWithNodes {
             if let itemNode = itemNode as? InstantPageScrollableNode, itemNode.item === item {
                 contentOffset = itemNode.contentOffset
@@ -910,7 +976,7 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
         return contentOffset
     }
     
-    private func nodeForDetailsItem(_ item: InstantPageDetailsItem) -> InstantPageDetailsNode? {
+    func nodeForDetailsItem(_ item: InstantPageDetailsItem) -> InstantPageDetailsNode? {
         for (_, itemNode) in self.visibleItemsWithNodes {
             if let detailsNode = itemNode as? InstantPageDetailsNode, detailsNode.item === item {
                 return detailsNode
@@ -940,7 +1006,7 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
         return CGRect(origin: origin, size: tile.frame.size)
     }
     
-    private func effectiveFrameForItem(_ item: InstantPageItem) -> CGRect {
+    func effectiveFrameForItem(_ item: InstantPageItem) -> CGRect {
         let layoutOrigin = item.frame.origin
         var origin = layoutOrigin
         
@@ -996,7 +1062,7 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
     }
     
     private func configureExternalMediaDimensionsUpdates(for itemNode: InstantPageNode) {
-        let update: (MediaId, PixelDimensions) -> Void = { [weak self] mediaId, dimensions in
+        let update: (EngineMedia.Id, PixelDimensions) -> Void = { [weak self] mediaId, dimensions in
             self?.updateExternalMediaDimensions(mediaId, dimensions)
         }
         if let itemNode = itemNode as? InstantPageExternalMediaDimensionsNode {
@@ -1007,7 +1073,7 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
         }
     }
     
-    private func updateExternalMediaDimensions(_ mediaId: MediaId, _ dimensions: PixelDimensions) {
+    private func updateExternalMediaDimensions(_ mediaId: EngineMedia.Id, _ dimensions: PixelDimensions) {
         if self.resolvedExternalMediaDimensions[mediaId] == dimensions {
             return
         }
@@ -1030,7 +1096,7 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
         
         let detailsStateMaps = self.captureExpandedDetailsStateMaps()
         let viewportTop = self.scrollNode.view.contentOffset.y + self.scrollNode.view.contentInset.top
-        var oldFrames: [MediaId: CGRect] = [:]
+        var oldFrames: [EngineMedia.Id: CGRect] = [:]
         for mediaId in mediaIds {
             if let frame = self.effectiveFrameForMedia(mediaId, detailsStateMaps: detailsStateMaps) {
                 oldFrames[mediaId] = frame
@@ -1039,7 +1105,7 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
         
         self.updatePageLayout()
         
-        var newFrames: [MediaId: CGRect] = [:]
+        var newFrames: [EngineMedia.Id: CGRect] = [:]
         for mediaId in mediaIds {
             if let frame = self.effectiveFrameForMedia(mediaId, detailsStateMaps: detailsStateMaps) {
                 newFrames[mediaId] = frame
@@ -1062,7 +1128,7 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
         }
     }
     
-    private func compensatedViewportTop(oldFrames: [MediaId: CGRect], newFrames: [MediaId: CGRect], viewportTop: CGFloat) -> CGFloat? {
+    private func compensatedViewportTop(oldFrames: [EngineMedia.Id: CGRect], newFrames: [EngineMedia.Id: CGRect], viewportTop: CGFloat) -> CGFloat? {
         var pairedFrames: [(old: CGRect, new: CGRect)] = []
         for (mediaId, oldFrame) in oldFrames {
             if let newFrame = newFrames[mediaId] {
@@ -1124,14 +1190,14 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
         return path.map(String.init).joined(separator: ".")
     }
     
-    private func effectiveFrameForMedia(_ mediaId: MediaId, detailsStateMaps: [String: [Int: Bool]]) -> CGRect? {
+    private func effectiveFrameForMedia(_ mediaId: EngineMedia.Id, detailsStateMaps: [String: [Int: Bool]]) -> CGRect? {
         guard let currentLayout = self.currentLayout else {
             return nil
         }
         return self.effectiveFrameForMedia(mediaId, items: currentLayout.items, origin: .zero, expandedDetails: self.currentExpandedDetails, path: [], detailsStateMaps: detailsStateMaps)
     }
     
-    private func effectiveFrameForMedia(_ mediaId: MediaId, items: [InstantPageItem], origin: CGPoint, expandedDetails: [Int: Bool]?, path: [Int], detailsStateMaps: [String: [Int: Bool]]) -> CGRect? {
+    private func effectiveFrameForMedia(_ mediaId: EngineMedia.Id, items: [InstantPageItem], origin: CGPoint, expandedDetails: [Int: Bool]?, path: [Int], detailsStateMaps: [String: [Int: Bool]]) -> CGRect? {
         var collapseOffset: CGFloat = 0.0
         var detailsIndex = -1
         
@@ -1183,7 +1249,7 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
         return contentHeight
     }
     
-    private func itemContainsMedia(_ item: InstantPageItem, mediaId: MediaId) -> Bool {
+    private func itemContainsMedia(_ item: InstantPageItem, mediaId: EngineMedia.Id) -> Bool {
         for media in item.medias {
             if media.media.id == mediaId {
                 return true
@@ -1203,8 +1269,9 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
         var instantPageUpdated = false
         var effectiveInstantPage = instantPage
         if let instantPage {
-            var media = instantPage.media
-            for (mediaId, currentMedia) in instantPage.media {
+            let currentMediaById = instantPage.media
+            var media = currentMediaById
+            for (mediaId, currentMedia) in currentMediaById {
                 if let updatedMedia = self.updatedMediaIfNeeded(currentMedia) {
                     media[mediaId] = updatedMedia
                     instantPageUpdated = true
@@ -1263,12 +1330,13 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
         return (TelegramMediaWebpage(webpageId: webPage.webpageId, content: .Loaded(effectiveContent)), effectiveInstantPage)
     }
     
-    private func updatedMediaIfNeeded(_ media: Media) -> Media? {
-        if let image = media as? TelegramMediaImage {
-            return self.updatedImageIfNeeded(image)
-        } else if let file = media as? TelegramMediaFile {
-            return self.updatedFileIfNeeded(file)
-        } else {
+    private func updatedMediaIfNeeded(_ media: EngineMedia) -> EngineMedia? {
+        switch media {
+        case let .image(image):
+            return self.updatedImageIfNeeded(image).flatMap(EngineMedia.image)
+        case let .file(file):
+            return self.updatedFileIfNeeded(file).flatMap(EngineMedia.file)
+        default:
             return nil
         }
     }
@@ -1455,9 +1523,10 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
                                     let _ = (strongSelf.context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: peer.id))
                                     |> deliverOnMainQueue).start(next: { peer in
                                         if let strongSelf = self, let peer = peer {
-                                            if let controller = strongSelf.context.sharedContext.makePeerInfoController(context: strongSelf.context, updatedPresentationData: nil, peer: peer, mode: .generic, avatarInitiallyExpanded: false, fromChat: false, requestsContext: nil) {
-                                                strongSelf.getNavigationController()?.pushViewController(controller)
-                                            }
+                                            // No source: this content view holds no controller of its own.
+                                            strongSelf.context.sharedContext.pushPeerInfoController(context: strongSelf.context, peer: peer, push: { [weak strongSelf] controller in
+                                                strongSelf?.getNavigationController()?.pushViewController(controller)
+                                            })
                                         }
                                     })
                                 default:
@@ -1523,10 +1592,10 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
             }, openUrl: { _ in }, openPeer: { _ in
             }, showAll: false)
             
-            let peer = TelegramUser(id: PeerId(namespace: Namespaces.Peer.CloudUser, id: PeerId.Id._internalFromInt64Value(0)), accessHash: nil, firstName: "", lastName: nil, username: nil, phone: nil, photo: [], botInfo: nil, restrictionInfo: nil, flags: [], emojiStatus: nil, usernames: [], storiesHidden: nil, nameColor: nil, backgroundEmojiId: nil, profileColor: nil, profileBackgroundEmojiId: nil, subscriberCount: nil, verificationIconFileId: nil)
-            let message = Message(stableId: 0, stableVersion: 0, id: MessageId(peerId: peer.id, namespace: 0, id: 0), globallyUniqueId: nil, groupingKey: nil, groupInfo: nil, threadId: nil, timestamp: 0, flags: [], tags: [], globalTags: [], localTags: [], customTags: [], forwardInfo: nil, author: peer, text: "", attributes: [], media: [map], peers: SimpleDictionary(), associatedMessages: SimpleDictionary(), associatedMessageIds: [], associatedMedia: [:], associatedThreadInfo: nil, associatedStories: [:])
+            let peer = TelegramUser(id: EnginePeer.Id(namespace: Namespaces.Peer.CloudUser, id: EnginePeer.Id.Id._internalFromInt64Value(0)), accessHash: nil, firstName: "", lastName: nil, username: nil, phone: nil, photo: [], botInfo: nil, restrictionInfo: nil, flags: [], emojiStatus: nil, usernames: [], storiesHidden: nil, nameColor: nil, backgroundEmojiId: nil, profileColor: nil, profileBackgroundEmojiId: nil, subscriberCount: nil, verificationIconFileId: nil)
+            let message = EngineMessage(stableId: 0, stableVersion: 0, id: EngineMessage.Id(peerId: peer.id, namespace: 0, id: 0), globallyUniqueId: nil, groupingKey: nil, groupInfo: nil, threadId: nil, timestamp: 0, flags: [], tags: [], globalTags: [], localTags: [], customTags: [], forwardInfo: nil, author: .user(peer), text: "", attributes: [], media: [.geo(map)], peers: [:], associatedMessages: [:], associatedMessageIds: [], associatedMedia: [:], associatedThreadInfo: nil, associatedStories: [:])
             
-            let controller = LocationViewController(context: self.context, subject: EngineMessage(message), params: controllerParams)
+            let controller = LocationViewController(context: self.context, subject: message, params: controllerParams)
             self.push(controller)
             return
         }
@@ -1582,7 +1651,8 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
         }
         
         if let centralIndex = centralIndex {
-            let controller = InstantPageGalleryController(context: self.context, userLocation: self.sourceLocation.userLocation, webPage: webPage, entries: entries, centralIndex: centralIndex, fromPlayingVideo: fromPlayingVideo, replaceRootController: { _, _ in
+            // MARK: NAGRAM — Keep message expiry when opening the article gallery.
+            let controller = InstantPageGalleryController(context: self.context, userLocation: self.sourceLocation.userLocation, sensitiveMediaPeerId: self.sourceLocation.sensitiveMediaPeerId, allowsSensitiveMediaDiskCache: self.sourceLocation.allowsSensitiveMediaDiskCache, webPage: webPage, entries: entries, centralIndex: centralIndex, fromPlayingVideo: fromPlayingVideo, replaceRootController: { _, _ in
             }, baseNavigationController: self.getNavigationController(), getPreloadedResource: { [weak self] url in
                 return self?.getPreloadedResource(url)
             })
@@ -1616,17 +1686,17 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
     private func longPressMedia(_ media: InstantPageMedia) {
         let controller = makeContextMenuController(actions: [ContextMenuAction(content: .text(title: self.presentationData.strings.Conversation_ContextMenuCopy, accessibilityLabel: self.presentationData.strings.Conversation_ContextMenuCopy), action: { [weak self] in
             if let self, let image = media.media._asMedia() as? TelegramMediaImage {
-                let media = TelegramMediaImage(imageId: MediaId(namespace: 0, id: 0), representations: image.representations, immediateThumbnailData: image.immediateThumbnailData, reference: nil, partialReference: nil, flags: [])
+                let media = TelegramMediaImage(imageId: EngineMedia.Id(namespace: 0, id: 0), representations: image.representations, immediateThumbnailData: image.immediateThumbnailData, reference: nil, partialReference: nil, flags: [])
                 let _ = copyToPasteboard(context: self.context, userLocation: self.sourceLocation.userLocation, mediaReference: .standalone(media: media)).start()
             }
         }), ContextMenuAction(content: .text(title: self.presentationData.strings.Conversation_LinkDialogSave, accessibilityLabel: self.presentationData.strings.Conversation_LinkDialogSave), action: { [weak self] in
             if let self, let image = media.media._asMedia() as? TelegramMediaImage {
-                let media = TelegramMediaImage(imageId: MediaId(namespace: 0, id: 0), representations: image.representations, immediateThumbnailData: image.immediateThumbnailData, reference: nil, partialReference: nil, flags: [])
+                let media = TelegramMediaImage(imageId: EngineMedia.Id(namespace: 0, id: 0), representations: image.representations, immediateThumbnailData: image.immediateThumbnailData, reference: nil, partialReference: nil, flags: [])
                 let _ = saveToCameraRoll(context: self.context, userLocation: self.sourceLocation.userLocation, mediaReference: .standalone(media: media)).start()
             }
         }), ContextMenuAction(content: .text(title: self.presentationData.strings.Conversation_ContextMenuShare, accessibilityLabel: self.presentationData.strings.Conversation_ContextMenuShare), action: { [weak self] in
             if let self, let (webPage, _) = self.webPage, let image = media.media._asMedia() as? TelegramMediaImage {
-                self.present(self.context.sharedContext.makeShareController(context: self.context, params: ShareControllerParams(subject: .image(image.representations.map({ ImageRepresentationWithReference(representation: $0, reference: MediaResourceReference.media(media: .webPage(webPage: WebpageReference(webPage), media: image), resource: $0.resource)) })))), nil)
+                self.present(self.context.sharedContext.makeShareScreen(context: self.context, params: ShareControllerParams(subject: .image(image.representations.map({ ImageRepresentationWithReference(representation: $0, reference: MediaResourceReference.media(media: .webPage(webPage: WebpageReference(webPage), media: image), resource: $0.resource)) })))), nil)
             }
         })], catchTapsOutside: true)
         self.present(controller, ContextMenuControllerPresentationArguments(sourceNodeAndRect: { [weak self] in
@@ -1683,42 +1753,40 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
                                 
                                 let canOpenIn = availableOpenInOptions(context: self.context, item: .url(url: baseUrl)).count > 1
                                 let openText = canOpenIn ? self.presentationData.strings.Conversation_FileOpenIn : self.presentationData.strings.Conversation_LinkDialogOpen
-                                let actionSheet = ActionSheetController(instantPageTheme: self.theme)
-                                actionSheet.setItemGroups([ActionSheetItemGroup(items: [
-                                    ActionSheetTextItem(title: displayUrlRevealingLoginPart(baseUrl) ?? baseUrl),
-                                    ActionSheetButtonItem(title: openText, color: .accent, action: { [weak self, weak actionSheet] in
-                                        actionSheet?.dismissAnimated()
-                                        if let strongSelf = self {
-                                            if canOpenIn {
-                                                strongSelf.openUrlIn(url)
-                                            } else {
-                                                strongSelf.openUrl(url)
-                                            }
+                                let presentationData = self.presentationData
+                                var items: [ContextMenuItem] = []
+                                items.append(.action(ContextMenuActionItem(text: displayUrlRevealingLoginPart(baseUrl) ?? baseUrl, textLayout: .multiline, textFont: .small, icon: { _ in return nil }, action: nil as ((ContextMenuActionItem.Action) -> Void)?)))
+                                items.append(.separator)
+                                items.append(.action(ContextMenuActionItem(text: openText, icon: { theme in
+                                    return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Browser"), color: theme.contextMenu.primaryColor)
+                                }, action: { [weak self] _, f in
+                                    f(.default)
+                                    if let strongSelf = self {
+                                        if canOpenIn {
+                                            strongSelf.openUrlIn(url)
+                                        } else {
+                                            strongSelf.openUrl(url)
                                         }
-                                    }),
-                                    ActionSheetButtonItem(title: self.presentationData.strings.ShareMenu_CopyShareLink, color: .accent, action: { [weak actionSheet] in
-                                        actionSheet?.dismissAnimated()
-                                        UIPasteboard.general.string = baseUrl
-                                    }),
-                                    ActionSheetButtonItem(title: self.presentationData.strings.Conversation_AddToReadingList, color: .accent, action: { [weak actionSheet] in
-                                        actionSheet?.dismissAnimated()
-                                        if let link = URL(string: baseUrl) {
-                                            let _ = try? SSReadingList.default()?.addItem(with: link, title: nil, previewText: nil)
-                                        }
-                                    })
-                                ]), ActionSheetItemGroup(items: [
-                                    ActionSheetButtonItem(title: self.presentationData.strings.Common_Cancel, color: .accent, font: .bold, action: { [weak actionSheet] in
-                                        actionSheet?.dismissAnimated()
-                                    })
-                                ])])
-                                self.present(actionSheet, nil)
-                            } else if let (item, parentOffset) = self.textItemAtLocation(location) {
-                                let textFrame = item.frame
-                                var itemRects = item.lineRects()
-                                for i in 0 ..< itemRects.count {
-                                    itemRects[i] = itemRects[i].offsetBy(dx: parentOffset.x + textFrame.minX, dy: parentOffset.y + textFrame.minY).insetBy(dx: -2.0, dy: -2.0)
-                                }
-                                self.updateTextSelectionRects(itemRects, text: item.plainText())
+                                    }
+                                })))
+                                items.append(.action(ContextMenuActionItem(text: presentationData.strings.ShareMenu_CopyShareLink, icon: { theme in
+                                    return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Copy"), color: theme.contextMenu.primaryColor)
+                                }, action: { _, f in
+                                    f(.default)
+                                    UIPasteboard.general.string = baseUrl
+                                })))
+                                items.append(.action(ContextMenuActionItem(text: presentationData.strings.Conversation_AddToReadingList, icon: { theme in
+                                    return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/ReadingList"), color: theme.contextMenu.primaryColor)
+                                }, action: { _, f in
+                                    f(.default)
+                                    if let link = URL(string: baseUrl) {
+                                        let _ = try? SSReadingList.default()?.addItem(with: link, title: nil, previewText: nil)
+                                    }
+                                })))
+                                let contextController = makeContextController(presentationData: presentationData, source: .location(BrowserInstantPageLinkContextLocationContentSource(location: self.scrollNode.view.convert(location, to: nil))), items: .single(ContextController.Items(content: .list(items))), gesture: nil)
+                                self.presentInGlobalOverlay(contextController)
+                            } else if self.textItemAtLocation(location) != nil {
+                                self.beginTextSelection(at: location)
                             }
                         default:
                             break
@@ -1729,28 +1797,177 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
         }
     }
     
-    private func updateTextSelectionRects(_ rects: [CGRect], text: String?) {
-        if let text = text, !rects.isEmpty {
-            let textSelectionNode: LinkHighlightingNode
-            if let current = self.textSelectionNode {
-                textSelectionNode = current
-            } else {
-                textSelectionNode = LinkHighlightingNode(color: UIColor.lightGray.withAlphaComponent(0.4))
-                textSelectionNode.isUserInteractionEnabled = false
-                self.textSelectionNode = textSelectionNode
-                self.scrollNode.addSubnode(textSelectionNode)
+    /// Starts a selection at the word under `location` (scroll content coordinates). The selection spans the page's
+    /// whole text, so its handles extend it within a paragraph and across paragraphs, tables and expanded details. While
+    /// it is shown the selection node covers the page and takes its touches: a tap ends it, scrolling keeps it.
+    private func beginTextSelection(at location: CGPoint) {
+        self.endTextSelection(animated: false)
+        self.installTextSelection()?.beginSelection(at: location)
+    }
+    
+    private func selectableTextEntries() -> [InstantPageMultiTextAdapter.Entry] {
+        guard let currentLayout = self.currentLayout else {
+            return []
+        }
+        return instantPageSelectableTextEntries(
+            items: currentLayout.items,
+            effectiveFrame: { self.effectiveFrameForItem($0) },
+            scrollableContentOffset: { self.scrollableContentOffset(item: $0) },
+            detailsNode: { self.nodeForDetailsItem($0) },
+            isDetailsExpanded: { self.currentExpandedDetails?[$0.index] ?? $0.initiallyExpanded }
+        )
+    }
+    
+    /// The selection node over the current layout's text, with no range yet.
+    private func installTextSelection() -> TextSelectionNode? {
+        let entries = self.selectableTextEntries()
+        guard !entries.isEmpty else {
+            return nil
+        }
+        
+        let adapter = InstantPageMultiTextAdapter(entries: entries)
+        self.scrollNode.addSubnode(adapter)
+        self.textSelectionAdapter = adapter
+        
+        let theme = self.presentationData.theme
+        let textSelectionNode = TextSelectionNode(
+            theme: TextSelectionTheme(selection: theme.list.itemAccentColor.withMultipliedAlpha(0.2), knob: theme.list.itemAccentColor, isDark: theme.overallDarkAppearance),
+            strings: self.presentationData.strings,
+            textNodeOrView: .node(adapter),
+            updateIsActive: { [weak self] isActive in
+                // A long press that found no character under it selects nothing but still reports itself active.
+                if !isActive || self?.textSelectionNode?.getSelection() == nil {
+                    self?.endTextSelection(animated: true)
+                }
+            },
+            present: { [weak self] c, a in
+                self?.present(c, a)
+            },
+            rootView: { [weak self] in
+                return self?.wrapperNode.view
+            },
+            performAction: { [weak self] text, action in
+                self?.performTextSelectionAction(text: text.string, action: action)
             }
-            textSelectionNode.frame = CGRect(origin: CGPoint(), size: self.scrollNode.bounds.size)
-            textSelectionNode.updateRects(rects)
-            
-            var coveringRect = rects[0]
-            for i in 1 ..< rects.count {
-                coveringRect = coveringRect.union(rects[i])
+        )
+        textSelectionNode.enableShareForPartialSelection = true
+        textSelectionNode.highlightArea = { [weak self] in
+            return self?.textSelectionHighlightArea
+        }
+        self.textSelectionHighlightArea = self.currentTextSelectionHighlightArea()
+        // Above the tiles, which are opaque, and the item nodes; it must not take the touches of what it covers.
+        textSelectionNode.highlightAreaNode.isUserInteractionEnabled = false
+        self.scrollNode.addSubnode(textSelectionNode.highlightAreaNode)
+        self.scrollNode.addSubnode(textSelectionNode)
+        self.textSelectionNode = textSelectionNode
+        self.updateTextSelectionFrames()
+        return textSelectionNode
+    }
+    
+    private func updateTextSelectionFrames() {
+        guard let textSelectionNode = self.textSelectionNode, let adapter = self.textSelectionAdapter else {
+            return
+        }
+        let contentSize = self.scrollNode.view.contentSize
+        let contentFrame = CGRect(origin: CGPoint(), size: contentSize)
+        adapter.frame = contentFrame
+        // Down through the footer too, so that a tap below a short page also ends the selection.
+        textSelectionNode.frame = CGRect(origin: CGPoint(), size: CGSize(width: contentSize.width, height: contentSize.height + self.scrollNode.bounds.height))
+        textSelectionNode.highlightAreaNode.frame = contentFrame
+    }
+    
+    /// A details node loading or unloading, or a scrolled table unloading, moves the text it holds (a details block's
+    /// real height, a table's horizontal scroll): the selection is re-measured at the end of this `updateVisibleItems`.
+    private func textSelectionItemNodeUpdated() {
+        if self.textSelectionNode != nil {
+            self.textSelectionNeedsRelayout = true
+        }
+    }
+    
+    /// Moves the selection onto the current layout, keeping the node, its range, menu and any handle drag, when the
+    /// text is the same; ends it otherwise.
+    private func relayoutTextSelection() {
+        guard let textSelectionNode = self.textSelectionNode, let adapter = self.textSelectionAdapter else {
+            return
+        }
+        let previousText = adapter.currentText?.string
+        adapter.update(entries: self.selectableTextEntries())
+        guard let text = adapter.currentText?.string, !text.isEmpty, text == previousText else {
+            self.endTextSelection(animated: false)
+            return
+        }
+        self.updateTextSelectionFrames()
+        self.textSelectionHighlightArea = self.currentTextSelectionHighlightArea()
+        textSelectionNode.updateLayout()
+    }
+    
+    /// Two screens tall, centred on the visible one: the highlight is a bitmap spanning what it draws, so selecting a whole long
+    /// article would otherwise allocate one the size of the article.
+    private func currentTextSelectionHighlightArea() -> CGRect {
+        let bounds = self.scrollNode.view.bounds
+        return bounds.insetBy(dx: 0.0, dy: -bounds.height * 0.5)
+    }
+    
+    private func updateTextSelectionHighlightArea() {
+        guard let textSelectionNode = self.textSelectionNode else {
+            return
+        }
+        // Redrawn once the visible area nears the edge of the drawn one, not on every scroll step.
+        let bounds = self.scrollNode.view.bounds
+        if let area = self.textSelectionHighlightArea, area.contains(bounds.insetBy(dx: 0.0, dy: -bounds.height * 0.25)) {
+            return
+        }
+        self.textSelectionHighlightArea = self.currentTextSelectionHighlightArea()
+        textSelectionNode.updateHighlightArea()
+    }
+    
+    private func endTextSelection(animated: Bool) {
+        guard let textSelectionNode = self.textSelectionNode else {
+            return
+        }
+        self.textSelectionNode = nil
+        self.textSelectionHighlightArea = nil
+        let adapter = self.textSelectionAdapter
+        self.textSelectionAdapter = nil
+        
+        if animated {
+            // Called from the selection node's own gesture and menu callbacks: leave them before removing it, and let
+            // the highlight finish fading out.
+            DispatchQueue.main.async {
+                textSelectionNode.removeFromSupernode()
+                adapter?.removeFromSupernode()
             }
-            
-            let context = self.context
-            let presentationData = context.sharedContext.currentPresentationData.with { $0 }
-            let strings = self.presentationData.strings
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                textSelectionNode.highlightAreaNode.removeFromSupernode()
+            }
+        } else {
+            textSelectionNode.cancelSelection()
+            textSelectionNode.removeFromSupernode()
+            textSelectionNode.highlightAreaNode.removeFromSupernode()
+            adapter?.removeFromSupernode()
+        }
+    }
+    
+    private func performTextSelectionAction(text: String, action: TextSelectionAction) {
+        let context = self.context
+        let presentationData = self.presentationData
+        let strings = presentationData.strings
+        switch action {
+        case .copy:
+            UIPasteboard.general.string = text
+            self.present(UndoOverlayController(presentationData: presentationData, content: .copy(text: strings.Conversation_TextCopied), elevatedLayout: false, animateInAsReplacement: false, action: { _ in return false }), nil)
+        case .share:
+            if let (webPage, _) = self.webPage, case let .Loaded(content) = webPage.content {
+                self.present(context.sharedContext.makeShareScreen(context: context, params: ShareControllerParams(subject: .quote(text: text, url: content.url))), nil)
+            }
+        case .lookup:
+            let controller = UIReferenceLibraryViewController(term: text)
+            if let window = self.window {
+                controller.popoverPresentationController?.sourceView = window
+                controller.popoverPresentationController?.sourceRect = CGRect(origin: CGPoint(x: window.bounds.width / 2.0, y: window.bounds.size.height - 1.0), size: CGSize(width: 1.0, height: 1.0))
+                window.rootViewController?.present(controller, animated: true)
+            }
+        case .translate:
             let _ = (context.sharedContext.accountManager.sharedData(keys: [ApplicationSpecificSharedDataKeys.translationSettings])
             |> take(1)
             |> deliverOnMainQueue).start(next: { [weak self] sharedData in
@@ -1760,60 +1977,26 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
                 } else {
                     translationSettings = TranslationSettings.defaultSettings
                 }
-                
-                var actions: [ContextMenuAction] = [ContextMenuAction(content: .text(title: strings.Conversation_ContextMenuCopy, accessibilityLabel: strings.Conversation_ContextMenuCopy), action: { [weak self] in
-                    UIPasteboard.general.string = text
-                    
-                    if let strongSelf = self {
-                        strongSelf.present(UndoOverlayController(presentationData: presentationData, content: .copy(text: strings.Conversation_TextCopied), elevatedLayout: false, animateInAsReplacement: false, action: { _ in return false }), nil)
+                let (_, language) = canTranslateText(context: context, text: text, showTranslate: translationSettings.showTranslate, showTranslateIfTopical: false, ignoredLanguages: translationSettings.ignoredLanguages)
+                Task { @MainActor [weak self] in
+                    guard let self else {
+                        return
                     }
-                }), ContextMenuAction(content: .text(title: strings.Conversation_ContextMenuShare, accessibilityLabel: strings.Conversation_ContextMenuShare), action: { [weak self] in
-                    if let strongSelf = self, let (webPage, _) = strongSelf.webPage, case let .Loaded(content) = webPage.content {
-                        strongSelf.present(strongSelf.context.sharedContext.makeShareController(context: strongSelf.context, params: ShareControllerParams(subject: .quote(text: text, url: content.url))), nil)
-                    }
-                })]
-                
-                let (canTranslate, language) = canTranslateText(context: context, text: text, showTranslate: translationSettings.showTranslate, showTranslateIfTopical: false, ignoredLanguages: translationSettings.ignoredLanguages)
-                if canTranslate {
-                    actions.append(ContextMenuAction(content: .text(title: strings.Conversation_ContextMenuTranslate, accessibilityLabel: strings.Conversation_ContextMenuTranslate), action: { [weak self] in
-                        Task { @MainActor [weak self] in
-                            guard let self else {
-                                return
-                            }
-                            let controller = await TextProcessingScreen(
-                                context: context,
-                                mode: .translate(fromLanguage: language, applyResult: nil),
-                                inputText: .plain(text: text, entities: []),
-                                copyResult: { [weak self] text in
-                                    storeComposedRichMessageInPasteboard(text)
-                                    self?.present(UndoOverlayController(presentationData: presentationData, content: .copy(text: strings.Conversation_TextCopied), elevatedLayout: true, animateInAsReplacement: false, action: { _ in return false }), nil)
-                                },
-                                translateChat: nil
-                            )
-                            self.present(controller, nil)
-                        }
-                    }))
+                    let controller = await TextProcessingScreen(
+                        context: context,
+                        mode: .translate(fromLanguage: language, applyResult: nil),
+                        inputText: .plain(text: text, entities: []),
+                        copyResult: { [weak self] text in
+                            storeComposedRichMessageInPasteboard(text)
+                            self?.present(UndoOverlayController(presentationData: presentationData, content: .copy(text: strings.Conversation_TextCopied), elevatedLayout: true, animateInAsReplacement: false, action: { _ in return false }), nil)
+                        },
+                        translateChat: nil
+                    )
+                    self.present(controller, nil)
                 }
-                
-                let controller = makeContextMenuController(actions: actions)
-                controller.dismissed = { [weak self] in
-                    self?.updateTextSelectionRects([], text: nil)
-                }
-                self?.present(controller, ContextMenuControllerPresentationArguments(sourceNodeAndRect: { [weak self] in
-                    if let strongSelf = self {
-                        return (strongSelf.scrollNode, coveringRect.insetBy(dx: -3.0, dy: -3.0), strongSelf.wrapperNode, strongSelf.wrapperNode.bounds)
-                    } else {
-                        return nil
-                    }
-                }))
             })
-            
-            textSelectionNode.layer.animateAlpha(from: 0.0, to: 1.0, duration: 0.18)
-        } else if let textSelectionNode = self.textSelectionNode {
-            self.textSelectionNode = nil
-            textSelectionNode.layer.animateAlpha(from: 1.0, to: 0.0, duration: 0.18, removeOnCompletion: false, completion: { [weak textSelectionNode] _ in
-                textSelectionNode?.removeFromSupernode()
-            })
+        case .speak, .quote:
+            break
         }
     }
     
@@ -1946,7 +2129,7 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
         }
     }
     
-    private func updateDetailsExpanded(_ index: Int, _ expanded: Bool, animated: Bool = true) {
+    func updateDetailsExpanded(_ index: Int, _ expanded: Bool, animated: Bool = true) {
         if var currentExpandedDetails = self.currentExpandedDetails {
             currentExpandedDetails[index] = expanded
             self.currentExpandedDetails = currentExpandedDetails
@@ -1962,5 +2145,17 @@ final class BrowserInstantPageContent: UIView, BrowserContent, UIScrollViewDeleg
     
     func makeContentSnapshotView() -> UIView? {
         return nil
+    }
+}
+
+private final class BrowserInstantPageLinkContextLocationContentSource: ContextLocationContentSource {
+    private let location: CGPoint
+    
+    init(location: CGPoint) {
+        self.location = location
+    }
+    
+    func transitionInfo() -> ContextControllerLocationViewInfo? {
+        return ContextControllerLocationViewInfo(location: self.location, contentAreaInScreenSpace: mainWindowScreenBounds)
     }
 }

@@ -139,6 +139,12 @@ extension PeerInfoScreenNode {
                 } else {
                     updatedFilter.insert(value)
                 }
+                // Only unique gifts can be on sale: On Sale needs Unique, and dropping Unique drops On Sale.
+                if value == .onTonSale && updatedFilter.contains(.onTonSale) {
+                    updatedFilter.insert(.unique)
+                } else if value == .unique && !updatedFilter.contains(.unique) {
+                    updatedFilter.remove(.onTonSale)
+                }
                 if !updatedFilter.contains(.unlimited) && !updatedFilter.contains(.limitedUpgradable) && !updatedFilter.contains(.limitedNonUpgradable) && !updatedFilter.contains(.unique) {
                     updatedFilter.insert(.unlimited)
                 }
@@ -158,6 +164,10 @@ extension PeerInfoScreenNode {
                 updatedFilter.remove(.limitedUpgradable)
                 updatedFilter.remove(.limitedNonUpgradable)
                 updatedFilter.remove(.unique)
+                updatedFilter.remove(.onTonSale)
+                if value == .onTonSale {
+                    updatedFilter.insert(.unique)
+                }
                 updatedFilter.insert(value)
                 giftsContext?.updateFilter(updatedFilter)
             }
@@ -198,6 +208,13 @@ extension PeerInfoScreenNode {
             }, longPressAction: { _, f in
                 switchToFilter(.unique)
             })))
+            items.append(.action(ContextMenuActionItem(text: strings.PeerInfo_Gifts_OnSale, icon: { theme in
+                return filter.contains(.onTonSale) ? generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Check"), color: theme.contextMenu.primaryColor) : UIImage()
+            }, action: { _, f in
+                toggleFilter(.onTonSale)
+            }, longPressAction: { _, f in
+                switchToFilter(.onTonSale)
+            })))
             
             if hasVisibility {
                 items.append(.separator)
@@ -222,40 +239,16 @@ extension PeerInfoScreenNode {
         }
         
         var sourceView: UIView = source.view
-        if sourceView.isDescendant(of: self.headerNode.navigationButtonContainer.rightButtonsBackground) {
-            sourceView = self.headerNode.navigationButtonContainer.rightButtonsBackground
-        } else if sourceView.isDescendant(of: self.headerNode.navigationButtonContainer.leftButtonsBackground) {
-            sourceView = self.headerNode.navigationButtonContainer.leftButtonsBackground
+        if let containerView = self.controller?.navigationBar?.navigationButtonContextContainer(sourceView: sourceView) {
+            sourceView = containerView
         }
         
         let contextController = makeContextController(presentationData: self.presentationData, source: .reference(PeerInfoContextReferenceContentSource(controller: controller, sourceView: sourceView)), items: items, gesture: gesture)
-        contextController.passthroughTouchEvent = { [weak self] sourceView, point in
-            guard let strongSelf = self else {
+        // A touch outside the menu only dismisses it, on the bar too: the sort button does not open the menu again.
+        contextController.passthroughTouchEvent = { [weak self] _, _ in
+            guard self != nil else {
                 return .ignore
             }
-            
-            let localPoint = strongSelf.view.convert(sourceView.convert(point, to: nil), from: nil)
-            guard let localResult = strongSelf.hitTest(localPoint, with: nil) else {
-                return .dismiss(consume: true, result: nil)
-            }
-            
-            var testView: UIView? = localResult
-            while true {
-                if let testViewValue = testView {
-                    if let node = testViewValue.asyncdisplaykit_node as? PeerInfoHeaderNavigationButton {
-                        node.isUserInteractionEnabled = false
-                        DispatchQueue.main.async {
-                            node.isUserInteractionEnabled = true
-                        }
-                        return .dismiss(consume: false, result: nil)
-                    } else {
-                        testView = testViewValue.superview
-                    }
-                } else {
-                    break
-                }
-            }
-            
             return .dismiss(consume: true, result: nil)
         }
         self.mediaGalleryContextMenu = contextController

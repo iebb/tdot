@@ -114,6 +114,7 @@ public enum ParsedInternalPeerUrlParameter {
     case referrer(String)
     case storyFolder(Int64)
     case giftCollection(Int64)
+    case noPaidMessagesToken(String)
 }
 
 public enum ParsedInternalUrl {
@@ -144,9 +145,9 @@ public enum ParsedInternalUrl {
     case share(url: String?, text: String?, to: String?)
     case wallpaper(WallpaperUrlParameter)
     case theme(String)
-    case phone(String, String?, String?, String?)
+    case phone(String, String?, String?, String?, String?)
     case startAttach(String, String?, String?)
-    case contactToken(String)
+    case contactToken(String, String?)
     case chatFolder(slug: String)
     case premiumOffer(reference: String)
     case premiumGiftCode(slug: String)
@@ -156,6 +157,7 @@ public enum ParsedInternalUrl {
     case oauth(url: String)
     case createBot(parentBot: String, username: String?, title: String?)
     case textStyle(slug: String)
+    case botInvite(username: String)
     case sendGrams(queryItems: [URLQueryItem])
     case settings(path: String) // MARK: NAGRAM — local Nagram settings deep link
     case externalUrl(url: String)
@@ -189,6 +191,11 @@ private func nagramSettingsPath(pathComponents: [String], queryItems: [URLQueryI
 }
 
 public func parseInternalUrl(sharedContext: SharedAccountContext, context: AccountContext?, query: String) -> ParsedInternalUrl? {
+    return parseInternalUrl(context: context, query: query)
+}
+
+// The parse itself needs no shared context; this overload lets tests run it without one.
+func parseInternalUrl(context: AccountContext?, query: String) -> ParsedInternalUrl? {
     var query = query
     if query.hasPrefix("s/") {
         query = String(query[query.index(query.startIndex, offsetBy: 2)...])
@@ -238,6 +245,7 @@ public func parseInternalUrl(sharedContext: SharedAccountContext, context: Accou
                     var attach: String?
                     var startAttach: String?
                     var text: String?
+                    var noPaidMessagesToken: String?
                     if let queryItems = components.queryItems {
                         for queryItem in queryItems {
                             if let value = queryItem.value {
@@ -247,12 +255,14 @@ public func parseInternalUrl(sharedContext: SharedAccountContext, context: Accou
                                     startAttach = value
                                 } else if queryItem.name == "text" {
                                     text = value
+                                } else if queryItem.name == "free" {
+                                    noPaidMessagesToken = value
                                 }
                             }
                         }
                     }
                     
-                    return .phone(component.replacingOccurrences(of: "+", with: ""), attach, startAttach, text)
+                    return .phone(component.replacingOccurrences(of: "+", with: ""), attach, startAttach, text, noPaidMessagesToken)
                 } else {
                     return .join(String(component.dropFirst()))
                 }
@@ -373,6 +383,9 @@ public func parseInternalUrl(sharedContext: SharedAccountContext, context: Accou
                             return .oauth(url: "https://t.me/\(query)")
                         }
                     } else {
+                        if let value = queryItems.first(where: { $0.name == "free" })?.value, !value.isEmpty {
+                            return .peer(.name(peerName), .noPaidMessagesToken(value))
+                        }
                         for queryItem in queryItems {
                             if let value = queryItem.value {
                                 if queryItem.name == "text" {
@@ -523,7 +536,7 @@ public func parseInternalUrl(sharedContext: SharedAccountContext, context: Accou
                             }
                         }
                     }
-                } else if pathComponents[0].hasPrefix(phonebookUsernamePathPrefix), let idValue = Int64(String(pathComponents[0][pathComponents[0].index(pathComponents[0].startIndex, offsetBy: phonebookUsernamePathPrefix.count)...])) {
+                } else if pathComponents[0].hasPrefix(phonebookUsernamePathPrefix), let idValue = Int64(String(pathComponents[0][pathComponents[0].index(pathComponents[0].startIndex, offsetBy: phonebookUsernamePathPrefix.count)...])), idValue > 0 {
                     return .peerId(EnginePeer.Id(namespace: Namespaces.Peer.CloudUser, id: EnginePeer.Id.Id._internalFromInt64Value(idValue)))
                 } else if pathComponents[0].hasPrefix("$") || pathComponents[0].hasPrefix("%24") {
                     var component = pathComponents[0].replacingOccurrences(of: "%24", with: "$")
@@ -555,7 +568,8 @@ public func parseInternalUrl(sharedContext: SharedAccountContext, context: Accou
                         return .confirmationCode(code)
                     }
                 } else if peerName == "contact" {
-                    return .contactToken(pathComponents[1])
+                    let noPaidMessagesToken = components.queryItems?.first(where: { $0.name == "free" })?.value
+                    return .contactToken(pathComponents[1], noPaidMessagesToken.flatMap { $0.isEmpty ? nil : $0 })
                 } else if pathComponents[0] == "share" && pathComponents[1] == "url" {
                     if let queryItems = components.queryItems {
                         var url: String?
@@ -586,7 +600,7 @@ public func parseInternalUrl(sharedContext: SharedAccountContext, context: Accou
                             for queryItem in queryItems {
                                 if let value = queryItem.value {
                                     if queryItem.name == "rotation" {
-                                        rotation = Int32(value)
+                                        rotation = wallpaperUrlRotation(value)
                                     }
                                 }
                             }
@@ -660,9 +674,9 @@ public func parseInternalUrl(sharedContext: SharedAccountContext, context: Accou
                                             }
                                         }
                                     } else if queryItem.name == "intensity" {
-                                        intensity = Int32(value)
+                                        intensity = wallpaperUrlIntensity(value)
                                     } else if queryItem.name == "rotation" {
-                                        rotation = Int32(value)
+                                        rotation = wallpaperUrlRotation(value)
                                     }
                                 }
                             }
@@ -697,6 +711,8 @@ public func parseInternalUrl(sharedContext: SharedAccountContext, context: Accou
                         }
                     }
                     return .createBot(parentBot: parentBot, username: username, title: title)
+                } else if pathComponents.count == 2 && pathComponents[0] == "botinvite" {
+                    return .botInvite(username: pathComponents[1])
                 } else if pathComponents.count >= 2 && pathComponents[0] == "addstyle" {
                     return .textStyle(slug: pathComponents[1])
                 } else if pathComponents[0] == "m" {
@@ -713,8 +729,7 @@ public func parseInternalUrl(sharedContext: SharedAccountContext, context: Accou
                                             threadId = intValue
                                         }
                                     } else if queryItem.name == "t" {
-                                        let timestampValue = hTmeParseDuration(value)
-                                        if timestampValue != 0 {
+                                        if let timestampValue = hTmeParseDuration(value), timestampValue != 0 {
                                             subject = .timecode(Double(timestampValue))
                                         }
                                     } else if queryItem.name == "task" {
@@ -752,8 +767,7 @@ public func parseInternalUrl(sharedContext: SharedAccountContext, context: Accou
                             for queryItem in queryItems {
                                 if let value = queryItem.value {
                                     if queryItem.name == "t" {
-                                        let timestampValue = hTmeParseDuration(value)
-                                        if timestampValue != 0 {
+                                        if let timestampValue = hTmeParseDuration(value), timestampValue != 0 {
                                             subject = .timecode(Double(timestampValue))
                                         }
                                     } else if queryItem.name == "task" {
@@ -823,8 +837,7 @@ public func parseInternalUrl(sharedContext: SharedAccountContext, context: Accou
                                         commentId = intValue
                                     }
                                 } else if queryItem.name == "t" {
-                                    let timestampValue = hTmeParseDuration(value)
-                                    if timestampValue != 0 {
+                                    if let timestampValue = hTmeParseDuration(value), timestampValue != 0 {
                                         timecode = Double(timestampValue)
                                     }
                                 }
@@ -874,6 +887,13 @@ public func parseInternalUrl(sharedContext: SharedAccountContext, context: Accou
         }
     }
     return nil
+}
+
+private func resolveNoPaidMessagesToken(context: AccountContext, peer: EnginePeer, token: String) -> Signal<ResolveInternalUrlResult, NoError> {
+    guard case let .user(user) = peer, user.botInfo == nil, peer.id != context.account.peerId else {
+        return .single(.result(.peer(peer._asPeer(), .chat(textInputState: nil, subject: nil, peekData: nil))))
+    }
+    return .single(.result(.noPaidMessagesToken(peer: peer._asPeer(), token: token)))
 }
 
 private enum ResolveInternalUrlResult {
@@ -964,9 +984,12 @@ private func resolveInternalUrl(context: AccountContext, url: ParsedInternalUrl)
                 }
                 return .single(.result(.sendGrams(transfer: WalletSendRequest(recipient: .address(recipient), amountNanograms: link.amountNanograms))))
             }
-        case let .phone(phone, attach, startAttach, text):
+        case let .phone(phone, attach, startAttach, text, noPaidMessagesToken):
             return context.engine.peers.resolvePeerByPhone(phone: phone)
             |> mapToSignal { peer -> Signal<ResolveInternalUrlResult, NoError> in
+                if let noPaidMessagesToken, let peer {
+                    return resolveNoPaidMessagesToken(context: context, peer: peer, token: noPaidMessagesToken)
+                }
                 if let peer = peer?._asPeer() {
                     var textInputState: ChatTextInputState?
                     if let text, !text.isEmpty {
@@ -1039,6 +1062,8 @@ private func resolveInternalUrl(context: AccountContext, url: ParsedInternalUrl)
                 if let peer = peer {
                     if let parameter = parameter {
                         switch parameter {
+                            case let .noPaidMessagesToken(token):
+                                return resolveNoPaidMessagesToken(context: context, peer: peer, token: token)
                             case .profile:
                                 return .single(.result(.peer(peer._asPeer(), .info(nil))))
                             case .direct:
@@ -1169,7 +1194,7 @@ private func resolveInternalUrl(context: AccountContext, url: ParsedInternalUrl)
                                         }
                                     }
                                 } else {
-                                    return .single(.progress) |> then(context.engine.messages.fetchChannelReplyThreadMessage(messageId: replyThreadMessageId, atMessageId: nil)
+                                    return .single(.progress) |> then(context.engine.messages.fetchChannelReplyThreadMessage(messageId: replyThreadMessageId, atMessageId: replyId)
                                     |> map(Optional.init)
                                     |> `catch` { _ -> Signal<ChatReplyThreadMessage?, NoError> in
                                         return .single(nil)
@@ -1240,9 +1265,12 @@ private func resolveInternalUrl(context: AccountContext, url: ParsedInternalUrl)
                     return .single(.result(.inaccessiblePeer))
                 }
             }
-        case let .contactToken(token):
+        case let .contactToken(token, noPaidMessagesToken):
         return .single(.progress) |> then(context.engine.peers.importContactToken(token: token)
             |> mapToSignal { peer -> Signal<ResolveInternalUrlResult, NoError> in
+                if let noPaidMessagesToken, let peer {
+                    return resolveNoPaidMessagesToken(context: context, peer: peer, token: noPaidMessagesToken)
+                }
                 if let peer = peer {
                     return .single(.result(.peer(peer._asPeer(), .info(nil))))
                 } else {
@@ -1320,7 +1348,7 @@ private func resolveInternalUrl(context: AccountContext, url: ParsedInternalUrl)
                             }
                         } else if let threadId = threadId {
                             let replyThreadMessageId = EngineMessage.Id(peerId: foundPeer.id, namespace: Namespaces.Message.Cloud, id: threadId)
-                            return .single(.progress) |> then(context.engine.messages.fetchChannelReplyThreadMessage(messageId: replyThreadMessageId, atMessageId: nil)
+                            return .single(.progress) |> then(context.engine.messages.fetchChannelReplyThreadMessage(messageId: replyThreadMessageId, atMessageId: messageId.id)
                             |> map(Optional.init)
                             |> `catch` { _ -> Signal<ChatReplyThreadMessage?, NoError> in
                                 return .single(nil)
@@ -1505,6 +1533,20 @@ private func resolveInternalUrl(context: AccountContext, url: ParsedInternalUrl)
                     }
                 }
             }
+        case let .botInvite(username):
+            return context.engine.peers.resolvePeerByName(name: username, referrer: nil)
+            |> mapToSignal { result -> Signal<ResolveInternalUrlResult, NoError> in
+                switch result {
+                case .progress:
+                    return .single(.progress)
+                case let .result(peer):
+                    if let peer {
+                        return .single(.result(.botInvite(peerId: peer.id)))
+                    } else {
+                        return .single(.result(.inaccessiblePeer))
+                    }
+                }
+            }
         case let .textStyle(slug):
             let signal: Signal<ResolveInternalUrlResult, NoError> = context.engine.messages.requestAIMessageStyle(slug: slug)
             |> map { result -> ResolveInternalUrlResult in
@@ -1632,12 +1674,17 @@ public func parseAdUrl(sharedContext: SharedAccountContext, context: AccountCont
 }
 
 public func parseFullInternalUrl(sharedContext: SharedAccountContext, context: AccountContext, url: String) -> ParsedInternalUrl? {
+    return parseFullInternalUrl(context: context, url: url)
+}
+
+// Like parseInternalUrl(context:query:), callable from tests without a shared context.
+func parseFullInternalUrl(context: AccountContext?, url: String) -> ParsedInternalUrl? {
     let schemes = ["http://", "https://", ""]
     for basePath in baseTelegramMePaths {
         for scheme in schemes {
             let basePrefix = scheme + basePath + "/"
             if url.lowercased().hasPrefix(basePrefix) {
-                if let internalUrl = parseInternalUrl(sharedContext: sharedContext, context: context, query: String(url[basePrefix.endIndex...])) {
+                if let internalUrl = parseInternalUrl(context: context, query: String(url[basePrefix.endIndex...])) {
                     return internalUrl
                 }
             }
@@ -1806,40 +1853,56 @@ public func cleanDomain(url: String) -> (domain: String, fullUrl: String) {
     }
 }
 
-private func hTmeParseDuration(_ durationStr: String) -> Int {
-    // Optional hours, optional minutes, optional seconds
-    let pattern = "^(?:(\\d+)h)?(?:(\\d+)m)?(?:(\\d+)s)?$"
-    
-    // Attempt to create the regex
-    guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
-        // If regex creation fails, fallback to integer parsing
-        return Int(durationStr) ?? 0
+// A t.me/bg link's pattern intensity (-100...100) and gradient rotation (0..<360), nil when out of range: a link
+// preview takes abs(intensity) while it lays out, and the wallpaper gallery adds to the rotation.
+private func wallpaperUrlIntensity(_ value: String) -> Int32? {
+    guard let intensity = Int32(value), (-100 ... 100).contains(intensity) else {
+        return nil
     }
+    return intensity
+}
+
+private func wallpaperUrlRotation(_ value: String) -> Int32? {
+    guard let rotation = Int32(value), (0 ..< 360).contains(rotation) else {
+        return nil
+    }
+    return rotation
+}
+
+// Optional hours, optional minutes, optional seconds
+private let hTmeDurationRegex = try? NSRegularExpression(pattern: "^(?:(\\d+)h)?(?:(\\d+)m)?(?:(\\d+)s)?$", options: [])
+
+// Seconds in the `t` parameter of a t.me message link, or nil when it is malformed or outside 0...Int32.max.
+// It comes from untrusted links and is parsed while a chat lays out its inline URL buttons, so it must never trap.
+func hTmeParseDuration(_ durationStr: String) -> Int? {
+    let maxDuration = Int(Int32.max)
     
     // Search for a match
     let range = NSRange(durationStr.startIndex..., in: durationStr)
-    if let match = regex.firstMatch(in: durationStr, options: [], range: range) {
-        // Extract capture groups for hours, minutes, and seconds
-        let hoursRange = match.range(at: 1)
-        let minutesRange = match.range(at: 2)
-        let secondsRange = match.range(at: 3)
-        
-        // Helper to safely extract integer from a matched range
-        func intValue(_ nsRange: NSRange) -> Int {
-            guard nsRange.location != NSNotFound,
-                  let substringRange = Range(nsRange, in: durationStr) else {
-                return 0
+    if let regex = hTmeDurationRegex, let match = regex.firstMatch(in: durationStr, options: [], range: range) {
+        var result = 0
+        // Capture groups for hours, minutes and seconds
+        for (group, multiplier) in [(1, 3600), (2, 60), (3, 1)] {
+            let nsRange = match.range(at: group)
+            guard nsRange.location != NSNotFound, let substringRange = Range(nsRange, in: durationStr) else {
+                continue
             }
-            return Int(durationStr[substringRange]) ?? 0
+            guard let value = Int(durationStr[substringRange]) else {
+                return nil
+            }
+            let (product, productOverflow) = value.multipliedReportingOverflow(by: multiplier)
+            let (sum, sumOverflow) = result.addingReportingOverflow(product)
+            if productOverflow || sumOverflow || sum > maxDuration {
+                return nil
+            }
+            result = sum
         }
-        
-        let hours = intValue(hoursRange)
-        let minutes = intValue(minutesRange)
-        let seconds = intValue(secondsRange)
-        
-        return hours * 3600 + minutes * 60 + seconds
+        return result
     }
     
     // If the string didn't match the pattern, parse it as a positive integer
-    return Int(durationStr) ?? 0
+    guard let value = Int(durationStr), value >= 0, value <= maxDuration else {
+        return nil
+    }
+    return value
 }

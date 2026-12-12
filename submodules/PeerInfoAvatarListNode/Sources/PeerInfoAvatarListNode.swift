@@ -9,6 +9,7 @@ import TelegramPresentationData
 import PhotoResources
 import PeerAvatarGalleryUI
 import TelegramStringFormatting
+import NagramSettings // MARK: NAGRAM
 import TelegramUniversalVideoContent
 import GalleryUI
 import UniversalMediaPlayer
@@ -323,9 +324,16 @@ public final class PeerInfoAvatarListItemNode: ASDisplayNode {
             if value {
                 self.setupVideoPlayback()
             } else {
-                self.videoNode?.removeFromSupernode()
-                self.videoNode = nil
-                self.videoContent = nil
+                // A move to another superview (the chat ↔ profile expansion lends the photo, then returns it) leaves the
+                // hierarchy and re-enters it in one turn: the video goes only if the photo stays out.
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.hierarchyTrackingLayer.isInHierarchy else {
+                        return
+                    }
+                    self.videoNode?.removeFromSupernode()
+                    self.videoNode = nil
+                    self.videoContent = nil
+                }
             }
         }
         self.layer.addSublayer(self.hierarchyTrackingLayer)
@@ -536,7 +544,7 @@ public final class PeerInfoAvatarListItemNode: ASDisplayNode {
             }
         } else if let video = videoRepresentations.last, let peerReference = PeerReference(self.peer) {
             let videoFileReference = FileMediaReference.avatarList(peer: peerReference, media: TelegramMediaFile(fileId: EngineMedia.Id(namespace: Namespaces.Media.LocalFile, id: 0), partialReference: nil, resource: video.representation.resource, previewRepresentations: representations.map { $0.representation }, videoThumbnails: [], immediateThumbnailData: immediateThumbnailData, mimeType: "video/mp4", size: nil, attributes: [.Animated, .Video(duration: 0, size: video.representation.dimensions, flags: [], preloadSize: nil, coverTime: nil, videoCodec: nil)], alternativeRepresentations: []))
-            let videoContent = NativeVideoContent(id: .profileVideo(id, nil), userLocation: .other, fileReference: videoFileReference, streamVideo: isMediaStreamable(resource: video.representation.resource) ? .conservative : .none, loopVideo: true, enableSound: false, fetchAutomatically: true, onlyFullSizeThumbnail: fullSizeOnly, useLargeThumbnail: true, autoFetchFullSizeThumbnail: true, startTimestamp: video.representation.startTimestamp, continuePlayingWithoutSoundOnLostAudioSession: false, placeholderColor: .clear, storeAfterDownload: nil)
+            let videoContent = NativeVideoContent(id: .profileVideo(id, nil), userLocation: .other, fileReference: videoFileReference, streamVideo: isMediaStreamable(resource: video.representation.resource) ? .conservative : .none, loopVideo: true, enableSound: false, fetchAutomatically: true, onlyFullSizeThumbnail: fullSizeOnly, useLargeThumbnail: true, autoFetchFullSizeThumbnail: true, startTimestamp: video.representation.startTimestamp, continuePlayingWithoutSoundOnLostAudioSession: false, placeholderColor: .clear, captureProtected: self.peer.isCopyProtectionEnabled && !NagramSettings.shared.forceCopyEnabled, /* MARK: NAGRAM */ storeAfterDownload: nil)
             
             if videoContent.id != self.videoContent?.id {
                 self.videoContent = videoContent
@@ -846,6 +854,9 @@ public final class AvatarListContentNode: ASDisplayNode {
 }
 
 public final class PeerInfoAvatarListContainerNode: ASDisplayNode {
+    /// iPhone Duo: keeps the page strip out of the side strip (0 elsewhere, which is today's layout).
+    public var stripSideInsets: UIEdgeInsets = .zero
+    
     private let context: AccountContext
     private let isSettings: Bool
     public var peer: EnginePeer?
@@ -875,6 +886,7 @@ public final class PeerInfoAvatarListContainerNode: ASDisplayNode {
     public let setByYouNode: ImmediateTextNode
     private let setByYouImageNode: ImageNode
     private var setByYouTapRecognizer: UITapGestureRecognizer?
+    public var setByYouBottomInset: CGFloat = 0.0
     
     public private(set) var galleryEntries: [AvatarGalleryEntry] = []
     private var items: [PeerInfoAvatarListItem] = []
@@ -884,7 +896,7 @@ public final class PeerInfoAvatarListContainerNode: ASDisplayNode {
     private var loadingStripNode: PeerInfoAvatarListLoadingStripNode
     private let activeStripImage: UIImage
     private var appliedStripNodeCurrentIndex: Int?
-    var currentIndex: Int = 0
+    public internal(set) var currentIndex: Int = 0
     private var transitionFraction: CGFloat = 0.0
     
     private var validLayout: CGSize?
@@ -1606,15 +1618,17 @@ public final class PeerInfoAvatarListContainerNode: ASDisplayNode {
         if hadOneStripNode && self.stripNodes.count > 1 {
             self.stripContainerNode.layer.animateAlpha(from: 0.0, to: 1.0, duration: 0.25)
         }
-        let stripInset: CGFloat = 8.0
+        let stripLeftInset: CGFloat = 8.0 + self.stripSideInsets.left
+        let stripRightInset: CGFloat = 8.0 + self.stripSideInsets.right
         let stripSpacing: CGFloat = 4.0
-        let stripWidth: CGFloat = max(5.0, floorToScreenPixels((size.width - stripInset * 2.0 - stripSpacing * CGFloat(self.stripNodes.count - 1)) / CGFloat(self.stripNodes.count)))
-        let currentStripMinX = stripInset + CGFloat(self.currentIndex) * (stripWidth + stripSpacing)
+        let stripAreaWidth: CGFloat = size.width - stripLeftInset - stripRightInset
+        let stripWidth: CGFloat = max(5.0, floorToScreenPixels((stripAreaWidth - stripSpacing * CGFloat(self.stripNodes.count - 1)) / CGFloat(self.stripNodes.count)))
+        let currentStripMinX = stripLeftInset + CGFloat(self.currentIndex) * (stripWidth + stripSpacing)
         let currentStripMidX = floorToScreenPixels(currentStripMinX + stripWidth / 2.0)
-        let lastStripMaxX = stripInset + CGFloat(self.stripNodes.count - 1) * (stripWidth + stripSpacing) + stripWidth
-        let stripOffset: CGFloat = min(0.0, max(size.width - stripInset - lastStripMaxX, size.width / 2.0 - currentStripMidX))
+        let lastStripMaxX = stripLeftInset + CGFloat(self.stripNodes.count - 1) * (stripWidth + stripSpacing) + stripWidth
+        let stripOffset: CGFloat = min(0.0, max(size.width - stripRightInset - lastStripMaxX, stripLeftInset + stripAreaWidth / 2.0 - currentStripMidX))
         for i in 0 ..< self.stripNodes.count {
-            let stripX: CGFloat = stripInset + CGFloat(i) * (stripWidth + stripSpacing)
+            let stripX: CGFloat = stripLeftInset + CGFloat(i) * (stripWidth + stripSpacing)
             if i == 0 && self.stripNodes.count == 1 {
                 self.stripNodes[i].isHidden = true
             } else {
@@ -1718,7 +1732,7 @@ public final class PeerInfoAvatarListContainerNode: ASDisplayNode {
                 transition.updateAlpha(node: self.setByYouNode, alpha: 0.7)
                 self.setByYouNode.attributedText = NSAttributedString(string: photoTitle, font: Font.regular(12.0), textColor: UIColor.white)
                 let setByYouSize = self.setByYouNode.updateLayout(size)
-                self.setByYouNode.frame = CGRect(origin: CGPoint(x: size.width - setByYouSize.width - 14.0, y: size.height - setByYouSize.height - 40.0), size: setByYouSize)
+                self.setByYouNode.frame = CGRect(origin: CGPoint(x: size.width - setByYouSize.width - 14.0, y: size.height - self.setByYouBottomInset - setByYouSize.height - 40.0), size: setByYouSize)
                 self.setByYouNode.isUserInteractionEnabled = hasLink
             } else {
                 transition.updateAlpha(node: self.setByYouNode, alpha: 0.0)

@@ -13,6 +13,8 @@ import EmojiTextAttachmentView
 import LokiRng
 import TextFormat
 import HierarchyTrackingLayer
+import PeerInfoPaneNode
+import TelegramStringFormatting
 
 public final class PeerInfoGiftsCoverComponent: Component {
     public let context: AccountContext
@@ -27,6 +29,10 @@ public final class PeerInfoGiftsCoverComponent: Component {
     public let topLeftButtonsSize: CGSize
     public let topRightButtonsSize: CGSize
     public let titleWidth: CGFloat
+    /// The title's center on a layout with a side strip (iPhone Duo); nil centers on the full width.
+    public let titleCenterX: CGFloat?
+    /// Keeps the icons off the navigation buttons and out of a side strip (iPhone Duo).
+    public let sideInsets: PeerInfoSideInsets
     public let bottomHeight: CGFloat
     public let action: (ProfileGiftsContext.State.StarGift) -> Void
     
@@ -43,6 +49,8 @@ public final class PeerInfoGiftsCoverComponent: Component {
         topLeftButtonsSize: CGSize,
         topRightButtonsSize: CGSize,
         titleWidth: CGFloat,
+        titleCenterX: CGFloat?,
+        sideInsets: PeerInfoSideInsets,
         bottomHeight: CGFloat,
         action: @escaping (ProfileGiftsContext.State.StarGift) -> Void
     ) {
@@ -58,6 +66,8 @@ public final class PeerInfoGiftsCoverComponent: Component {
         self.topLeftButtonsSize = topLeftButtonsSize
         self.topRightButtonsSize = topRightButtonsSize
         self.titleWidth = titleWidth
+        self.titleCenterX = titleCenterX
+        self.sideInsets = sideInsets
         self.bottomHeight = bottomHeight
         self.action = action
     }
@@ -96,6 +106,12 @@ public final class PeerInfoGiftsCoverComponent: Component {
         if lhs.titleWidth != rhs.titleWidth {
             return false
         }
+        if lhs.titleCenterX != rhs.titleCenterX {
+            return false
+        }
+        if lhs.sideInsets != rhs.sideInsets {
+            return false
+        }
         if lhs.bottomHeight != rhs.bottomHeight {
             return false
         }
@@ -113,6 +129,22 @@ public final class PeerInfoGiftsCoverComponent: Component {
         
         private var iconLayers: [AnyHashable: GiftIconLayer] = [:]
         private var iconPositions: [PositionGenerator.Position] = []
+        // MARK: NAGRAM
+        private struct PositionLayoutGeometry: Equatable {
+            var width: CGFloat
+            var defaultHeight: CGFloat
+            var statusBarHeight: CGFloat
+            var restingAvatarCenter: CGPoint?
+            var avatarSize: CGSize
+            var topLeftButtonsSize: CGSize
+            var topRightButtonsSize: CGSize
+            var titleWidth: CGFloat
+            var titleCenterX: CGFloat?
+            var sideInsets: PeerInfoSideInsets
+            var bottomHeight: CGFloat
+            var hasBackground: Bool
+        }
+        private var appliedPositionGeometry: PositionLayoutGeometry?
         private let seed = UInt(Date().timeIntervalSince1970)
         
         private let trackingLayer = HierarchyTrackingLayer()
@@ -166,6 +198,57 @@ public final class PeerInfoGiftsCoverComponent: Component {
             }
         }
         
+        private var accessibilityGiftElements: [AnyHashable: GiftAccessibilityElement] = [:]
+        
+        /// VoiceOver: the collectible gifts on the cover are buttons (a tap opens the gift), named as the gift screen
+        /// names them ("Title #number"); other gifts are decoration. Elements are kept per gift so focus survives.
+        override public var accessibilityElements: [Any]? {
+            get {
+                guard let component = self.component else {
+                    return []
+                }
+                let dateTimeFormat = component.context.sharedContext.currentPresentationData.with { $0 }.dateTimeFormat
+                var elements: [(frame: CGRect, element: GiftAccessibilityElement)] = []
+                var validIds = Set<AnyHashable>()
+                for (id, iconLayer) in self.iconLayers {
+                    guard case let .unique(gift) = iconLayer.gift.gift, iconLayer.opacity > 0.01, self.bounds.intersects(iconLayer.frame) else {
+                        continue
+                    }
+                    validIds.insert(id)
+                    let element: GiftAccessibilityElement
+                    if let current = self.accessibilityGiftElements[id] {
+                        element = current
+                    } else {
+                        element = GiftAccessibilityElement(accessibilityContainer: self)
+                        self.accessibilityGiftElements[id] = element
+                    }
+                    element.accessibilityLabel = "\(gift.title) #\(formatCollectibleNumber(gift.number, dateTimeFormat: dateTimeFormat))"
+                    element.accessibilityTraits = .button
+                    element.accessibilityFrameInContainerSpace = iconLayer.frame
+                    let starGift = iconLayer.gift
+                    element.activate = { [weak self] in
+                        guard let self, let component = self.component else {
+                            return false
+                        }
+                        component.action(starGift)
+                        return true
+                    }
+                    elements.append((iconLayer.frame, element))
+                }
+                for id in self.accessibilityGiftElements.keys where !validIds.contains(id) {
+                    self.accessibilityGiftElements.removeValue(forKey: id)
+                }
+                elements.sort(by: { lhs, rhs in
+                    if lhs.frame.minY != rhs.frame.minY {
+                        return lhs.frame.minY < rhs.frame.minY
+                    }
+                    return lhs.frame.minX < rhs.frame.minX
+                })
+                return elements.map(\.element)
+            } set(value) {
+            }
+        }
+        
         public override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
             for (_, iconLayer) in self.iconLayers {
                 if iconLayer.frame.contains(point) {
@@ -216,11 +299,9 @@ public final class PeerInfoGiftsCoverComponent: Component {
                 self.isUpdating = false
             }
             
-            let previousComponent = self.component
             self.component = component
             self.state = state
             
-            let previousCurrentSize = self.currentSize
             self.currentSize = availableSize
                     
             let iconSize = CGSize(width: 32.0, height: 32.0)
@@ -233,8 +314,46 @@ public final class PeerInfoGiftsCoverComponent: Component {
                 }
             }
             
-            if !giftIds.isEmpty && (self.iconPositions.isEmpty || previousCurrentSize?.width != availableSize.width || (previousComponent != nil && previousComponent?.hasBackground != component.hasBackground) || self.appliedGiftIds != giftIds) {
-                var avatarCenter = component.avatarCenter
+            // MARK: NAGRAM — invalidate cached gift icon positions when resting cover geometry settles or changes.
+            let isAtRest = component.avatarTransitionFraction <= 0.001 && component.avatarCenter.y >= 0.0
+            let sameWidthAsApplied = self.appliedPositionGeometry?.width == availableSize.width
+            let restingAvatarCenter: CGPoint?
+            let restingAvatarSize: CGSize
+            let restingTitleWidth: CGFloat
+            let restingTitleCenterX: CGFloat?
+            if isAtRest {
+                restingAvatarCenter = component.avatarCenter
+                restingAvatarSize = component.avatarSize
+                restingTitleWidth = component.titleWidth
+                restingTitleCenterX = component.titleCenterX
+            } else if sameWidthAsApplied, let applied = self.appliedPositionGeometry {
+                restingAvatarCenter = applied.restingAvatarCenter
+                restingAvatarSize = applied.avatarSize
+                restingTitleWidth = applied.titleWidth
+                restingTitleCenterX = applied.titleCenterX
+            } else {
+                restingAvatarCenter = nil
+                restingAvatarSize = component.avatarSize
+                restingTitleWidth = component.titleWidth
+                restingTitleCenterX = component.titleCenterX
+            }
+            let positionGeometry = PositionLayoutGeometry(
+                width: availableSize.width,
+                defaultHeight: component.defaultHeight,
+                statusBarHeight: component.statusBarHeight,
+                restingAvatarCenter: restingAvatarCenter,
+                avatarSize: restingAvatarSize,
+                topLeftButtonsSize: component.topLeftButtonsSize,
+                topRightButtonsSize: component.topRightButtonsSize,
+                titleWidth: restingTitleWidth,
+                titleCenterX: restingTitleCenterX,
+                sideInsets: component.sideInsets,
+                bottomHeight: component.bottomHeight,
+                hasBackground: component.hasBackground
+            )
+
+            if !giftIds.isEmpty && (self.iconPositions.isEmpty || self.appliedPositionGeometry != positionGeometry || self.appliedGiftIds != giftIds) {
+                var avatarCenter = restingAvatarCenter ?? component.avatarCenter
                 if avatarCenter.y < 0.0 {
                     avatarCenter.y = component.statusBarHeight + 75.0
                 }
@@ -243,16 +362,15 @@ public final class PeerInfoGiftsCoverComponent: Component {
                 if component.statusBarHeight > 0.0 {
                     excludeRects.append(CGRect(origin: .zero, size: CGSize(width: availableSize.width, height: component.statusBarHeight + 4.0)))
                 }
-                excludeRects.append(CGRect(origin: CGPoint(x: 0.0, y: component.statusBarHeight), size: component.topLeftButtonsSize))
-                excludeRects.append(CGRect(origin: CGPoint(x: availableSize.width - component.topRightButtonsSize.width, y: component.statusBarHeight), size: component.topRightButtonsSize))
-                excludeRects.append(CGRect(origin: CGPoint(x: floor((availableSize.width - component.titleWidth) / 2.0), y: avatarCenter.y + component.avatarSize.height / 2.0 + 6.0), size: CGSize(width: component.titleWidth, height: 100.0)))
+                excludeRects.append(contentsOf: peerInfoGiftsCoverSideExclusionRects(width: availableSize.width, height: component.defaultHeight, statusBarHeight: component.statusBarHeight, topLeftButtonsSize: component.topLeftButtonsSize, topRightButtonsSize: component.topRightButtonsSize, sideInsets: component.sideInsets))
+                excludeRects.append(CGRect(origin: CGPoint(x: positionGeometry.titleCenterX.map { floor($0 - positionGeometry.titleWidth / 2.0) } ?? floor((availableSize.width - positionGeometry.titleWidth) / 2.0), y: avatarCenter.y + positionGeometry.avatarSize.height / 2.0 + 6.0), size: CGSize(width: positionGeometry.titleWidth, height: 100.0)))
                 if component.bottomHeight > 0.0 {
                     excludeRects.append(CGRect(origin: CGPoint(x: 0.0, y: component.defaultHeight - component.bottomHeight), size: CGSize(width: availableSize.width, height: component.bottomHeight)))
                 }
                                                 
                 let positionGenerator = PositionGenerator(
                     containerSize: CGSize(width: availableSize.width, height: component.defaultHeight),
-                    centerFrame: component.avatarSize.centered(around: avatarCenter),
+                    centerFrame: positionGeometry.avatarSize.centered(around: avatarCenter),
                     exclusionZones: excludeRects,
                     minimumDistance: 42.0,
                     edgePadding: 5.0,
@@ -260,6 +378,7 @@ public final class PeerInfoGiftsCoverComponent: Component {
                 )
                 
                 self.iconPositions = positionGenerator.generatePositions(count: 12, itemSize: iconSize)
+                self.appliedPositionGeometry = positionGeometry
             }
             self.appliedGiftIds = giftIds
             
@@ -908,4 +1027,12 @@ private func patternScaleValueAt(fraction: CGFloat, t: CGFloat, reverse: Bool) -
     let localT = 1.0 - windowFunction(t: windowT)
 
     return localT
+}
+
+private final class GiftAccessibilityElement: UIAccessibilityElement {
+    var activate: (() -> Bool)?
+    
+    override func accessibilityActivate() -> Bool {
+        return self.activate?() ?? false
+    }
 }

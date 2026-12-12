@@ -8,6 +8,7 @@ import TelegramPresentationData
 import MergeLists
 import ComponentFlow
 import GlassControls
+import SideColumnLayout
 
 public protocol ItemListHeaderItemNode: AnyObject {
     func updateTheme(theme: PresentationTheme)
@@ -254,6 +255,8 @@ open class ItemListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
     public let listNode: ListView
     private let leftOverlayNode: ASDisplayNode
     private let rightOverlayNode: ASDisplayNode
+    /// The x range in which a touch can select a row: the list margins, in both styles.
+    private var selectableBand: (minX: CGFloat, maxX: CGFloat)?
     private var emptyStateItem: ItemListControllerEmptyStateItem?
     private var emptyStateNode: ItemListControllerEmptyStateItemNode?
     
@@ -270,7 +273,15 @@ open class ItemListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
     private var footerItem: ItemListControllerFooterItem?
     private var footerItemNode: ItemListControllerFooterItemNode?
     
+    /// iPhone Duo: the bar's side column, which the bottom panels keep clear of (nil without one).
+    var navigationBarSideColumn: NavigationBarSideColumnExtent?
+    private var lastFooterHeight: CGFloat = 0.0
+    
     private let transitionDisposable = MetaDisposable()
+    private let accessibilityReorderDisposable = MetaDisposable()
+    /// VoiceOver Move Up/Down in flight: the order it started from and the moved entry (`accessibilityMoveItem`).
+    private var pendingAccessibilityReorder: (id: Int, previousOrder: [AnyHashable], movedId: AnyHashable)?
+    private var nextAccessibilityReorderId: Int = 0
     
     private var enqueuedTransitions: [ItemListNodeTransition] = []
     private var validLayout: (ContainerViewLayout, CGFloat, UIEdgeInsets)?
@@ -382,9 +393,11 @@ open class ItemListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
             }
             strongSelf.contentOffsetChanged?(offset, inVoiceOver)
             
+            var hasExpansionContentNode = false
             if let navigationContentNode = strongSelf.navigationBar.contentNode, case .expansion = navigationContentNode.mode {
-                strongSelf.navigationBar.updateBackgroundAlpha(1.0, transition: .immediate)
-            } else {
+                hasExpansionContentNode = true
+            }
+            if !hasExpansionContentNode, let headerItemNode = strongSelf.headerItemNode {
                 var previousContentOffsetValue: CGFloat?
                 if let previousContentOffset = strongSelf.previousContentOffset {
                     if case let .known(value) = previousContentOffset {
@@ -401,19 +414,9 @@ open class ItemListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
                     } else {
                         transition = .immediate
                     }
-                    if let headerItemNode = strongSelf.headerItemNode {
-                        headerItemNode.updateContentOffset(value, transition: transition)
-                        strongSelf.navigationBar.updateBackgroundAlpha(0.0, transition: .immediate)
-                    } else {
-                        strongSelf.navigationBar.updateBackgroundAlpha(min(30.0, value) / 30.0, transition: transition)
-                    }
+                    headerItemNode.updateContentOffset(value, transition: transition)
                 case .unknown, .none:
-                    if let headerItemNode = strongSelf.headerItemNode {
-                        headerItemNode.updateContentOffset(1000.0, transition: .immediate)
-                        strongSelf.navigationBar.updateBackgroundAlpha(0.0, transition: .immediate)
-                    } else {
-                        strongSelf.navigationBar.updateBackgroundAlpha(1.0, transition: .immediate)
-                    }
+                    headerItemNode.updateContentOffset(1000.0, transition: .immediate)
                 }
             }
             
@@ -434,6 +437,9 @@ open class ItemListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
         
         self.listNode.itemNodeHitTest = { [weak self] point in
             if let strongSelf = self {
+                if let band = strongSelf.selectableBand {
+                    return point.x > band.minX && point.x < band.maxX
+                }
                 return point.x > strongSelf.leftOverlayNode.frame.maxX && point.x < strongSelf.rightOverlayNode.frame.minX
             } else {
                 return true
@@ -470,14 +476,108 @@ open class ItemListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
         }))
     }
     
+    /// VoiceOver Move Up / Move Down (`itemListReorderAccessibilityCustomActions`): moves the row at `index` by one
+    /// place the way a drag does, through the controller's `reorderEntry` (which decides what the move means and
+    /// refuses moves it does not allow), then ends it through `reorderCompleted` (which persists, or reverts, the order)
+    /// once the new order is in the list, as a drag's end comes after its last move. Returns false when the list does
+    /// not reorder.
+    func accessibilityMoveItem(at index: Int, direction: Int) -> Bool {
+        // One move at a time: a second one would start from the order the first is still replacing.
+        guard self.pendingAccessibilityReorder == nil, let reorderEntry = self.reorderEntry, !((self.listNode as? ListViewImpl)?.isReordering ?? false), let mergedEntries = (self.listNode.opaqueTransactionState as? ItemListNodeOpaqueState)?.mergedEntries else {
+            return false
+        }
+        let toIndex = index + direction
+        guard index >= 0, index < mergedEntries.count, toIndex >= 0, toIndex < mergedEntries.count else {
+            return false
+        }
+        // Armed before asking, so that the new order is caught whenever its transaction lands.
+        let moveId = self.nextAccessibilityReorderId
+        self.nextAccessibilityReorderId += 1
+        let previousOrder = mergedEntries.map { $0.anyId }
+        self.pendingAccessibilityReorder = (id: moveId, previousOrder: previousOrder, movedId: mergedEntries[index].anyId)
+        self.accessibilityReorderDisposable.set((reorderEntry(index, toIndex, mergedEntries)
+        |> take(1)
+        |> deliverOnMainQueue).start(next: { [weak self] didReorder in
+            guard let self else {
+                return
+            }
+            if !didReorder {
+                // Refused, or nothing to move: no new order is coming.
+                self.endPendingAccessibilityReorderUnchanged()
+                return
+            }
+            // A handler can report a move that leaves the order as it was (a username moved onto the inactive
+            // ones goes back to its place): no new order comes then either, so the move is ended once the list
+            // has had time to show one (a handler's update lands within a few main queue turns).
+            Queue.mainQueue().after(1.0, { [weak self] in
+                guard let self, let pending = self.pendingAccessibilityReorder, pending.id == moveId else {
+                    return
+                }
+                if let mergedEntries = (self.listNode.opaqueTransactionState as? ItemListNodeOpaqueState)?.mergedEntries, mergedEntries.map({ $0.anyId }) != previousOrder {
+                    return
+                }
+                self.endPendingAccessibilityReorderUnchanged()
+            })
+        }))
+        return true
+    }
+    
+    /// Ends a move that left the order as it was the way a drag dropped in place ends: through `reorderCompleted`,
+    /// which also clears whatever temporary order the controller's `reorderEntry` set.
+    private func endPendingAccessibilityReorderUnchanged() {
+        self.pendingAccessibilityReorder = nil
+        if let mergedEntries = (self.listNode.opaqueTransactionState as? ItemListNodeOpaqueState)?.mergedEntries {
+            self.reorderCompleted?(mergedEntries)
+        }
+    }
+    
+    private func completePendingAccessibilityReorderIfNeeded() {
+        guard let pendingAccessibilityReorder = self.pendingAccessibilityReorder, let mergedEntries = (self.listNode.opaqueTransactionState as? ItemListNodeOpaqueState)?.mergedEntries else {
+            return
+        }
+        if mergedEntries.map({ $0.anyId }) == pendingAccessibilityReorder.previousOrder {
+            return
+        }
+        self.pendingAccessibilityReorder = nil
+        self.reorderCompleted?(mergedEntries)
+        
+        // The moved row is laid out anew at its new place: keep VoiceOver on it.
+        guard let movedIndex = mergedEntries.firstIndex(where: { $0.anyId == pendingAccessibilityReorder.movedId }) else {
+            return
+        }
+        var movedItemNode: ListViewItemNode?
+        self.listNode.forEachItemNode { itemNode in
+            if let itemNode = itemNode as? ListViewItemNode, itemNode.index == movedIndex {
+                movedItemNode = itemNode
+            }
+        }
+        if let movedItemNode {
+            // The row's element can be a subview (rows with reveal options read through an area inside).
+            var element: UIView = movedItemNode.view
+            var queue: [UIView] = [movedItemNode.view]
+            while !queue.isEmpty {
+                let view = queue.removeFirst()
+                if view.isHidden || view.accessibilityElementsHidden {
+                    continue
+                }
+                if view.isAccessibilityElement {
+                    element = view
+                    break
+                }
+                queue.append(contentsOf: view.subviews)
+            }
+            UIAccessibility.post(notification: .layoutChanged, argument: element)
+        }
+    }
+    
     deinit {
         self.transitionDisposable.dispose()
+        self.accessibilityReorderDisposable.dispose()
     }
     
     override open func didLoad() {
         super.didLoad()
         
-        self.navigationBar.updateBackgroundAlpha(0.0, transition: .immediate)
         
         (self.view as? ItemListControllerNodeView)?.onLayout = { [weak self] in
             guard let strongSelf = self else {
@@ -650,16 +750,76 @@ open class ItemListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
         }
     }
     
+    /// The list's side margins: as wide as today's, and on a side with a side strip (iPhone Duo) at least
+    /// 16pt clear of the strip.
+    private func listSideMargins(layout: ContainerViewLayout) -> (left: CGFloat, right: CGFloat) {
+        let base: CGFloat = layout.size.width >= 320.0 ? max(16.0, floor((layout.size.width - 674.0) / 2.0)) : 0.0
+        return layout.listSideMargins(base: base)
+    }
+    
+    /// The side column's edge and lowest point, for the bottom panels' band rule.
+    private var sideColumnExtent: (edge: ContainerViewLayoutSideEdge, maxY: CGFloat)? {
+        return self.navigationBarSideColumn.map { (edge: $0.edge, maxY: $0.frame.maxY) }
+    }
+    
+    /// The toolbar's extra side insets beside a side strip (iPhone Duo): the band rule on a side with a
+    /// strip, none elsewhere, so nothing changes without a strip.
+    private func bottomPanelStripInsets(layout: ContainerViewLayout, bandMinY: CGFloat, bandMaxY: CGFloat) -> (left: CGFloat, right: CGFloat) {
+        let band = sideColumnBandInsets(layout: layout, bandMinY: bandMinY, bandMaxY: bandMaxY, column: self.sideColumnExtent)
+        return (
+            layout.sideStrip(edge: .left) != nil ? band.left : 0.0,
+            layout.sideStrip(edge: .right) != nil ? band.right : 0.0
+        )
+    }
+    
+    /// The layout a footer panel gets: its side safe insets are those of its band, from its previous top (the
+    /// bottom 1pt before its first layout) to the bottom, so it runs into a side strip where no corner block
+    /// reaches it (iPhone Duo). Without corner blocks this is `layout`.
+    /// A footer node lays its contents out in this node's coordinates. It used to have no frame (zero size), and UIKit's
+    /// accessibility traversal of this view (a plain view, not the ASDK collector) skips a zero-size subview, so the
+    /// footer's button was never read. It gets the band it draws in as its frame, with bounds that keep the coordinates
+    /// its contents use, so nothing moves and its `point(inside:)` sees the same points.
+    private static func updateFooterBand(_ footerItemNode: ItemListControllerFooterItemNode, size: CGSize, footerHeight: CGFloat) {
+        let band = CGRect(x: 0.0, y: max(0.0, size.height - footerHeight), width: size.width, height: max(1.0, footerHeight))
+        footerItemNode.bounds = CGRect(origin: CGPoint(x: 0.0, y: band.minY), size: band.size)
+        footerItemNode.position = CGPoint(x: band.midX, y: band.midY)
+    }
+    
+    private func footerLayout(_ layout: ContainerViewLayout) -> ContainerViewLayout {
+        let bandMinY = layout.size.height - max(1.0, self.lastFooterHeight)
+        let band = sideColumnBandInsets(layout: layout, bandMinY: bandMinY, bandMaxY: layout.size.height, column: self.sideColumnExtent)
+        var footerLayout = layout
+        footerLayout.safeInsets.left = band.left
+        footerLayout.safeInsets.right = band.right
+        return footerLayout
+    }
+    
+    /// The margin overlays: in the blocks style they cover the margins; in the plain style only a side strip
+    /// (iPhone Duo), so full-width separators and highlights stop at it.
+    private func updateMarginOverlays(layout: ContainerViewLayout, listInsets: UIEdgeInsets) {
+        let height = layout.size.height
+        self.selectableBand = (listInsets.left, layout.size.width - listInsets.right)
+        if case .plain? = self.listStyle {
+            let stripLeft: CGFloat = layout.sideStrip(edge: .left) != nil ? layout.safeInsets.left : 0.0
+            let stripRight: CGFloat = layout.sideStrip(edge: .right) != nil ? layout.safeInsets.right : 0.0
+            self.leftOverlayNode.frame = CGRect(x: 0.0, y: 0.0, width: stripLeft, height: height)
+            self.rightOverlayNode.frame = CGRect(x: layout.size.width - stripRight, y: 0.0, width: stripRight, height: height)
+            self.leftOverlayNode.isHidden = stripLeft.isZero
+            self.rightOverlayNode.isHidden = stripRight.isZero
+        } else {
+            self.leftOverlayNode.frame = CGRect(x: 0.0, y: 0.0, width: listInsets.left, height: height)
+            self.rightOverlayNode.frame = CGRect(x: layout.size.width - listInsets.right, y: 0.0, width: listInsets.right, height: height)
+        }
+    }
+    
     open func containerLayoutUpdated(_ layout: ContainerViewLayout, navigationBarHeight: CGFloat, transition: ContainedViewLayoutTransition, additionalInsets: UIEdgeInsets) {
         var insets = layout.insets(options: [.input])
         insets.top += navigationBarHeight
         insets.bottom = max(insets.bottom, additionalInsets.bottom)
         
-        let inset = max(16.0, floor((layout.size.width - 674.0) / 2.0))
-        if layout.size.width >= 320.0 {
-            insets.left += inset
-            insets.right += inset
-        }
+        let margins = self.listSideMargins(layout: layout)
+        insets.left += margins.left
+        insets.right += margins.right
         
         if self.rightOverlayNode.supernode == nil {
             self.listNodeContainer.insertSubnode(self.rightOverlayNode, aboveSubnode: self.listNode)
@@ -681,7 +841,10 @@ open class ItemListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
             
             let sideInset: CGFloat = 20.0
             let toolbarHeight = 44.0
-            let toolbarFrame = CGRect(origin: CGPoint(x: sideInset, y: layout.size.height - panelsBottomInset - toolbarHeight), size: CGSize(width: layout.size.width - sideInset * 2.0, height: toolbarHeight))
+            let toolbarMinY = layout.size.height - panelsBottomInset - toolbarHeight
+            // iPhone Duo: the toolbar runs into a side strip where no corner block reaches its band.
+            let stripInsets = self.bottomPanelStripInsets(layout: layout, bandMinY: toolbarMinY, bandMaxY: toolbarMinY + toolbarHeight)
+            let toolbarFrame = CGRect(origin: CGPoint(x: sideInset + stripInsets.left, y: toolbarMinY), size: CGSize(width: layout.size.width - sideInset * 2.0 - stripInsets.left - stripInsets.right, height: toolbarHeight))
             
             let toolbar: ComponentView<Empty>
             var toolbarTransition = ComponentTransition(transition)
@@ -840,7 +1003,9 @@ open class ItemListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
         
         var footerHeight: CGFloat = 0.0
         if let footerItemNode = self.footerItemNode {
-            footerHeight = footerItemNode.updateLayout(layout: layout, transition: transition)
+            footerHeight = footerItemNode.updateLayout(layout: self.footerLayout(layout), transition: transition)
+            self.lastFooterHeight = footerHeight
+            ItemListControllerNode.updateFooterBand(footerItemNode, size: layout.size, footerHeight: footerHeight)
             insets.bottom = max(footerHeight, insets.bottom)
         }
         
@@ -851,8 +1016,7 @@ open class ItemListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
         let (duration, curve) = listViewAnimationDurationAndCurve(transition: transition)
         self.listNode.transaction(deleteIndices: [], insertIndicesAndItems: [], updateIndicesAndItems: [], options: [.Synchronous, .LowLatency], scrollToItem: nil, updateSizeAndInsets: ListViewUpdateSizeAndInsets(size: layout.size, insets: insets, duration: duration, curve: curve), stationaryItemRange: nil, updateOpaqueState: nil, completion: { _ in })
         
-        self.leftOverlayNode.frame = CGRect(x: 0.0, y: 0.0, width: insets.left, height: layout.size.height)
-        self.rightOverlayNode.frame = CGRect(x: layout.size.width - insets.right, y: 0.0, width: insets.right, height: layout.size.height)
+        self.updateMarginOverlays(layout: layout, listInsets: insets)
         
         if let emptyStateNode = self.emptyStateNode {
             emptyStateNode.updateLayout(layout: layout, navigationBarHeight: navigationBarHeight, transition: transition)
@@ -944,6 +1108,9 @@ open class ItemListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
                             self.leftOverlayNode.isHidden = false
                             self.rightOverlayNode.isHidden = false
                     }
+                }
+                if let (layout, _, _) = self.validLayout {
+                    self.updateMarginOverlays(layout: layout, listInsets: self.listNode.insets)
                 }
             }
             
@@ -1068,7 +1235,9 @@ open class ItemListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
                         
                         let footerHeight: CGFloat
                         if let validLayout = self.validLayout {
-                            footerHeight = updatedNode.updateLayout(layout: validLayout.0, transition: .immediate)
+                            footerHeight = updatedNode.updateLayout(layout: self.footerLayout(validLayout.0), transition: .immediate)
+                            self.lastFooterHeight = footerHeight
+                            ItemListControllerNode.updateFooterBand(updatedNode, size: validLayout.0.size, footerHeight: footerHeight)
                         } else {
                             footerHeight = 100.0
                         }
@@ -1083,11 +1252,9 @@ open class ItemListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
                             insets.top += navigationBarHeight
                             insets.bottom = footerHeight
                             
-                            let inset = max(16.0, floor((layout.size.width - 674.0) / 2.0))
-                            if layout.size.width >= 320.0 {
-                                insets.left += inset
-                                insets.right += inset
-                            }
+                            let margins = self.listSideMargins(layout: layout)
+                            insets.left += margins.left
+                            insets.right += margins.right
                               
                             let (duration, curve) = listViewAnimationDurationAndCurve(transition: .immediate)
                             self.listNode.transaction(deleteIndices: [], insertIndicesAndItems: [], updateIndicesAndItems: [], options: [.Synchronous, .LowLatency], scrollToItem: nil, updateSizeAndInsets: ListViewUpdateSizeAndInsets(size: layout.size, insets: insets, duration: duration, curve: curve), stationaryItemRange: nil, updateOpaqueState: nil, completion: { _ in })
@@ -1096,10 +1263,13 @@ open class ItemListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
                 } else if let footerItemNode = self.footerItemNode {
                     let footerHeight: CGFloat
                     if let validLayout = self.validLayout {
-                        footerHeight = footerItemNode.updateLayout(layout: validLayout.0, transition: .immediate)
+                        footerHeight = footerItemNode.updateLayout(layout: self.footerLayout(validLayout.0), transition: .immediate)
+                        self.lastFooterHeight = footerHeight
                     } else {
                         footerHeight = 100.0
                     }
+                    // Withdrawn: VoiceOver neither reads nor activates it while it slides out.
+                    footerItemNode.accessibilityElementsHidden = true
                     footerItemNode.layer.animatePosition(from: .zero, to: CGPoint(x: 0.0, y: footerHeight), duration: 0.25, removeOnCompletion: false, additive: true, completion: { [weak footerItemNode] _ in
                         footerItemNode?.removeFromSupernode()
                     })
@@ -1109,6 +1279,8 @@ open class ItemListControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
             
             self.listNode.transaction(deleteIndices: transition.entries.deletions, insertIndicesAndItems: transition.entries.insertions, updateIndicesAndItems: transition.entries.updates, options: options, scrollToItem: scrollToItem, updateOpaqueState: ItemListNodeOpaqueState(mergedEntries: transition.mergedEntries), completion: { [weak self] _ in
                 if let strongSelf = self {
+                    strongSelf.completePendingAccessibilityReorderIfNeeded()
+                    
                     if !strongSelf.didSetReady {
                         strongSelf.didSetReady = true
                         strongSelf._ready.set(true)

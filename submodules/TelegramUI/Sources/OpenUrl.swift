@@ -15,6 +15,9 @@ import OverlayStatusController
 import PresentationDataUtils
 import UrlWhitelist
 import OpenUserGeneratedUrl
+import DebugSettingsUI
+import MessageWidget
+import NagramInAppSafari // MARK: NAGRAM
 
 public struct ParsedSecureIdUrl {
     public let peerId: EnginePeer.Id
@@ -178,9 +181,12 @@ private func makeResolvedUrlHandler(
                 openPeer: { peer, navigation in
                     switch navigation {
                     case .info:
-                        if let infoController = context.sharedContext.makePeerInfoController(context: context, updatedPresentationData: nil, peer: peer, mode: .generic, avatarInitiallyExpanded: false, fromChat: false, requestsContext: nil) {
-                            context.sharedContext.applicationBindings.dismissNativeController()
-                            navigationController?.pushViewController(infoController)
+                        // A strong capture, as the enclosing closure's: the task lives only until the local read finishes.
+                        Task { @MainActor in
+                            context.sharedContext.pushPeerInfoController(context: context, peer: peer, push: { infoController in
+                                context.sharedContext.applicationBindings.dismissNativeController()
+                                navigationController?.pushViewController(infoController)
+                            })
                         }
                     case let .chat(textInputState, subject, peekData):
                         context.sharedContext.applicationBindings.dismissNativeController()
@@ -306,6 +312,8 @@ private func handleInternetUrl(
                 if shouldOpenInApp {
                     let controller = BrowserScreen(context: context, subject: .webPage(url: parsedUrl.absoluteString))
                     navigationController?.pushViewController(controller)
+                } else if localSettings.defaultWebBrowser == nagramInAppSafariBrowserIdentifier, nagramPresentInAppSafari(url: parsedUrl, window: navigationController?.view.window, barTintColor: presentationData.theme.rootController.navigationBar.opaqueBackgroundColor, controlTintColor: presentationData.theme.rootController.navigationBar.accentTextColor) {
+                    // MARK: NAGRAM — "Safari (In-App)"; other schemes fall through to the external browser below.
                 } else {
                     // MARK: NAGRAM — hand external browsers the scheme-normalized URL; a bare
                     // "example.com" becomes "googlechrome:example.com" / "firefox://open-url?url=example.com".
@@ -484,6 +492,22 @@ private func openCheckedExternalUrl(context: AccountContext, urlContext: OpenURL
                 handleResolvedUrl(.settings(.path(makeNagramSettingsPath(pathComponents: pathComponents, queryItems: queryItems))))
                 return
             }
+            if host == "debug", parsedUrl.path == "/crash_reports" {
+                handleResolvedUrl(.settings(.path("debug/crash_reports")))
+                return
+            }
+            #if DEBUG
+            if host == "debug", parsedUrl.path == "/widget_profile" {
+                // The bot-profile widget design's debug path (§6.8) for driving a simulator, as Debug Settings ▸ "Open
+                // widget profile page" does: the profile case whose file name starts with `case` (`auto/46`–`48`) shows
+                // on the next bot profile opened.
+                let prefix = URLComponents(url: parsedUrl, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "case" })?.value ?? ""
+                if let item = widgetProfilePageDebugCases().first(where: { $0.name.hasPrefix(prefix) }) {
+                    MessageWidgetProfilePageDebug.setNextOpen(html: item.html)
+                }
+                return
+            }
+            #endif
             if host == "sendgrams" {
                 guard parsedUrl.path.isEmpty || parsedUrl.path == "/",
                       let components = URLComponents(url: parsedUrl, resolvingAgainstBaseURL: false) else {
@@ -599,16 +623,13 @@ private func openCheckedExternalUrl(context: AccountContext, urlContext: OpenURL
                     if let idValue = params["id"].flatMap(Int64.init), idValue > 0 {
                         let _ = (context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: EnginePeer.Id(namespace: Namespaces.Peer.CloudUser, id: EnginePeer.Id.Id._internalFromInt64Value(idValue))))
                         |> deliverOnMainQueue).startStandalone(next: { peer in
-                            if let peer = peer, let controller = context.sharedContext.makePeerInfoController(
-                                context: context,
-                                updatedPresentationData: nil,
-                                peer: peer,
-                                mode: .generic,
-                                avatarInitiallyExpanded: false,
-                                fromChat: false,
-                                requestsContext: nil
-                            ) {
-                                navigationController?.pushViewController(controller)
+                            if let peer = peer {
+                                // A strong capture, as the enclosing closure's: the task lives only until the local read finishes.
+                                Task { @MainActor in
+                                    context.sharedContext.pushPeerInfoController(context: context, peer: peer, push: { controller in
+                                        navigationController?.pushViewController(controller)
+                                    })
+                                }
                             }
                         })
                         return
@@ -630,7 +651,11 @@ private func openCheckedExternalUrl(context: AccountContext, urlContext: OpenURL
                     }
                 case "contact":
                     if let token = params["token"] {
-                        convertedUrl = makeTelegramUrl("/contact/\(token)")
+                        var queryItems: [URLQueryItem] = []
+                        if let noPaidMessagesToken = params["free"], !noPaidMessagesToken.isEmpty {
+                            queryItems.append(URLQueryItem(name: "free", value: noPaidMessagesToken))
+                        }
+                        convertedUrl = makeTelegramUrl("/contact/\(token)", queryItems: queryItems)
                     }
                 case "confirmphone":
                     if let phone = params["phone"], let hash = params["hash"] {
@@ -731,7 +756,11 @@ private func openCheckedExternalUrl(context: AccountContext, urlContext: OpenURL
                 case "send_gift":
                     if let recipient = params["to"] {
                         if let id = Int64(recipient) {
-                            handleResolvedUrl(.sendGift(peerId: EnginePeer.Id(namespace: Namespaces.Peer.CloudUser, id: EnginePeer.Id.Id._internalFromInt64Value(id))))
+                            // A user id is positive, as for tg://user: a negative one that does not fit Int32 has no
+                            // Int64 form, which reading the peer traps on.
+                            if id > 0 {
+                                handleResolvedUrl(.sendGift(peerId: EnginePeer.Id(namespace: Namespaces.Peer.CloudUser, id: EnginePeer.Id.Id._internalFromInt64Value(id))))
+                            }
                         } else {
                             let _ = (context.engine.peers.resolvePeerByName(name: recipient, referrer: nil)
                             |> deliverOnMainQueue).start(next: { result in
@@ -753,6 +782,10 @@ private func openCheckedExternalUrl(context: AccountContext, urlContext: OpenURL
                             }
                             handleResolvedUrl(.createBot(parentBot: peer.id, username: params["username"], title: params["name"]))
                         })
+                    }
+                case "botinvite":
+                    if let username = params["username"] {
+                        convertedUrl = makeTelegramUrl("/botinvite/\(username)")
                     }
                 case "textStyle":
                     if let slug = params["slug"] {
@@ -784,10 +817,13 @@ private func openCheckedExternalUrl(context: AccountContext, urlContext: OpenURL
                     var referrer: String?
                     var albumId: Int64?
                     var collectionId: Int64?
+                    var noPaidMessagesToken: String?
                     
                     for queryItem in params.items {
                         if let value = queryItem.value {
                             switch queryItem.name {
+                            case "free":
+                                noPaidMessagesToken = value
                             case "phone":
                                 phone = value
                             case "domain":
@@ -863,6 +899,9 @@ private func openCheckedExternalUrl(context: AccountContext, urlContext: OpenURL
                         if direct {
                             queryItems.append(URLQueryItem(name: "direct", value: nil))
                         }
+                        if let noPaidMessagesToken {
+                            queryItems.append(URLQueryItem(name: "free", value: noPaidMessagesToken))
+                        }
                         convertedUrl = makeTelegramUrl("/+\(phone)", queryItems: queryItems)
                     } else if let domain = domain {
                         var path = "/\(domain)"
@@ -924,6 +963,9 @@ private func openCheckedExternalUrl(context: AccountContext, urlContext: OpenURL
                         }
                         if direct {
                             queryItems.append(URLQueryItem(name: "direct", value: nil))
+                        }
+                        if let noPaidMessagesToken {
+                            queryItems.append(URLQueryItem(name: "free", value: noPaidMessagesToken))
                         }
                         
                         convertedUrl = makeTelegramUrl(path, queryItems: queryItems)

@@ -1,5 +1,4 @@
 import Foundation
-import LottieSettings
 import UIKit
 import AsyncDisplayKit
 import Display
@@ -10,6 +9,7 @@ import TelegramUIPreferences
 import ItemListUI
 import PresentationDataUtils
 import AccountContext
+import AlertComponent
 import TelegramNotices
 import ChatListSearchItemHeader
 import AnimatedStickerNode
@@ -19,6 +19,7 @@ import ItemListPeerActionItem
 import EdgeEffect
 import ComponentFlow
 import ComponentDisplayAdapters
+import SideColumnLayout
 
 private struct CallListNodeListViewTransition {
     let callListView: CallListNodeView
@@ -202,6 +203,10 @@ final class CallListControllerNode: ASDisplayNode {
     var deletePeerChat: ((EnginePeer.Id) -> Void)?
     var startNewCall: (() -> Void)?
     
+    /// iPhone Duo: the new-call button in the side strip, created the first time a layout has one.
+    private var sideColumnView: CallListSideColumnView?
+    private var appliedSideColumn: SideColumnRegion?
+    
     private let viewProcessingQueue = Queue()
     private var callListView: CallListNodeView?
     
@@ -275,7 +280,7 @@ final class CallListControllerNode: ASDisplayNode {
         self.emptyTextNode.textAlignment = .center
         self.emptyTextNode.maximumNumberOfLines = 3
         
-        self.emptyAnimationNode = DefaultAnimatedStickerNodeImpl(lottieSettings: self.context.lottieRenderingSettings)
+        self.emptyAnimationNode = DefaultAnimatedStickerNodeImpl()
         self.emptyAnimationNode.alpha = 0.0
         self.emptyAnimationNode.isUserInteractionEnabled = false
         
@@ -363,22 +368,16 @@ final class CallListControllerNode: ASDisplayNode {
                     return
                 }
                 
-                let actionSheet = ActionSheetController(presentationData: strongSelf.presentationData)
-                var items: [ActionSheetItem] = []
+                var actions: [AlertScreen.Action] = []
                 
-                items.append(ActionSheetTextItem(title: strongSelf.presentationData.strings.CallList_DeleteConfirmation, parseMarkdown: true))
-                
-                items.append(ActionSheetButtonItem(title: strongSelf.presentationData.strings.Conversation_DeleteMessagesFor(peer.displayTitle(strings: strongSelf.presentationData.strings, displayOrder: strongSelf.presentationData.nameDisplayOrder)).string, color: .destructive, action: { [weak actionSheet] in
-                    actionSheet?.dismissAnimated()
+                actions.append(AlertScreen.Action(title: strongSelf.presentationData.strings.Conversation_DeleteMessagesFor(peer.displayTitle(strings: strongSelf.presentationData.strings, displayOrder: strongSelf.presentationData.nameDisplayOrder)).string, type: .destructive, action: {
                     guard let strongSelf = self else {
                         return
                     }
                     let _ = strongSelf.context.engine.messages.deleteMessagesInteractively(messageIds: messageIds, type: .forEveryone).startStandalone()
                 }))
                 
-                items.append(ActionSheetButtonItem(title: strongSelf.presentationData.strings.Conversation_DeleteMessagesForMe, color: .destructive, action: { [weak actionSheet] in
-                    actionSheet?.dismissAnimated()
-                    
+                actions.append(AlertScreen.Action(title: strongSelf.presentationData.strings.Conversation_DeleteMessagesForMe, type: .destructive, action: {
                     guard let strongSelf = self else {
                         return
                     }
@@ -386,15 +385,15 @@ final class CallListControllerNode: ASDisplayNode {
                     let _ = strongSelf.context.engine.messages.deleteMessagesInteractively(messageIds: messageIds, type: .forLocalPeer).startStandalone()
                 }))
                     
-                actionSheet.setItemGroups([
-                    ActionSheetItemGroup(items: items),
-                    ActionSheetItemGroup(items: [
-                        ActionSheetButtonItem(title: strongSelf.presentationData.strings.Common_Cancel, color: .accent, font: .bold, action: { [weak actionSheet] in
-                            actionSheet?.dismissAnimated()
-                        })
-                    ])
-                ])
-                strongSelf.controller?.present(actionSheet, in: .window(.root))
+                actions.append(AlertScreen.Action(title: strongSelf.presentationData.strings.Common_Cancel))
+                
+                let alertScreen = AlertScreen(
+                    context: strongSelf.context,
+                    configuration: AlertScreen.Configuration(actionAlignment: .vertical),
+                    text: strongSelf.presentationData.strings.CallList_DeleteConfirmation,
+                    actions: actions
+                )
+                strongSelf.controller?.present(alertScreen, in: .window(.root))
             })
         }, updateShowCallsTab: { [weak self] value in
             if let strongSelf = self {
@@ -668,23 +667,6 @@ final class CallListControllerNode: ASDisplayNode {
             
             self.listNode.visibleContentOffsetChanged = { [weak self] offset, _ in
                 if let strongSelf = self {
-                    var previousContentOffsetValue: CGFloat?
-                    if let previousContentOffset = strongSelf.previousContentOffset, case let .known(value) = previousContentOffset {
-                        previousContentOffsetValue = value
-                    }
-                    switch offset {
-                        case let .known(value):
-                            let transition: ContainedViewLayoutTransition
-                            if let previousContentOffsetValue = previousContentOffsetValue, value <= 0.0, previousContentOffsetValue > 30.0 {
-                                transition = .animated(duration: 0.2, curve: .easeInOut)
-                            } else {
-                                transition = .immediate
-                            }
-                            strongSelf.navigationBar?.updateBackgroundAlpha(min(30.0, value) / 30.0, transition: transition)
-                        case .unknown, .none:
-                            strongSelf.navigationBar?.updateBackgroundAlpha(1.0, transition: .immediate)
-                    }
-                    
                     strongSelf.previousContentOffset = offset
                 }
             }
@@ -720,6 +702,10 @@ final class CallListControllerNode: ASDisplayNode {
             }
             
             self.emptyButtonIconNode.image = generateTintedImage(image: UIImage(bundleImageName: "Call List/CallIcon"), color: presentationData.theme.list.itemAccentColor)
+            
+            if let sideColumnView = self.sideColumnView, let appliedSideColumn = self.appliedSideColumn {
+                sideColumnView.update(size: appliedSideColumn.frame.size, theme: presentationData.theme, strings: presentationData.strings, transition: .immediate)
+            }
             
             self.updateEmptyPlaceholder(theme: presentationData.theme, strings: presentationData.strings, type: self.currentLocationAndType.scope, isHidden: self.emptyTextNode.alpha.isZero)
             
@@ -762,8 +748,12 @@ final class CallListControllerNode: ASDisplayNode {
         self.emptyButtonTextNode.layer.animateAlpha(from: previousAlpha, to: alpha, duration: 0.25)
         self.emptyButtonNode.isUserInteractionEnabled = !isHidden
         
-        self.listNode.alpha = 1.0 - alpha
-        self.listNode.layer.animateAlpha(from: 1.0 - previousAlpha, to: 1.0 - alpha, duration: 0.25)
+        // From Settings the list keeps the "Show Calls Tab" switch and its footer, which stay visible above
+        // the placeholder; only the Calls tab's list fades out behind it.
+        if case .tab = self.mode {
+            self.listNode.alpha = 1.0 - alpha
+            self.listNode.layer.animateAlpha(from: 1.0 - previousAlpha, to: 1.0 - alpha, duration: 0.25)
+        }
         
         if !isHidden {
             let type = self.currentLocationAndType.scope
@@ -856,6 +846,11 @@ final class CallListControllerNode: ASDisplayNode {
                     strongSelf.callListView = transition.callListView
                     
                     let empty = countMeaningfulCallListEntries(transition.callListView.filteredEntries) == 0
+                    // From Settings the placeholder sits below the list's rows, which a transaction can resize
+                    // (a text size or strings change). Not while it fades out: a list of calls would move it away.
+                    if empty, case .navigation = strongSelf.mode, let (layout, navigationBarHeight) = strongSelf.containerLayout {
+                        strongSelf.updateLayout(layout, navigationBarHeight: navigationBarHeight, transition: .immediate)
+                    }
                     strongSelf.emptyStateUpdated(empty)
                     strongSelf.emptyStatePromise.set(.single(empty))
                     
@@ -902,21 +897,35 @@ final class CallListControllerNode: ASDisplayNode {
         insets.left += layout.safeInsets.left
         insets.right += layout.safeInsets.right
         if self.mode == .navigation {
-            insets.top += 64.0
+            // Below the list's rows, which are only the settings ones while the placeholder shows.
+            self.listNode.forEachItemNode { itemNode in
+                insets.top = max(insets.top, itemNode.frame.maxY)
+            }
         }
         
         let size = layout.size
-        let contentRect = CGRect(origin: CGPoint(x: 0.0, y: insets.top), size: CGSize(width: size.width, height: size.height - insets.top - insets.bottom))
+        // In the band between the side insets when they differ (iPhone Duo's side strip); equal insets keep the full width.
+        let contentMinX: CGFloat = insets.left != insets.right ? insets.left : 0.0
+        let contentWidth: CGFloat = insets.left != insets.right ? size.width - insets.left - insets.right : size.width
+        let contentRect = CGRect(origin: CGPoint(x: contentMinX, y: insets.top), size: CGSize(width: contentWidth, height: size.height - insets.top - insets.bottom))
 
         let sideInset: CGFloat = 64.0
         
-        let emptyAnimationHeight = self.emptyAnimationSize.height
-        let emptyAnimationSpacing: CGFloat = 13.0
         let emptyTextSpacing: CGFloat = 23.0
         let emptyTextSize = self.emptyTextNode.updateLayout(CGSize(width: contentRect.width - sideInset * 2.0, height: size.height))
         let emptyButtonSize = self.emptyButtonTextNode.updateLayout(CGSize(width: contentRect.width - sideInset * 2.0, height: size.height))
+        // From Settings, when the space below the settings rows can't hold the whole placeholder (landscape, large
+        // text), the animation gives way so the text and the "Start New Call" button stay on screen.
+        let displayAnimation = self.mode != .navigation || self.emptyAnimationSize.height + 13.0 + emptyTextSize.height + emptyTextSpacing + emptyButtonSize.height <= contentRect.height
+        self.emptyAnimationNode.isHidden = !displayAnimation
+        let emptyAnimationHeight = displayAnimation ? self.emptyAnimationSize.height : 0.0
+        let emptyAnimationSpacing: CGFloat = displayAnimation ? 13.0 : 0.0
         let emptyTotalHeight = emptyAnimationHeight + emptyAnimationSpacing + emptyTextSize.height + emptyTextSpacing + emptyButtonSize.height
-        let emptyAnimationY = contentRect.minY + floorToScreenPixels((contentRect.height - emptyTotalHeight) / 2.0)
+        var emptyAnimationY = contentRect.minY + floorToScreenPixels((contentRect.height - emptyTotalHeight) / 2.0)
+        if self.mode == .navigation {
+            // Never up over the settings rows when the space below them is short (landscape, large text).
+            emptyAnimationY = max(contentRect.minY, emptyAnimationY)
+        }
         
         let textTransition = ContainedViewLayoutTransition.immediate
         textTransition.updateFrame(node: self.emptyAnimationNode, frame: CGRect(origin: CGPoint(x: contentRect.minX + (contentRect.width - self.emptyAnimationSize.width) / 2.0, y: emptyAnimationY), size: self.emptyAnimationSize))
@@ -925,13 +934,62 @@ final class CallListControllerNode: ASDisplayNode {
         let emptyButtonSpacing: CGFloat = 14.0
         let emptyButtonIconSize = (self.emptyButtonIconNode.image?.size ?? CGSize())
         let emptyButtonWidth = emptyButtonIconSize.width + emptyButtonSpacing + emptyButtonSize.width
-        let emptyButtonX = floor(contentRect.width - emptyButtonWidth) / 2.0
+        let emptyButtonX = contentRect.minX + floor(contentRect.width - emptyButtonWidth) / 2.0
         textTransition.updateFrame(node: self.emptyButtonIconNode, frame: CGRect(origin: CGPoint(x: emptyButtonX, y: emptyAnimationY + emptyAnimationHeight + emptyAnimationSpacing + emptyTextSize.height + emptyTextSpacing), size: emptyButtonIconSize))
         textTransition.updateFrame(node: self.emptyButtonTextNode, frame: CGRect(origin: CGPoint(x: emptyButtonX + emptyButtonIconSize.width + emptyButtonSpacing, y: emptyAnimationY + emptyAnimationHeight + emptyAnimationSpacing + emptyTextSize.height + emptyTextSpacing + 4.0), size: emptyButtonSize))
         
         textTransition.updateFrame(node: self.emptyButtonNode, frame: CGRect(origin: CGPoint(x: emptyButtonX, y: emptyAnimationY + emptyAnimationHeight + emptyAnimationSpacing + emptyTextSize.height + emptyTextSpacing), size: CGSize(width: emptyButtonWidth, height: 44.0)))
         
         self.emptyAnimationNode.updateLayout(size: self.emptyAnimationSize)
+    }
+    
+    /// iPhone Duo: places the new-call button at the side strip's region (in this node's coordinates), or
+    /// removes it from the strip when `region` is nil (the button is then in the navigation bar). Hidden,
+    /// in place, while editing. Appearing lays out without animating frames and fades in; a rotation or
+    /// the strip switching sides fades the old place out and the new one in.
+    func updateSideColumn(region: SideColumnRegion?, isHidden: Bool, transition: ContainedViewLayoutTransition) {
+        let change = sideColumnPlacementChange(from: self.appliedSideColumn, to: region)
+        self.appliedSideColumn = region
+        if region == nil && self.sideColumnView == nil {
+            return
+        }
+        let sideColumnView: CallListSideColumnView
+        if let current = self.sideColumnView {
+            sideColumnView = current
+        } else {
+            sideColumnView = CallListSideColumnView(frame: CGRect())
+            sideColumnView.alpha = 0.0
+            sideColumnView.pressed = { [weak self] in
+                self?.startNewCall?()
+            }
+            self.sideColumnView = sideColumnView
+            self.view.addSubview(sideColumnView)
+        }
+        if let region {
+            var frameTransition = transition
+            switch change {
+            case .appear:
+                frameTransition = .immediate
+            case .move:
+                frameTransition = .immediate
+                if case let .animated(duration, _) = transition, sideColumnView.alpha > 0.0, let snapshotView = sideColumnView.snapshotView(afterScreenUpdates: false) {
+                    snapshotView.frame = sideColumnView.frame
+                    snapshotView.isUserInteractionEnabled = false
+                    self.view.insertSubview(snapshotView, aboveSubview: sideColumnView)
+                    snapshotView.layer.animateAlpha(from: 1.0, to: 0.0, duration: duration * 0.5, removeOnCompletion: false, completion: { [weak snapshotView] _ in
+                        snapshotView?.removeFromSuperview()
+                    })
+                    sideColumnView.layer.animateAlpha(from: 0.0, to: 1.0, duration: duration * 0.5, delay: duration * 0.5)
+                }
+            case .none, .disappear, .animate:
+                break
+            }
+            frameTransition.updateFrame(view: sideColumnView, frame: region.frame)
+            sideColumnView.update(size: region.frame.size, theme: self.presentationData.theme, strings: self.presentationData.strings, transition: frameTransition)
+        }
+        let isVisible = region != nil && !isHidden
+        transition.updateAlpha(layer: sideColumnView.layer, alpha: isVisible ? 1.0 : 0.0)
+        sideColumnView.isUserInteractionEnabled = isVisible
     }
     
     func containerLayoutUpdated(_ layout: ContainerViewLayout, navigationBarHeight: CGFloat, transition: ContainedViewLayoutTransition) {
@@ -947,8 +1005,12 @@ final class CallListControllerNode: ASDisplayNode {
             inset = 0.0
         }
         if case .navigation = self.mode {
-            insets.left += inset
-            insets.right += inset
+            // iPhone Duo: a side with a strip keeps the block 16pt clear of it (the profile's section rule);
+            // without a strip both margins are today's.
+            // `max(inset, 16)`: this list has always kept 16pt, also below 320pt wide.
+            let margins = layout.listSideMargins(base: max(inset, 16.0))
+            insets.left += margins.left
+            insets.right += margins.right
             
             self.leftOverlayNode.frame = CGRect(x: 0.0, y: 0.0, width: insets.left, height: layout.size.height)
             self.rightOverlayNode.frame = CGRect(x: layout.size.width - insets.right, y: 0.0, width: insets.right, height: layout.size.height)
@@ -972,7 +1034,12 @@ final class CallListControllerNode: ASDisplayNode {
         let (duration, curve) = listViewAnimationDurationAndCurve(transition: transition)
         let updateSizeAndInsets = ListViewUpdateSizeAndInsets(size: layout.size, insets: insets, duration: duration, curve: curve)
         
-        self.listNode.transaction(deleteIndices: [], insertIndicesAndItems: [], updateIndicesAndItems: [], options: [.Synchronous, .LowLatency], scrollToItem: nil, updateSizeAndInsets: updateSizeAndInsets, stationaryItemRange: nil, updateOpaqueState: nil, completion: { _ in })
+        self.listNode.transaction(deleteIndices: [], insertIndicesAndItems: [], updateIndicesAndItems: [], options: [.Synchronous, .LowLatency], scrollToItem: nil, updateSizeAndInsets: updateSizeAndInsets, stationaryItemRange: nil, updateOpaqueState: nil, completion: { [weak self] _ in
+            // From Settings the placeholder sits below the list's rows: follow their new frames while it shows.
+            if let self, case .navigation = self.mode, !self.emptyTextNode.alpha.isZero, let (layout, navigationBarHeight) = self.containerLayout {
+                self.updateLayout(layout, navigationBarHeight: navigationBarHeight, transition: .immediate)
+            }
+        })
         
         if !self.dequeuedInitialTransitionOnLayout {
             self.dequeuedInitialTransitionOnLayout = true

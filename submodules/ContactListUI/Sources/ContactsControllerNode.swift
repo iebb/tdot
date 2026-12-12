@@ -13,6 +13,7 @@ import SearchUI
 import AppBundle
 import ContextUI
 import ChatListHeaderComponent
+import NavigationBarComponent
 import ChatListTitleView
 import ComponentFlow
 import SwiftUI
@@ -221,6 +222,20 @@ final class ContactsControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
             }*/
         }
         
+        self.contactListNode.hasContactsUpdated = { [weak self] isFirstContents in
+            guard let self, let (layout, _) = self.containerLayout else {
+                return
+            }
+            // The sort button waits for the first contact (`contactsNavigationButtons`). The bar applies its content
+            // with a scroll, as `containerLayoutUpdated` ends.
+            let transition: ContainedViewLayoutTransition = isFirstContents ? .immediate : .animated(duration: 0.2, curve: .easeInOut)
+            let _ = self.updateNavigationBar(layout: layout, transition: transition)
+            if let navigationBarComponentView = self.navigationBarView.view as? ChatListNavigationBar.View {
+                navigationBarComponentView.deferScrollApplication = false
+                navigationBarComponentView.applyCurrentScroll(transition: ComponentTransition(transition))
+            }
+        }
+
         self.contactListNode.contentScrollingEnded = { [weak self] listView in
             guard let self else {
                 return false
@@ -312,63 +327,69 @@ final class ContactsControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
         let tabsNodeIsSearch = false
         
         let title: String
-        var leftButton: AnyComponentWithIdentity<NavigationButtonComponentEnvironment>?
-        var rightButtons: [AnyComponentWithIdentity<NavigationButtonComponentEnvironment>]
-        // MARK: NAGRAM — 推入模式：左侧让给返回按钮，排序移到右侧
-        let nagramIsPushed = self.controller?.nagramIsPushed ?? false
-        
         if let selectionState = self.contactListNode.selectionState {
             title = self.presentationData.strings.Contacts_SelectedContacts(Int32(selectionState.selectedPeerIndices.count))
-            leftButton = AnyComponentWithIdentity(id: "done", component: AnyComponent(NavigationButtonComponent(
-                content: .text(title: self.presentationData.strings.Common_Done, isBold: true),
-                pressed: { [weak self] sourceView in
-                    guard let self else {
-                        return
-                    }
-                    self.contactListNode.updateSelectionState { _ in
-                        return nil
-                    }
-                }
-            )))
-            rightButtons = []
         } else {
             title = self.presentationData.strings.Contacts_Title
-            leftButton = AnyComponentWithIdentity(id: "sort", component: AnyComponent(NavigationButtonComponent(
-                content: .text(title: self.presentationData.strings.Contacts_Sort, isBold: false),
-                pressed: { [weak self] sourceView in
-                    guard let self else {
-                        return
-                    }
-                    
-                    self.controller?.presentSortMenu(sourceView: sourceView, gesture: nil)
-                }
-            )))
-            rightButtons = [AnyComponentWithIdentity(id: "add", component: AnyComponent(NavigationButtonComponent(
-                content: .icon(imageName: "Chat List/AddIcon"),
-                pressed: { [weak self] _ in
-                    guard let self else {
-                        return
-                    }
-                    self.controller?.addPressed()
-                }
-            )))]
-            // MARK: NAGRAM
-            if nagramIsPushed, let sortButton = leftButton {
-                leftButton = nil
-                rightButtons.insert(sortButton, at: 0)
-            }
         }
         
+        let buttons = contactsNavigationButtons(mode: self.controller?.mode ?? .tab, isSelecting: self.contactListNode.selectionState != nil, hasContacts: self.contactListNode.hasContacts)
+        let strings = self.presentationData.strings
+        let makeButton: (ContactsNavigationButton) -> NavigationBarComponent.Button = { [self] button in
+            switch button {
+            case .done:
+                return NavigationBarComponent.Button(id: "done",
+                    content: .text(title: strings.Common_Done, isBold: true),
+                    action: { [weak self] sourceView in
+                        guard let self else {
+                            return
+                        }
+                        self.contactListNode.updateSelectionState { _ in
+                            return nil
+                        }
+                    }
+                )
+            case .sort:
+                return NavigationBarComponent.Button(id: "sort",
+                    content: .icon(imageName: "Navigation/Sort"),
+                    overflow: NavigationBarComponent.OverflowInfo(title: strings.Contacts_Sort, iconName: nil, priority: nil),
+                    action: { [weak self] sourceView in
+                        guard let self else {
+                            return
+                        }
+                        
+                        self.controller?.presentSortMenu(sourceView: sourceView, gesture: nil)
+                    }
+                )
+            case .add:
+                return NavigationBarComponent.Button(id: "add",
+                    content: .icon(imageName: "Chat List/AddIcon"),
+                    overflow: NavigationBarComponent.OverflowInfo(title: strings.Contacts_VoiceOver_AddContact, iconName: nil, priority: nil),
+                    action: { [weak self] _ in
+                        guard let self else {
+                            return
+                        }
+                        self.controller?.addPressed()
+                    }
+                )
+            }
+        }
+        let leftButton = buttons.left.map(makeButton)
+        let rightButtons = buttons.right.map(makeButton)
+        
+        var backPressed: (() -> Void)?
+        if self.controller?.mode == .navigation {
+            backPressed = { [weak self] in
+                self?.controller?.navigationController?.popViewController(animated: true)
+            }
+        }
         let primaryContent = ChatListHeaderComponent.Content(
             title: self.presentationData.strings.Contacts_Title,
-            navigationBackTitle: nagramIsPushed ? self.presentationData.strings.Common_Back : nil, // MARK: NAGRAM
             titleComponent: nil,
             chatListTitle: NetworkStatusTitle(text: title, activity: false, hasProxy: false, connectsViaProxy: false, isPasscodeSet: false, isManuallyLocked: false, peerStatus: nil),
             leftButton: leftButton,
             rightButtons: rightButtons,
-            backPressed: nagramIsPushed ? { [weak self] in // MARK: NAGRAM
-                self?.controller?.dismiss()
-            } : nil
+            backPressed: backPressed
         )
         
         let navigationBarSize = self.navigationBarView.update(
@@ -377,9 +398,10 @@ final class ContactsControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
                 context: self.context,
                 theme: self.presentationData.theme,
                 strings: self.presentationData.strings,
-                statusBarHeight: layout.statusBarHeight ?? 0.0,
+                statusBarHeight: layout.navigationBarStatusBarHeight ?? 0.0,
                 leftInset: layout.safeInsets.left,
                 rightInset: layout.safeInsets.right,
+                trailingButtonsInset: layout.navigationBarTrailingButtonsInset,
                 search: ChatListNavigationBar.Search(isEnabled: true),
                 activeSearch: self.isSearchDisplayControllerActive,
                 primaryContent: primaryContent,
@@ -456,7 +478,7 @@ final class ContactsControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
         var headerInsets = layout.insets(options: [.input])
         headerInsets.top = navigationBarLayout.navigationHeight - navigationBarLayout.storiesInset - ChatListNavigationBar.searchScrollHeight
         
-        let innerLayout = ContainerViewLayout(size: layout.size, metrics: layout.metrics, deviceMetrics: layout.deviceMetrics, intrinsicInsets: insets, safeInsets: layout.safeInsets, additionalInsets: layout.additionalInsets, statusBarHeight: layout.statusBarHeight, inputHeight: layout.inputHeight, inputHeightIsInteractivellyChanging: layout.inputHeightIsInteractivellyChanging, inVoiceOver: layout.inVoiceOver, presentedInFormSheet: layout.presentedInFormSheet)
+        let innerLayout = ContainerViewLayout(size: layout.size, metrics: layout.metrics, deviceMetrics: layout.deviceMetrics, intrinsicInsets: insets, safeInsets: layout.safeInsets, reservedCorners: layout.reservedCorners, division: layout.division, additionalInsets: layout.additionalInsets, statusBarHeight: layout.statusBarHeight, inputHeight: layout.inputHeight, inputHeightIsInteractivellyChanging: layout.inputHeightIsInteractivellyChanging, inVoiceOver: layout.inVoiceOver, presentedInFormSheet: layout.presentedInFormSheet)
         
         if let searchDisplayController = self.searchDisplayController {
             searchDisplayController.containerLayoutUpdated(innerLayout, navigationBarHeight: navigationBarLayout.navigationHeight, transition: transition)
@@ -537,13 +559,21 @@ final class ContactsControllerNode: ASDisplayNode, ASGestureRecognizerDelegate {
                 }
             }
         }, placeholder: placeholderNode)
+        // The search results cover the list: VoiceOver must not read the list behind them.
+        self.contactListNode.accessibilityElementsHidden = true
     }
     
-    func deactivateSearch(placeholderNode: SearchBarPlaceholderNode?, animated: Bool) {
+    /// Ends the search; the returned closure animates the search bar out into `placeholderNode` and is called once the
+    /// navigation bar has been laid out without the active search.
+    func deactivateSearch(placeholderNode: SearchBarPlaceholderNode?, animated: Bool) -> (() -> Void)? {
         self.isSearchDisplayControllerActive = nil
-        if let searchDisplayController = self.searchDisplayController {
+        self.contactListNode.accessibilityElementsHidden = false
+        guard let searchDisplayController = self.searchDisplayController else {
+            return nil
+        }
+        self.searchDisplayController = nil
+        return { [weak placeholderNode] in
             searchDisplayController.deactivate(placeholder: placeholderNode, animated: animated)
-            self.searchDisplayController = nil
         }
     }
 }
@@ -563,15 +593,16 @@ private final class ContactContextExtractedContentSource: ContextExtractedConten
     }
     
     func takeView() -> ContextControllerTakeViewInfo? {
-        return ContextControllerTakeViewInfo(containingItem: .node(self.sourceNode), contentAreaInScreenSpace: UIScreen.main.bounds)
+        return ContextControllerTakeViewInfo(containingItem: .node(self.sourceNode), contentAreaInScreenSpace: mainWindowScreenBounds)
     }
     
     func putBack() -> ContextControllerPutBackViewInfo? {
-        return ContextControllerPutBackViewInfo(contentAreaInScreenSpace: UIScreen.main.bounds)
+        return ContextControllerPutBackViewInfo(contentAreaInScreenSpace: mainWindowScreenBounds)
     }
 }
 
 public func presentContactAccessPicker(context: AccountContext) {
+    #if !targetEnvironment(macCatalyst)   // the limited-access contacts picker (contactAccessPicker) is iOS 18's; macOS has no limited contacts access
     if #available(iOS 18.0, *), let rootViewController = context.sharedContext.mainWindow?.viewController?.view.window?.rootViewController {
         var dismissImpl: (() -> Void)?
         let pickerView = ContactAccessPickerHostingView(completionHandler: { [weak rootViewController] ids in
@@ -590,8 +621,10 @@ public func presentContactAccessPicker(context: AccountContext) {
             })
         }
     }
+    #endif
 }
 
+#if !targetEnvironment(macCatalyst)
 @available(iOS 18.0, *)
 struct ContactAccessPickerHostingView: View {
     @State var presented = true
@@ -611,3 +644,4 @@ struct ContactAccessPickerHostingView: View {
             }
     }
 }
+#endif

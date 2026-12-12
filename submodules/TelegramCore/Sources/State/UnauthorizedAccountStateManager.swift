@@ -1,7 +1,7 @@
 import Foundation
 import Postbox
 import SwiftSignalKit
-import TelegramApi
+internal import TelegramApi
 import MtProtoKit
 
 private final class UnauthorizedUpdateMessageService: NSObject, NetworkEngineUpdateSink {
@@ -11,7 +11,7 @@ private final class UnauthorizedUpdateMessageService: NSObject, NetworkEngineUpd
         super.init()
     }
     
-    func networkSessionDidReset() {
+    func networkSessionDidReset(valid: NetworkSessionResetValidRequests) {
     }
     
     func putNext(_ updates: [Api.Update]) {

@@ -4,7 +4,7 @@ import NagramSettings
 import Postbox
 import SwiftSignalKit
 import MtProtoKit
-import TelegramApi
+internal import TelegramApi
 import CryptoUtils
 import EncryptionProvider
 
@@ -77,6 +77,8 @@ public class UnauthorizedAccount {
     public let network: Network
     let stateManager: UnauthorizedAccountStateManager
     private let proxySettingsDisposable = MetaDisposable()
+    private let networkEngineStateDisposable = MetaDisposable()
+    private let leanSyncCoreKeyDisposable = MetaDisposable()
     
     private let updateLoginTokenPipe = ValuePipe<Void>()
     public var updateLoginTokenEvents: Signal<Void, NoError> {
@@ -197,6 +199,10 @@ public class UnauthorizedAccount {
             }
         })
         
+        // The Rust engine makes and binds its own temporary keys, so only the permanent keys are made
+        // ahead (by the engine, over whatever route works); MtProtoKit's temporary keys would only add
+        // TCP connections on a network that blocks it.
+        let prefetchedSelector: MTDatacenterAuthInfoSelector = network.engineKind == .rust ? .persistent : .ephemeralMain
         network.context.performBatchUpdates({
             var datacenterIds: [Int] = [1, 2]
             if testingEnvironment {
@@ -206,13 +212,35 @@ public class UnauthorizedAccount {
             }
             for id in datacenterIds {
                 if network.context.authInfoForDatacenter(withId: id, selector: .persistent) == nil {
-                    network.context.authInfoForDatacenter(withIdRequired: id, isCdn: false, selector: .ephemeralMain, allowUnboundEphemeralKeys: false)
+                    network.context.authInfoForDatacenter(withIdRequired: id, isCdn: false, selector: prefetchedSelector, allowUnboundEphemeralKeys: false)
                 }
             }
             network.context.beginExplicitBackupAddressDiscovery()
         })
         
+        // Nothing is authorized yet, so a permanent key the server no longer knows is replaced rather than
+        // logging anything out. Only with the Rust engine, whose logout check reaches the server over any
+        // route; MtProtoKit keeps its behaviour.
+        network.permanentKeyUnknown = { [weak network] datacenterId, authKeyId in
+            guard let network = network, network.engineKind == .rust, datacenterId == network.datacenterId else {
+                return
+            }
+            let context = network.context
+            guard context.authInfoForDatacenter(withId: datacenterId, selector: .persistent)?.authKeyId == authKeyId else {
+                return
+            }
+            Logger.shared.log("Network", "the server does not know permanent key \(authKeyId) of dc\(datacenterId) before login; making a new one")
+            context.updateAuthInfoForDatacenter(withId: datacenterId, authInfo: nil, selector: .persistent)
+            context.authInfoForDatacenter(withIdRequired: datacenterId, isCdn: false, selector: .persistent, allowUnboundEphemeralKeys: false)
+        }
+        
         self.stateManager.reset()
+
+        if !testingEnvironment {
+            // The Lean sync core's key, asked before authorization and recorded for this record's id, which the account
+            // keeps: its first launch, whose store holds no configuration yet, opens on it (`LeanSyncCoreServerKeys`).
+            self.leanSyncCoreKeyDisposable.set(recordLoginLeanSyncCoreKey(accountManager: accountManager, accountId: id, network: network).start())
+        }
 
         self.proxySettingsDisposable.set((accountManager.sharedData(keys: [SharedDataKeys.proxySettings])
         |> map { sharedData -> ProxyServerSettings? in
@@ -221,10 +249,25 @@ public class UnauthorizedAccount {
         |> distinctUntilChanged).start(next: { [weak network] activeServer in
             network?.updateProxySettings(activeServer)
         }))
+        
+        #if os(macOS)
+        // A login has no app configuration of its own: the server's kill switch reaches it through the
+        // state authorized accounts share. Live switching is macOS only, as for authorized accounts.
+        self.networkEngineStateDisposable.set((networkEngineStateView(accountManager: accountManager)
+        |> map { engineState -> String? in
+            return networkEngineRustDisabledReason(appConfiguration: .defaultValue, engineState: engineState, appVersion: networkArguments.appVersion, timestamp: Int32(Date().timeIntervalSince1970))
+        }
+        |> filter { $0 != nil }
+        |> take(1)).start(next: { [weak network] reason in
+            network?.disableRustEngine(reason: reason ?? "")
+        }))
+        #endif
     }
 
     deinit {
         self.proxySettingsDisposable.dispose()
+        self.networkEngineStateDisposable.dispose()
+        self.leanSyncCoreKeyDisposable.dispose()
     }
     
     public func changedMasterDatacenterId(accountManager: AccountManager<TelegramAccountManagerTypes>, masterDatacenterId: Int32) -> Signal<UnauthorizedAccount, NoError> {
@@ -233,16 +276,16 @@ public class UnauthorizedAccount {
         } else {
             let keychain = makeExclusiveKeychain(id: self.id, postbox: self.postbox)
             
-            return accountManager.transaction { transaction -> (LocalizationSettings?, ProxySettings?, NetworkEngineSettings?) in
-                return (transaction.getSharedData(SharedDataKeys.localizationSettings)?.get(LocalizationSettings.self), transaction.getSharedData(SharedDataKeys.proxySettings)?.get(ProxySettings.self), transaction.getSharedData(SharedDataKeys.networkEngineSettings)?.get(NetworkEngineSettings.self))
+            return accountManager.transaction { transaction -> (LocalizationSettings?, ProxySettings?, NetworkEngineInputs) in
+                return (transaction.getSharedData(SharedDataKeys.localizationSettings)?.get(LocalizationSettings.self), transaction.getSharedData(SharedDataKeys.proxySettings)?.get(ProxySettings.self), networkEngineInputs(transaction: transaction))
             }
-            |> mapToSignal { localizationSettings, proxySettings, networkEngineSettings -> Signal<(LocalizationSettings?, ProxySettings?, NetworkSettings?, AppConfiguration, NetworkEngineSettings?), NoError> in
-                return self.postbox.transaction { transaction -> (LocalizationSettings?, ProxySettings?, NetworkSettings?, AppConfiguration, NetworkEngineSettings?) in
-                    return (localizationSettings, proxySettings, transaction.getPreferencesEntry(key: PreferencesKeys.networkSettings)?.get(NetworkSettings.self), transaction.getPreferencesEntry(key: PreferencesKeys.appConfiguration)?.get(AppConfiguration.self) ?? .defaultValue, networkEngineSettings)
+            |> mapToSignal { localizationSettings, proxySettings, networkEngine -> Signal<(LocalizationSettings?, ProxySettings?, NetworkSettings?, AppConfiguration, NetworkEngineInputs), NoError> in
+                return self.postbox.transaction { transaction -> (LocalizationSettings?, ProxySettings?, NetworkSettings?, AppConfiguration, NetworkEngineInputs) in
+                    return (localizationSettings, proxySettings, transaction.getPreferencesEntry(key: PreferencesKeys.networkSettings)?.get(NetworkSettings.self), transaction.getPreferencesEntry(key: PreferencesKeys.appConfiguration)?.get(AppConfiguration.self) ?? .defaultValue, networkEngine)
                 }
             }
-            |> mapToSignal { localizationSettings, proxySettings, networkSettings, appConfiguration, networkEngineSettings -> Signal<UnauthorizedAccount, NoError> in
-                return initializedNetwork(accountId: self.id, arguments: self.networkArguments, supplementary: false, datacenterId: Int(masterDatacenterId), keychain: keychain, basePath: self.basePath, testingEnvironment: self.testingEnvironment, languageCode: localizationSettings?.primaryComponent.languageCode, proxySettings: proxySettings, networkSettings: networkSettings, networkEngineSettings: networkEngineSettings, phoneNumber: nil, useRequestTimeoutTimers: false, appConfiguration: appConfiguration)
+            |> mapToSignal { localizationSettings, proxySettings, networkSettings, appConfiguration, networkEngine -> Signal<UnauthorizedAccount, NoError> in
+                return initializedNetwork(accountId: self.id, arguments: self.networkArguments, supplementary: false, datacenterId: Int(masterDatacenterId), keychain: keychain, basePath: self.basePath, testingEnvironment: self.testingEnvironment, languageCode: localizationSettings?.primaryComponent.languageCode, proxySettings: proxySettings, networkSettings: networkSettings, networkEngine: networkEngine, phoneNumber: nil, useRequestTimeoutTimers: false, appConfiguration: appConfiguration, awaitsLaunchLead: false)
                 |> map { network in
                     let updated = UnauthorizedAccount(accountManager: accountManager, networkArguments: self.networkArguments, id: self.id, rootPath: self.rootPath, basePath: self.basePath, testingEnvironment: self.testingEnvironment, postbox: self.postbox, network: network)
                     updated.shouldBeServiceTaskMaster.set(self.shouldBeServiceTaskMaster.get())
@@ -291,15 +334,18 @@ public func accountWithId(accountManager: AccountManager<TelegramAccountManagerT
             case .error:
                 return .single(.upgrading(0.0))
             case let .postbox(postbox):
-                return accountManager.transaction { transaction -> (LocalizationSettings?, ProxySettings?, NetworkEngineSettings?) in
+                if LaunchSyncTimeline.applies(supplementary: supplementary) {
+                    LaunchSyncTimeline.forAccount(id: id.int64).mark(.postboxOpened)
+                }
+                return accountManager.transaction { transaction -> (LocalizationSettings?, ProxySettings?, NetworkEngineInputs, LeanSyncCoreSwitchInputs) in
                     var localizationSettings: LocalizationSettings?
                     if !supplementary {
                         localizationSettings = transaction.getSharedData(SharedDataKeys.localizationSettings)?.get(LocalizationSettings.self)
                     }
-                    return (localizationSettings, transaction.getSharedData(SharedDataKeys.proxySettings)?.get(ProxySettings.self), transaction.getSharedData(SharedDataKeys.networkEngineSettings)?.get(NetworkEngineSettings.self))
+                    return (localizationSettings, transaction.getSharedData(SharedDataKeys.proxySettings)?.get(ProxySettings.self), networkEngineInputs(transaction: transaction), leanSyncCoreSwitchInputs(transaction: transaction))
                 }
-                |> mapToSignal { localizationSettings, proxySettings, networkEngineSettings -> Signal<AccountResult, NoError> in
-                    return postbox.transaction { transaction -> (PostboxCoding?, LocalizationSettings?, ProxySettings?, NetworkSettings?, AppConfiguration) in
+                |> mapToSignal { localizationSettings, proxySettings, networkEngine, leanSyncCoreInputs -> Signal<AccountResult, NoError> in
+                    return postbox.transaction { transaction -> (PostboxCoding?, LocalizationSettings?, ProxySettings?, NetworkSettings?, AppConfiguration, Bool) in
                         var state = transaction.getState()
                         if state == nil, let backupData = backupData {
                             let backupState = AuthorizedAccountState(isTestingEnvironment: beginWithTestingEnvironment, masterDatacenterId: backupData.masterDatacenterId, peerId: PeerId(backupData.peerId), state: nil, invalidatedChannels: [])
@@ -325,9 +371,11 @@ public func accountWithId(accountManager: AccountManager<TelegramAccountManagerT
                         
                         let appConfig = transaction.getPreferencesEntry(key: PreferencesKeys.appConfiguration)?.get(AppConfiguration.self) ?? .defaultValue
                         
-                        return (state, localizationSettings, proxySettings, transaction.getPreferencesEntry(key: PreferencesKeys.networkSettings)?.get(NetworkSettings.self), appConfig)
+                        let useLeanSyncCore = storedUseLeanSyncCore(transaction: transaction, inputs: leanSyncCoreInputs, accountId: id.int64)
+                        
+                        return (state, localizationSettings, proxySettings, transaction.getPreferencesEntry(key: PreferencesKeys.networkSettings)?.get(NetworkSettings.self), appConfig, useLeanSyncCore)
                     }
-                    |> mapToSignal { (accountState, localizationSettings, proxySettings, networkSettings, appConfig) -> Signal<AccountResult, NoError> in
+                    |> mapToSignal { (accountState, localizationSettings, proxySettings, networkSettings, appConfig, useLeanSyncCore) -> Signal<AccountResult, NoError> in
                         let keychain = makeExclusiveKeychain(id: id, postbox: postbox)
                         
                         var useRequestTimeoutTimers: Bool = true
@@ -340,7 +388,7 @@ public func accountWithId(accountManager: AccountManager<TelegramAccountManagerT
                         if let accountState = accountState {
                             switch accountState {
                                 case let unauthorizedState as UnauthorizedAccountState:
-                                    return initializedNetwork(accountId: id, arguments: networkArguments, supplementary: supplementary, datacenterId: Int(unauthorizedState.masterDatacenterId), keychain: keychain, basePath: path, testingEnvironment: unauthorizedState.isTestingEnvironment, languageCode: localizationSettings?.primaryComponent.languageCode, proxySettings: proxySettings, networkSettings: networkSettings, networkEngineSettings: networkEngineSettings, phoneNumber: nil, useRequestTimeoutTimers: useRequestTimeoutTimers, appConfiguration: appConfig)
+                                    return initializedNetwork(accountId: id, arguments: networkArguments, supplementary: supplementary, datacenterId: Int(unauthorizedState.masterDatacenterId), keychain: keychain, basePath: path, testingEnvironment: unauthorizedState.isTestingEnvironment, languageCode: localizationSettings?.primaryComponent.languageCode, proxySettings: proxySettings, networkSettings: networkSettings, networkEngine: networkEngine, phoneNumber: nil, useRequestTimeoutTimers: useRequestTimeoutTimers, appConfiguration: appConfig, awaitsLaunchLead: false)
                                         |> map { network -> AccountResult in
                                             return .unauthorized(UnauthorizedAccount(accountManager: accountManager, networkArguments: networkArguments, id: id, rootPath: rootPath, basePath: path, testingEnvironment: unauthorizedState.isTestingEnvironment, postbox: postbox, network: network, shouldKeepAutoConnection: shouldKeepAutoConnection))
                                         }
@@ -349,9 +397,9 @@ public func accountWithId(accountManager: AccountManager<TelegramAccountManagerT
                                         return (transaction.getPeer(authorizedState.peerId) as? TelegramUser)?.phone
                                     }
                                     |> mapToSignal { phoneNumber in
-                                        return initializedNetwork(accountId: id, arguments: networkArguments, supplementary: supplementary, datacenterId: Int(authorizedState.masterDatacenterId), keychain: keychain, basePath: path, testingEnvironment: authorizedState.isTestingEnvironment, languageCode: localizationSettings?.primaryComponent.languageCode, proxySettings: proxySettings, networkSettings: networkSettings, networkEngineSettings: networkEngineSettings, phoneNumber: phoneNumber, useRequestTimeoutTimers: useRequestTimeoutTimers, appConfiguration: appConfig)
+                                        return initializedNetwork(accountId: id, arguments: networkArguments, supplementary: supplementary, datacenterId: Int(authorizedState.masterDatacenterId), keychain: keychain, basePath: path, testingEnvironment: authorizedState.isTestingEnvironment, languageCode: localizationSettings?.primaryComponent.languageCode, proxySettings: proxySettings, networkSettings: networkSettings, networkEngine: networkEngine, phoneNumber: phoneNumber, useRequestTimeoutTimers: useRequestTimeoutTimers, appConfiguration: appConfig, awaitsLaunchLead: !supplementary)
                                         |> map { network -> AccountResult in
-                                            return .authorized(Account(accountManager: accountManager, id: id, basePath: path, testingEnvironment: authorizedState.isTestingEnvironment, postbox: postbox, network: network, networkArguments: networkArguments, peerId: authorizedState.peerId, auxiliaryMethods: auxiliaryMethods, supplementary: supplementary, isSupportUser: isSupportUser))
+                                            return .authorized(Account(accountManager: accountManager, id: id, basePath: path, testingEnvironment: authorizedState.isTestingEnvironment, postbox: postbox, network: network, networkArguments: networkArguments, peerId: authorizedState.peerId, auxiliaryMethods: auxiliaryMethods, supplementary: supplementary, isSupportUser: isSupportUser, useLeanSyncCore: useLeanSyncCore))
                                         }
                                     }
                                 case _:
@@ -365,7 +413,7 @@ public func accountWithId(accountManager: AccountManager<TelegramAccountManagerT
                         let initialDatacenterId: Int = 2
                         #endif
                         
-                        return initializedNetwork(accountId: id, arguments: networkArguments, supplementary: supplementary, datacenterId: initialDatacenterId, keychain: keychain, basePath: path, testingEnvironment: beginWithTestingEnvironment, languageCode: localizationSettings?.primaryComponent.languageCode, proxySettings: proxySettings, networkSettings: networkSettings, networkEngineSettings: networkEngineSettings, phoneNumber: nil, useRequestTimeoutTimers: useRequestTimeoutTimers, appConfiguration: appConfig)
+                        return initializedNetwork(accountId: id, arguments: networkArguments, supplementary: supplementary, datacenterId: initialDatacenterId, keychain: keychain, basePath: path, testingEnvironment: beginWithTestingEnvironment, languageCode: localizationSettings?.primaryComponent.languageCode, proxySettings: proxySettings, networkSettings: networkSettings, networkEngine: networkEngine, phoneNumber: nil, useRequestTimeoutTimers: useRequestTimeoutTimers, appConfiguration: appConfig, awaitsLaunchLead: false)
                         |> map { network -> AccountResult in
                             return .unauthorized(UnauthorizedAccount(accountManager: accountManager, networkArguments: networkArguments, id: id, rootPath: rootPath, basePath: path, testingEnvironment: beginWithTestingEnvironment, postbox: postbox, network: network, shouldKeepAutoConnection: shouldKeepAutoConnection))
                         }
@@ -450,8 +498,8 @@ public struct TwoStepAuthData {
     public let loginEmailPattern: String?
 }
 
-func _internal_twoStepAuthData(_ network: Network) -> Signal<TwoStepAuthData, MTRpcError> {
-    return network.request(Api.functions.account.getPassword())
+func _internal_twoStepAuthData(_ network: Network, automaticFloodWait: Bool = true) -> Signal<TwoStepAuthData, MTRpcError> {
+    return network.request(Api.functions.account.getPassword(), automaticFloodWait: automaticFloodWait)
     |> map { config -> TwoStepAuthData in
         switch config {
             case let .password(passwordData):
@@ -583,12 +631,19 @@ func _internal_requestCreatePasskey(network: Network, id: String, clientData: St
     }
 }
 
-func _internal_deletePasskey(network: Network, id: String) -> Signal<Never, NoError> {
+func _internal_deletePasskey(network: Network, id: String) -> Signal<Bool, NoError> {
     return network.request(Api.functions.account.deletePasskey(id: id))
     |> `catch` { _ -> Signal<Api.Bool, NoError> in
         return .single(.boolFalse)
     }
-    |> ignoreValues
+    |> map { result in
+        switch result {
+        case .boolTrue:
+            return true
+        case .boolFalse:
+            return false
+        }
+    }
 }
 
 func _internal_requestPasskeyLoginData(network: Network, apiId: Int32, apiHash: String) -> Signal<String?, NoError> {
@@ -965,6 +1020,7 @@ public struct AccountRunningImportantTasks: Equatable {
         }
         
         public static let other = TaskTypes(rawValue: 1 << 0)
+        public static let walletTransfer = TaskTypes(rawValue: 1 << 1)
     }
     
     public var taskTypes: TaskTypes
@@ -1187,6 +1243,8 @@ public enum NetworkSpeedLimitedEvent {
 }
 
 public class Account {
+    private var peerRemarkObserver: NSObjectProtocol? // MARK: NAGRAM
+    private var pendingRemarkViews: [Int64: Disposable] = [:] // MARK: NAGRAM
     static let sharedQueue = Queue(name: "Account-Shared")
     
     public let id: AccountRecordId
@@ -1212,6 +1270,22 @@ public class Account {
     private var resetPeerHoleManagement: ((PeerId) -> Void)?
     
     public private(set) var pendingMessageManager: PendingMessageManager!
+#if TELEGRAM_NEWS_FEED_API
+    private let feedEventReporterValue = Atomic<FeedEventReporter?>(value: nil)
+
+    var feedEventReporter: FeedEventReporter {
+        var reporter: FeedEventReporter!
+        _ = self.feedEventReporterValue.modify { current in
+            reporter = current ?? makeFeedEventReporter(account: self)
+            return reporter
+        }
+        return reporter
+    }
+#endif
+    var storyViewRefreshContext: StoryViewRefreshContext { self.stateManager.storyViewRefreshContext }
+    let storyReactionReconciliationContext = StoryReactionReconciliationContext()
+    var storyReactionContext: StoryReactionContext { self.stateManager.storyReactionContext }
+    var storyRefreshContext: StoryRefreshContext { self.stateManager.storyRefreshContext }
     private(set) var pendingStoryManager: PendingStoryManager?
     public private(set) var pendingUpdateMessageManager: PendingUpdateMessageManager!
     private(set) var messageMediaPreuploadManager: MessageMediaPreuploadManager!
@@ -1236,6 +1310,9 @@ public class Account {
     
     public let shouldBeServiceTaskMaster = Promise<AccountServiceTaskMasterMode>()
     public let shouldKeepOnlinePresence = Promise<Bool>()
+    /// The app in the foreground, for every account it runs (`shouldKeepOnlinePresence` follows it for the primary
+    /// account only): the core path reads the stored state when it turns true.
+    public let applicationInForeground = Promise<Bool>(false)
     public let autolockReportDeadline = Promise<Int32?>()
     public let shouldExplicitelyKeepWorkerConnections = Promise<Bool>(false)
     public let shouldKeepBackgroundDownloadConnections = Promise<Bool>(false)
@@ -1260,6 +1337,7 @@ public class Account {
         return self._loggedOut.get()
     }
     
+    public let walletTransferTasksRunning = Promise<Bool>(false)
     private let _importantTasksRunning = ValuePromise<AccountRunningImportantTasks>(AccountRunningImportantTasks(taskTypes: [], pendingMessageCount: 0, pendingStoryCount: 0), ignoreRepeated: true)
     public var importantTasksRunning: Signal<AccountRunningImportantTasks, NoError> {
         return self._importantTasksRunning.get()
@@ -1277,7 +1355,7 @@ public class Account {
     public let filteredStorySubscriptionsContext: StorySubscriptionsContext?
     public let hiddenStorySubscriptionsContext: StorySubscriptionsContext?
     
-    public init(accountManager: AccountManager<TelegramAccountManagerTypes>, id: AccountRecordId, basePath: String, testingEnvironment: Bool, postbox: Postbox, network: Network, networkArguments: NetworkInitializationArguments, peerId: PeerId, auxiliaryMethods: AccountAuxiliaryMethods, supplementary: Bool, isSupportUser: Bool) {
+    public init(accountManager: AccountManager<TelegramAccountManagerTypes>, id: AccountRecordId, basePath: String, testingEnvironment: Bool, postbox: Postbox, network: Network, networkArguments: NetworkInitializationArguments, peerId: PeerId, auxiliaryMethods: AccountAuxiliaryMethods, supplementary: Bool, isSupportUser: Bool, useLeanSyncCore: Bool = false) {
         self.accountManager = accountManager
         self.id = id
         self.basePath = basePath
@@ -1290,6 +1368,8 @@ public class Account {
         self.auxiliaryMethods = auxiliaryMethods
         self.supplementary = supplementary
         self.isSupportUser = isSupportUser
+        // Once the account's record is gone, nothing still waiting on its network keeps it or this Postbox alive.
+        network.closeWhenAccountRecordIsRemoved(accountManager: accountManager, id: id)
         
         self.networkStatsContext = NetworkStatsContext(postbox: postbox)
         
@@ -1309,20 +1389,23 @@ public class Account {
         
         self.mediaReferenceRevalidationContext = MediaReferenceRevalidationContext()
         
-        self.stateManager = AccountStateManager(accountPeerId: self.peerId, accountManager: accountManager, postbox: self.postbox, network: self.network, callSessionManager: self.callSessionManager, addIsContactUpdates: { [weak self] updates in
-            self?.contactSyncManager?.addIsContactUpdates(updates)
-        }, shouldKeepOnlinePresence: self.shouldKeepOnlinePresence.get(), peerInputActivityManager: self.peerInputActivityManager, auxiliaryMethods: auxiliaryMethods)
+        self.stateManager = AccountStateManager(accountPeerId: self.peerId, accountManager: accountManager, postbox: self.postbox, network: self.network, callSessionManager: self.callSessionManager, shouldKeepOnlinePresence: self.shouldKeepOnlinePresence.get(), applicationInForeground: self.applicationInForeground.get(), peerInputActivityManager: self.peerInputActivityManager, auxiliaryMethods: auxiliaryMethods, ignoresShortSentMessages: supplementary, useLeanSyncCore: useLeanSyncCore)
         
         self.viewTracker = AccountViewTracker(account: self)
+        // The core path's follow-ups draw their sources as loading from the first commit on (M7b).
+        self.stateManager.setPendingMessageReferences(self.viewTracker.pendingMessageReferences)
         self.viewTracker.resetPeerHoleManagement = { [weak self] peerId in
             self?.resetPeerHoleManagement?(peerId)
         }
         
         self.taskManager = AccountTaskManager(
+            accountId: id,
             stateManager: self.stateManager,
             accountManager: accountManager,
-            networkArguments: networkArguments,
-            viewTracker: self.viewTracker,
+            appVersion: networkArguments.appVersion,
+            polledChannel: { [weak viewTracker = self.viewTracker] peerId in
+                return viewTracker?.polledChannel(peerId: peerId) ?? .complete()
+            },
             mediaReferenceRevalidationContext: self.mediaReferenceRevalidationContext,
             isMainApp: !supplementary,
             testingEnvironment: testingEnvironment
@@ -1370,7 +1453,9 @@ public class Account {
         
         let networkStateQueue = Queue()
         
-        let networkStateSignal = combineLatest(queue: networkStateQueue, self.stateManager.isUpdating, network.connectionStatus)
+        // `isUpdatingChatList`: on the core path the "Updating…" title ends once the catch-up's first chat-list page is
+        // current (M7 decision 4); on the old path it is `isUpdating`.
+        let networkStateSignal = combineLatest(queue: networkStateQueue, self.stateManager.isUpdatingChatList, network.connectionStatus)
         |> map { isUpdating, connectionStatus -> AccountNetworkState in
             // MARK: NAGRAM — offline fixtures have no server update cycle.
             if NagramDemoMode.isEnabled {
@@ -1404,8 +1489,25 @@ public class Account {
                     }
             }
         }
+        let launchTimeline = network.launchTimeline
         self.networkStateValue.set(networkStateSignal
-        |> distinctUntilChanged)
+        |> distinctUntilChanged
+        |> beforeNext { state -> Void in
+            // The chat list's title as it shows: every change, the first `online` clearing the launch's title.
+            guard let launchTimeline else {
+                return
+            }
+            switch state {
+            case .waitingForNetwork:
+                launchTimeline.noteNetworkState("waitingForNetwork")
+            case .connecting:
+                launchTimeline.noteNetworkState("connecting")
+            case .updating:
+                launchTimeline.noteNetworkState("updating")
+            case .online:
+                launchTimeline.noteNetworkState("online")
+            }
+        })
         
         self.networkTypeValue.set(currentNetworkType())
         let atomicCurrentNetworkType = self.atomicCurrentNetworkType
@@ -1425,6 +1527,12 @@ public class Account {
         
         let shouldBeMaster = combineLatest(self.shouldBeServiceTaskMaster.get(), postbox.isMasterClient())
         |> map { [weak self] shouldBeMaster, isMaster -> Bool in
+            if shouldBeMaster == .always {
+                launchTimeline?.mark(.masterAlways)
+            }
+            if isMaster {
+                launchTimeline?.mark(.masterClient)
+            }
             if shouldBeMaster == .always && !isMaster {
                 self?.postbox.becomeMasterClient()
             }
@@ -1443,7 +1551,7 @@ public class Account {
             
             if value {
                 Logger.shared.log("Account", "Became master")
-                let data = managedServiceViews(accountPeerId: peerId, network: network, postbox: postbox, stateManager: strongSelf.stateManager, pendingMessageManager: strongSelf.pendingMessageManager)
+                let data = managedServiceViews(accountPeerId: peerId, network: network, postbox: postbox, stateManager: strongSelf.stateManager, pendingMessageManager: strongSelf.pendingMessageManager, pendingReferences: strongSelf.viewTracker.pendingMessageReferences)
                 
                 let resetPeerHoles = data.resetPeerHoles
                 strongSelf.resetPeerHoleManagement = { peerId in
@@ -1463,18 +1571,25 @@ public class Account {
         }))
         
         self.managedOperationsDisposable.add(managedSecretChatOutgoingOperations(auxiliaryMethods: auxiliaryMethods, postbox: self.postbox, network: self.network, accountPeerId: peerId, mode: .all).start())
-        self.managedOperationsDisposable.add(managedCloudChatRemoveMessagesOperations(postbox: self.postbox, network: self.network, stateManager: self.stateManager).start())
+        self.managedOperationsDisposable.add(managedCloudChatRemoveMessagesOperations(postbox: self.postbox, network: self.network, stateManager: self.stateManager, mainApp: !supplementary).start())
         self.managedOperationsDisposable.add(managedAutoremoveMessageOperations(network: self.network, postbox: self.postbox, isRemove: true).start())
         self.managedOperationsDisposable.add(managedAutoremoveMessageOperations(network: self.network, postbox: self.postbox, isRemove: false).start())
         self.managedOperationsDisposable.add(managedAutoexpireStoryOperations(network: self.network, postbox: self.postbox).start())
         self.managedOperationsDisposable.add(managedPeerTimestampAttributeOperations(network: self.network, postbox: self.postbox).start())
         self.managedOperationsDisposable.add(managedPendingWalletTransferMessages(postbox: self.postbox).start())
-        self.managedOperationsDisposable.add(managedSynchronizeViewStoriesOperations(postbox: self.postbox, network: self.network, stateManager: self.stateManager).start())
-        self.managedOperationsDisposable.add(managedSynchronizePeerStoriesOperations(postbox: self.postbox, network: self.network, stateManager: self.stateManager).start())
+        self.managedOperationsDisposable.add(managedSynchronizeViewStoriesOperations(postbox: self.postbox, network: self.network, stateManager: self.stateManager, mainApp: !supplementary).start())
+        self.managedOperationsDisposable.add(managedSynchronizePeerStoriesOperations(postbox: self.postbox, network: self.network, stateManager: self.stateManager, mainApp: !supplementary).start())
         self.managedOperationsDisposable.add(managedLocalTypingActivities(activities: self.localInputActivityManager.allActivities(), postbox: self.stateManager.postbox, network: self.stateManager.network, accountPeerId: self.stateManager.accountPeerId).start())
         
         let extractedExpr1: [Signal<AccountRunningImportantTasks, NoError>] = [
-            managedSynchronizeChatInputStateOperations(postbox: self.postbox, network: self.network, messageMediaPreuploadManager: self.messageMediaPreuploadManager, auxiliaryMethods: self.auxiliaryMethods) |> map { inputStates in
+            self.walletTransferTasksRunning.get() |> map { hasTasks in
+                return AccountRunningImportantTasks(
+                    taskTypes: hasTasks ? .walletTransfer : [],
+                    pendingMessageCount: 0,
+                    pendingStoryCount: 0
+                )
+            },
+            managedSynchronizeChatInputStateOperations(postbox: self.postbox, network: self.network, messageMediaPreuploadManager: self.messageMediaPreuploadManager, auxiliaryMethods: self.auxiliaryMethods, stateManager: supplementary ? nil : self.stateManager) |> map { inputStates in
                 return AccountRunningImportantTasks(
                     taskTypes: inputStates ? .other : [],
                     pendingMessageCount: 0,
@@ -1547,14 +1662,18 @@ public class Account {
         #if os(macOS)
         // The live kill switch is macOS only. On iOS the engine changes only through the Debug Settings
         // switch; mtproto_engine_rust_disabled is honoured when the network starts (resolveNetworkEngine).
-        self.managedOperationsDisposable.add((postbox.preferencesView(keys: [PreferencesKeys.appConfiguration])
-        |> map { view -> Bool in
-            let appConfiguration = view.values[PreferencesKeys.appConfiguration]?.get(AppConfiguration.self) ?? .defaultValue
-            return networkEngineRustDisabled(appConfiguration: appConfiguration)
+        // Once the account has a configuration of its own, other accounts' values no longer count.
+        let appConfigurationView = postbox.preferencesView(keys: [PreferencesKeys.appConfiguration])
+        |> map { view -> AppConfiguration in
+            return view.values[PreferencesKeys.appConfiguration]?.get(AppConfiguration.self) ?? .defaultValue
         }
-        |> distinctUntilChanged
-        |> filter { $0 }).start(next: { _ in
-            network.disableRustEngine(reason: "mtproto_engine_rust_disabled")
+        self.managedOperationsDisposable.add((combineLatest(appConfigurationView, networkEngineStateView(accountManager: accountManager))
+        |> map { appConfiguration, engineState -> String? in
+            return networkEngineRustDisabledReason(appConfiguration: appConfiguration, engineState: engineState, appVersion: networkArguments.appVersion, timestamp: Int32(Date().timeIntervalSince1970))
+        }
+        |> filter { $0 != nil }
+        |> take(1)).start(next: { reason in
+            network.disableRustEngine(reason: reason ?? "")
         }))
         #endif
         if !supplementary {
@@ -1580,6 +1699,15 @@ public class Account {
             }
         })
         
+        // MARK: NAGRAM — Also resolve migrations cached before this installation received its remarks.
+        if !supplementary {
+            self.peerRemarkObserver = NotificationCenter.default.addObserver(forName: .nagramPeerRemarksDidChange, object: nil, queue: nil) { [weak self] notification in
+                guard notification.userInfo?["accountPeerId"] as? Int64 == peerId.toInt64() else { return }
+                self?.refreshPeerRemarkMigrations()
+            }
+            self.refreshPeerRemarkMigrations()
+        }
+
         self.stateManager.updateConfigRequested = { [weak self] in
             self?.restartConfigurationUpdates()
             self?.taskManager?.reloadAppConfiguration()
@@ -1595,7 +1723,25 @@ public class Account {
         #endif*/
     }
     
+    // MARK: NAGRAM — Share the normal peer view and its throttled full-data request.
+    private func refreshPeerRemarkMigrations() {
+        serviceQueue.async { [weak self] in
+            guard let self else { return }
+            refreshCachedPeerRemarkMigrations(postbox: self.postbox, accountPeerId: self.peerId)
+            let pending = NagramSettings.shared.pendingPeerRemarkDeletions(accountPeerId: self.peerId.toInt64())
+            for id in self.pendingRemarkViews.keys where !pending.contains(id) {
+                self.pendingRemarkViews.removeValue(forKey: id)?.dispose()
+            }
+            for id in pending where self.pendingRemarkViews[id] == nil {
+                self.pendingRemarkViews[id] = self.viewTracker.peerView(PeerId(id)).start()
+            }
+        }
+    }
+
     deinit {
+        // MARK: NAGRAM
+        if let peerRemarkObserver { NotificationCenter.default.removeObserver(peerRemarkObserver) }
+        for view in pendingRemarkViews.values { view.dispose() }
         self.managedContactsDisposable.dispose()
         self.managedStickerPacksDisposable.dispose()
         self.managedServiceViewsDisposable.dispose()
@@ -1611,6 +1757,7 @@ public class Account {
     }
     
     private func postSmallLogIfNeeded() {
+        #if !os(macOS)
         let timestamp = CFAbsoluteTimeGetCurrent()
         if self.lastSmallLogPostTimestamp == nil || self.lastSmallLogPostTimestamp! < timestamp - 30.0 {
             self.lastSmallLogPostTimestamp = timestamp
@@ -1631,6 +1778,7 @@ public class Account {
                 }
             }).start())
         }
+        #endif
     }
     
     public func resetStateManagement() {
@@ -1745,13 +1893,17 @@ public func setupAccount(_ account: Account, fetchCachedResourceRepresentation: 
     account.pendingUpdateMessageManager.transformOutgoingMessageMedia = transformOutgoingMessageMedia
 }
 
+/// The notification extension's manager. Its `standalonePollDifference` runs on the Lean sync core
+/// (`.notificationExtension`) when `useLeanSyncCore` says so, or, when nil, when the stored switch does (the account's
+/// key, the app's override), as the app's manager reads it.
 public func standaloneStateManager(
     accountManager: AccountManager<TelegramAccountManagerTypes>,
     networkArguments: NetworkInitializationArguments,
     id: AccountRecordId,
     encryptionParameters: ValueBoxEncryptionParameters,
     rootPath: String,
-    auxiliaryMethods: AccountAuxiliaryMethods
+    auxiliaryMethods: AccountAuxiliaryMethods,
+    useLeanSyncCore: Bool? = nil
 ) -> Signal<AccountStateManager?, NoError> {
     let path = "\(rootPath)/\(accountRecordIdPathName(id))"
 
@@ -1785,20 +1937,20 @@ public func standaloneStateManager(
         case let .postbox(postbox):
             Logger.shared.log("StandaloneStateManager", "Received postbox: valid")
             
-            return accountManager.transaction { transaction -> (LocalizationSettings?, ProxySettings?, NetworkEngineSettings?) in
-                return (nil, transaction.getSharedData(SharedDataKeys.proxySettings)?.get(ProxySettings.self), transaction.getSharedData(SharedDataKeys.networkEngineSettings)?.get(NetworkEngineSettings.self))
+            return accountManager.transaction { transaction -> (LocalizationSettings?, ProxySettings?, NetworkEngineInputs, LeanSyncCoreSwitchInputs) in
+                return (nil, transaction.getSharedData(SharedDataKeys.proxySettings)?.get(ProxySettings.self), networkEngineInputs(transaction: transaction), leanSyncCoreSwitchInputs(transaction: transaction))
             }
-            |> mapToSignal { localizationSettings, proxySettings, networkEngineSettings -> Signal<AccountStateManager?, NoError> in
+            |> mapToSignal { localizationSettings, proxySettings, networkEngine, leanSyncCoreInputs -> Signal<AccountStateManager?, NoError> in
                 Logger.shared.log("StandaloneStateManager", "Received settings")
                 
-                return postbox.transaction { transaction -> (PostboxCoding?, LocalizationSettings?, ProxySettings?, NetworkSettings?) in
+                return postbox.transaction { transaction -> (PostboxCoding?, LocalizationSettings?, ProxySettings?, NetworkSettings?, Bool) in
                     Logger.shared.log("StandaloneStateManager", "Getting state")
                     
                     let state = transaction.getState()
 
-                    return (state, localizationSettings, proxySettings, transaction.getPreferencesEntry(key: PreferencesKeys.networkSettings)?.get(NetworkSettings.self))
+                    return (state, localizationSettings, proxySettings, transaction.getPreferencesEntry(key: PreferencesKeys.networkSettings)?.get(NetworkSettings.self), useLeanSyncCore ?? storedUseLeanSyncCore(transaction: transaction, inputs: leanSyncCoreInputs, accountId: id.int64))
                 }
-                |> mapToSignal { accountState, localizationSettings, proxySettings, networkSettings -> Signal<AccountStateManager?, NoError> in
+                |> mapToSignal { accountState, localizationSettings, proxySettings, networkSettings, useLeanSyncCore -> Signal<AccountStateManager?, NoError> in
                     Logger.shared.log("StandaloneStateManager", "Received state")
                     
                     let keychain = makeExclusiveKeychain(id: id, postbox: postbox)
@@ -1832,10 +1984,11 @@ public func standaloneStateManager(
                                     languageCode: localizationSettings?.primaryComponent.languageCode,
                                     proxySettings: proxySettings,
                                     networkSettings: networkSettings,
-                                    networkEngineSettings: networkEngineSettings,
+                                    networkEngine: networkEngine,
                                     phoneNumber: phoneNumber,
                                     useRequestTimeoutTimers: false,
-                                    appConfiguration: .defaultValue
+                                    appConfiguration: .defaultValue,
+                                    awaitsLaunchLead: false
                                 )
                                 |> map { [postbox] network -> AccountStateManager? in
                                     Logger.shared.log("StandaloneStateManager", "received network")
@@ -1874,11 +2027,11 @@ public func standaloneStateManager(
                                         postbox: postbox,
                                         network: network,
                                         callSessionManager: nil,
-                                        addIsContactUpdates: { _ in
-                                        },
                                         shouldKeepOnlinePresence: .single(false),
                                         peerInputActivityManager: nil,
-                                        auxiliaryMethods: auxiliaryMethods
+                                        auxiliaryMethods: auxiliaryMethods,
+                                        ignoresShortSentMessages: true,
+                                        useLeanSyncCore: useLeanSyncCore
                                     )
                                 }
                             }

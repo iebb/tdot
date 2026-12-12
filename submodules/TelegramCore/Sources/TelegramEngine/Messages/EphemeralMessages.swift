@@ -1,7 +1,7 @@
 import Foundation
 import Postbox
 import SwiftSignalKit
-import TelegramApi
+internal import TelegramApi
 
 private struct PreparedEphemeralMessageSend {
     let peerId: PeerId
@@ -33,6 +33,29 @@ func generateEphemeralLocalMessageId(peerId: PeerId, transaction: Transaction, n
             return messageId
         }
     }
+}
+
+/// The chats that may hold an ephemeral message marked as sending (`PreferencesKeys.pendingEphemeralSendPeers`), so
+/// that the launch sweep reads only them. A superset is harmless; a missing chat leaves its message sending for good,
+/// so every write that stores the `.sending` state records its chat in the same transaction
+/// (`markPendingEphemeralSend`). No entry means the sweep has never run on this store: it then scans every chat.
+struct PendingEphemeralSendPeers: Codable, Equatable {
+    var peerIds: [Int64]
+}
+
+func markPendingEphemeralSend(transaction: Transaction, peerId: PeerId) {
+    transaction.updatePreferencesEntry(key: PreferencesKeys.pendingEphemeralSendPeers, { entry in
+        // Without an entry the next sweep scans every chat anyway; creating one here would narrow it to this chat.
+        guard let entry, var current = entry.get(PendingEphemeralSendPeers.self) else {
+            return entry
+        }
+        let value = peerId.toInt64()
+        if current.peerIds.contains(value) {
+            return entry
+        }
+        current.peerIds.append(value)
+        return PreferencesEntry(current)
+    })
 }
 
 private func generateEphemeralOutgoingRandomId(_ current: Int64? = nil) -> Int64 {
@@ -125,31 +148,8 @@ private func preparedEphemeralReply(replyTo replySubject: EngineMessageReplySubj
         replyFlags |= 1 << 1
     }
 
-    var quoteText: String?
-    var quoteEntities: [Api.MessageEntity]?
-    var quoteOffset: Int32?
-    if let replyQuote = replySubject.quote {
-        quoteText = replyQuote.text
-        replyFlags |= 1 << 2
-
-        if !replyQuote.entities.isEmpty {
-            var associatedPeers = SimpleDictionary<PeerId, Peer>()
-            for entity in replyQuote.entities {
-                for associatedPeerId in entity.associatedPeerIds {
-                    if associatedPeers[associatedPeerId] == nil, let associatedPeer = transaction.getPeer(associatedPeerId) {
-                        associatedPeers[associatedPeerId] = associatedPeer
-                    }
-                }
-            }
-            quoteEntities = apiEntitiesFromMessageTextEntities(replyQuote.entities, associatedPeers: associatedPeers)
-            replyFlags |= 1 << 3
-        }
-
-        quoteOffset = replyQuote.offset.flatMap { Int32(clamping: $0) }
-        if quoteOffset != nil {
-            replyFlags |= 1 << 4
-        }
-    }
+    let quoteFields = apiReplyQuoteFields(replySubject.quote, peer: { transaction.getPeer($0) })
+    replyFlags |= quoteFields.flags
 
     var replyTodoItemId: Int32?
     var replyPollOption: Buffer?
@@ -166,7 +166,7 @@ private func preparedEphemeralReply(replyTo replySubject: EngineMessageReplySubj
 
     let threadMessageId = topMsgId.flatMap { MessageId(peerId: peerId, namespace: Namespaces.Message.Cloud, id: $0) }
     return (
-        .inputReplyToMessage(.init(flags: replyFlags, replyToMsgId: replySubject.messageId.id, topMsgId: topMsgId, replyToPeerId: replyToPeerId, quoteText: quoteText, quoteEntities: quoteEntities, quoteOffset: quoteOffset, monoforumPeerId: nil, todoItemId: replyTodoItemId, pollOption: replyPollOption)),
+        .inputReplyToMessage(.init(flags: replyFlags, replyToMsgId: replySubject.messageId.id, topMsgId: topMsgId, replyToPeerId: replyToPeerId, quoteText: quoteFields.text, quoteEntities: quoteFields.entities, quoteOffset: quoteFields.offset, monoforumPeerId: nil, todoItemId: replyTodoItemId, pollOption: replyPollOption, quoteRich: quoteFields.rich)),
         ReplyMessageAttribute(messageId: replySubject.messageId, threadMessageId: threadMessageId, quote: replySubject.quote, isQuote: replySubject.quote != nil, innerSubject: replySubject.innerSubject)
     )
 }
@@ -204,6 +204,7 @@ private func enqueueEphemeralTextMessage(account: Account, peerId: PeerId, botPe
         let timestamp = Int32(account.network.context.globalTime())
         let message = makeEphemeralStoreMessage(id: localId, accountPeerId: account.peerId, botPeerId: botPeerId, randomId: randomId, timestamp: timestamp, text: text, entities: entities, threadId: threadId, replyAttribute: reply?.attribute, state: .sending)
         let _ = transaction.addMessages([message], location: .Random)
+        markPendingEphemeralSend(transaction: transaction, peerId: peerId)
 
         return localId
     }
@@ -226,7 +227,7 @@ private func preparedEphemeralMessageSend(account: Account, messageId: MessageId
 
         let replySubject: EngineMessageReplySubject?
         if let replyAttribute = currentMessage.attributes.first(where: { $0 is ReplyMessageAttribute }) as? ReplyMessageAttribute {
-            replySubject = EngineMessageReplySubject(messageId: replyAttribute.messageId, quote: replyAttribute.quote, innerSubject: replyAttribute.innerSubject)
+            replySubject = resentReplySubject(replyAttribute)
         } else {
             replySubject = nil
         }
@@ -236,6 +237,7 @@ private func preparedEphemeralMessageSend(account: Account, messageId: MessageId
             transaction.updateMessage(messageId, update: { currentMessage in
                 return .update(ephemeralOutgoingStoreMessageWithUpdatedState(currentMessage, state: .sending))
             })
+            markPendingEphemeralSend(transaction: transaction, peerId: messageId.peerId)
         }
 
         return PreparedEphemeralMessageSend(peerId: messageId.peerId, localId: messageId, botPeerId: outgoingAttribute.botPeerId, randomId: outgoingAttribute.randomId, inputPeer: inputPeer, inputUser: inputUser, replyTo: reply?.apiReplyTo, message: currentMessage, isWelcomeTemplate: outgoingAttribute.isWelcomeTemplate)
@@ -304,8 +306,16 @@ private func updatesWithoutWelcomeMessage(_ updates: Api.Updates, messageId: Mes
 
 func _internal_failStaleEphemeralOutgoingMessages(postbox: Postbox) -> Signal<Void, NoError> {
     return postbox.transaction { transaction -> Void in
+        let pendingEntry = transaction.getPreferencesEntry(key: PreferencesKeys.pendingEphemeralSendPeers)?.get(PendingEphemeralSendPeers.self)
+        let peerIds: Set<PeerId>
+        if let pendingEntry {
+            peerIds = Set(pendingEntry.peerIds.map(PeerId.init))
+        } else {
+            peerIds = Set(transaction.chatListGetAllPeerIds())
+        }
+
         var messageIds: [MessageId] = []
-        for peerId in Set(transaction.chatListGetAllPeerIds()) {
+        for peerId in peerIds {
             for namespace in [Namespaces.Message.EphemeralLocal, Namespaces.Message.WelcomeMessageLocal] {
                 transaction.scanMessageAttributes(peerId: peerId, namespace: namespace, limit: Int.max, { id, attributes in
                     if attributes.contains(where: { attribute in
@@ -326,6 +336,11 @@ func _internal_failStaleEphemeralOutgoingMessages(postbox: Postbox) -> Signal<Vo
             transaction.updateMessage(messageId, update: { currentMessage in
                 return .update(ephemeralOutgoingStoreMessageWithUpdatedState(currentMessage, state: .failed))
             })
+        }
+
+        // Nothing is sending any more, so no chat needs the next launch's sweep.
+        if pendingEntry == nil || pendingEntry?.peerIds.isEmpty == false {
+            transaction.setPreferencesEntry(key: PreferencesKeys.pendingEphemeralSendPeers, value: PreferencesEntry(PendingEphemeralSendPeers(peerIds: [])))
         }
     }
 }
@@ -482,7 +497,7 @@ private func performPreparedEphemeralMessageSend(account: Account, prepared: Pre
         case let .text(text):
             media = nil
             if let richTextAttribute = prepared.message.attributes.first(where: { $0 is RichTextMessageAttribute }) as? RichTextMessageAttribute {
-                richMessage = richTextAttribute.apiInputRichMessage()
+                richMessage = richTextAttribute.apiInputRichMessage(users: apiInputRichMessageUsers(richTextAttribute.instantPage, peer: { prepared.message.peers[$0] }))
                 flags |= (1 << 4)
             } else {
                 richMessage = nil

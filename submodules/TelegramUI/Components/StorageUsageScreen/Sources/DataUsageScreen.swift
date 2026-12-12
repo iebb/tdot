@@ -13,6 +13,7 @@ import MultilineTextComponent
 import EmojiStatusComponent
 import Markdown
 import ContextUI
+import AlertComponent
 import AnimatedAvatarSetNode
 import AvatarNode
 import RadialStatusNode
@@ -41,6 +42,7 @@ final class DataUsageScreenComponent: Component {
     let overNavigationContainer: UIView
     let statsSet: StatsSet
     let mediaAutoDownloadSettings: MediaAutoDownloadSettings
+    let showsCellularAutoDownloadSettings: Bool
     let makeAutodownloadSettingsController: (Bool) -> ViewController
     
     init(
@@ -48,12 +50,14 @@ final class DataUsageScreenComponent: Component {
         overNavigationContainer: UIView,
         statsSet: StatsSet,
         mediaAutoDownloadSettings: MediaAutoDownloadSettings,
+        showsCellularAutoDownloadSettings: Bool,
         makeAutodownloadSettingsController: @escaping (Bool) -> ViewController
     ) {
         self.context = context
         self.overNavigationContainer = overNavigationContainer
         self.statsSet = statsSet
         self.mediaAutoDownloadSettings = mediaAutoDownloadSettings
+        self.showsCellularAutoDownloadSettings = showsCellularAutoDownloadSettings
         self.makeAutodownloadSettingsController = makeAutodownloadSettingsController
     }
     
@@ -65,6 +69,9 @@ final class DataUsageScreenComponent: Component {
             return false
         }
         if lhs.mediaAutoDownloadSettings != rhs.mediaAutoDownloadSettings {
+            return false
+        }
+        if lhs.showsCellularAutoDownloadSettings != rhs.showsCellularAutoDownloadSettings {
             return false
         }
         return true
@@ -443,10 +450,6 @@ final class DataUsageScreenComponent: Component {
                 
                 headerOffset = min(headerOffset, minOffset)
                 
-                let animatedTransition = ComponentTransition(animation: .curve(duration: 0.2, curve: .easeInOut))
-                
-                let navigationButtonAlpha: CGFloat = scrollBounds.minY >= navigationMetrics.navigationHeight ? 0.0 : 1.0
-                
                 transition.setBounds(view: self.headerOffsetContainer, bounds: CGRect(origin: CGPoint(x: 0.0, y: headerOffset), size: self.headerOffsetContainer.bounds.size))
                 
                 let headerContentsAlpha: CGFloat
@@ -454,10 +457,6 @@ final class DataUsageScreenComponent: Component {
                 headerContentsAlpha = min(1.0, max(0.0, offsetFraction))
                 
                 transition.setAlpha(view: self.headerContentContainer, alpha: headerContentsAlpha)
-                
-                if let controller = self.controller?(), let backButtonNode = controller.navigationBar?.backButtonNode {
-                    backButtonNode.updateManualAlpha(alpha: navigationButtonAlpha, transition: animatedTransition.containedViewLayoutTransition)
-                }
             }
         }
         
@@ -542,6 +541,10 @@ final class DataUsageScreenComponent: Component {
             
             let topInset: CGFloat = 19.0
             let sideInset: CGFloat = 16.0 + environment.safeInsets.left
+            // iPhone Duo: one side's safe inset is the side strip, so the right margin is its own and centered
+            // content is centered in the band between the insets. With equal insets both are the old values.
+            let rightSideInset: CGFloat = 16.0 + environment.safeInsets.right
+            let bandCenterX: CGFloat = environment.safeInsets.left + (availableSize.width - environment.safeInsets.left - environment.safeInsets.right) / 2.0
             
             let bottomInset: CGFloat = environment.safeInsets.bottom
             
@@ -691,7 +694,7 @@ final class DataUsageScreenComponent: Component {
                 environment: {},
                 containerSize: CGSize(width: availableSize.width, height: 60.0)
             )
-            let pieChartFrame = CGRect(origin: CGPoint(x: 0.0, y: contentHeight), size: pieChartSize)
+            let pieChartFrame = CGRect(origin: CGPoint(x: bandCenterX - availableSize.width / 2.0, y: contentHeight), size: pieChartSize)
             if let pieChartComponentView = self.pieChartView.view {
                 if pieChartComponentView.superview == nil {
                     self.headerContentContainer.addSubview(pieChartComponentView)
@@ -778,9 +781,10 @@ final class DataUsageScreenComponent: Component {
                 environment: {},
                 containerSize: CGSize(width: floor((availableSize.width) / 0.8), height: 100.0)
             )
-            let headerViewFrame = CGRect(origin: CGPoint(x: floor((availableSize.width - headerViewSize.width) / 2.0), y: contentHeight), size: headerViewSize)
+            let headerViewFrame = CGRect(origin: CGPoint(x: floor(bandCenterX - headerViewSize.width / 2.0), y: contentHeight), size: headerViewSize)
             if let headerComponentView = self.headerView.view {
                 if headerComponentView.superview == nil {
+                    headerComponentView.accessibilityTraits = .header
                     self.headerOffsetContainer.addSubview(headerComponentView)
                 }
                 transition.setPosition(view: headerComponentView, position: headerViewFrame.center)
@@ -818,9 +822,9 @@ final class DataUsageScreenComponent: Component {
                     linkAttribute: { _ in nil }
                 )), horizontalAlignment: .center, maximumNumberOfLines: 0)),
                 environment: {},
-                containerSize: CGSize(width: availableSize.width - sideInset * 2.0 - 15.0 * 2.0, height: 10000.0)
+                containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset - 15.0 * 2.0, height: 10000.0)
             )
-            let headerDescriptionFrame = CGRect(origin: CGPoint(x: floor((availableSize.width - headerDescriptionSize.width) / 2.0), y: contentHeight), size: headerDescriptionSize)
+            let headerDescriptionFrame = CGRect(origin: CGPoint(x: floor(bandCenterX - headerDescriptionSize.width / 2.0), y: contentHeight), size: headerDescriptionSize)
             if let headerDescriptionComponentView = self.headerDescriptionView.view {
                 if headerDescriptionComponentView.superview == nil {
                     self.headerContentContainer.addSubview(headerDescriptionComponentView)
@@ -839,7 +843,7 @@ final class DataUsageScreenComponent: Component {
                     
                     let chartTotalLabelSize = chartTotalLabelView.bounds.size
                     let chartAreaHeight: CGFloat = 100.0
-                    let totalLabelFrame = CGRect(origin: CGPoint(x: floor((availableSize.width - chartTotalLabelSize.width) / 2.0), y: pieChartFrame.minY + floor((chartAreaHeight - chartTotalLabelSize.height) / 2.0)), size: chartTotalLabelSize)
+                    let totalLabelFrame = CGRect(origin: CGPoint(x: floor(bandCenterX - chartTotalLabelSize.width / 2.0), y: pieChartFrame.minY + floor((chartAreaHeight - chartTotalLabelSize.height) / 2.0)), size: chartTotalLabelSize)
                     transition.setFrame(view: chartTotalLabelView, frame: totalLabelFrame)
                 }
             } else {
@@ -911,9 +915,9 @@ final class DataUsageScreenComponent: Component {
                         self.state?.updated(transition: ComponentTransition(animation: .curve(duration: 0.4, curve: .spring)).withUserData(AnimationHint(value: .modeChanged)))
                     })),
                 environment: {},
-                containerSize: CGSize(width: availableSize.width - (environment.safeInsets.left + 36.0) * 2.0, height: 100.0)
+                containerSize: CGSize(width: availableSize.width - 36.0 * 2.0 - environment.safeInsets.left - environment.safeInsets.right, height: 100.0)
             )
-            let segmentedControlFrame = CGRect(origin: CGPoint(x: floor((availableSize.width - segmentedSize.width) * 0.5), y: contentHeight), size: segmentedSize)
+            let segmentedControlFrame = CGRect(origin: CGPoint(x: floor(bandCenterX - segmentedSize.width * 0.5), y: contentHeight), size: segmentedSize)
             if let segmentedControlComponentView = self.segmentedControlView.view {
                 if segmentedControlComponentView.superview == nil {
                     self.headerOffsetContainer.addSubview(segmentedControlComponentView)
@@ -943,7 +947,7 @@ final class DataUsageScreenComponent: Component {
                     }
                 )),
                 environment: {},
-                containerSize: CGSize(width: availableSize.width - sideInset * 2.0, height: .greatestFiniteMagnitude)
+                containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset, height: .greatestFiniteMagnitude)
             )
             if let categoriesComponentView = self.categoriesView.view {
                 if categoriesComponentView.superview == nil {
@@ -964,7 +968,7 @@ final class DataUsageScreenComponent: Component {
                     linkAttribute: { _ in nil }
                 )), maximumNumberOfLines: 0)),
                 environment: {},
-                containerSize: CGSize(width: availableSize.width - sideInset * 2.0 - 15.0 * 2.0, height: 10000.0)
+                containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset - 15.0 * 2.0, height: 10000.0)
             )
             let categoriesDescriptionFrame = CGRect(origin: CGPoint(x: sideInset + 15.0, y: contentHeight), size: categoriesDescriptionSize)
             if let categoriesDescriptionComponentView = self.categoriesDescriptionView.view {
@@ -996,12 +1000,13 @@ final class DataUsageScreenComponent: Component {
                     linkAttribute: { _ in nil }
                 )), maximumNumberOfLines: 0)),
                 environment: {},
-                containerSize: CGSize(width: availableSize.width - sideInset * 2.0 - 15.0 * 2.0, height: 10000.0)
+                containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset - 15.0 * 2.0, height: 10000.0)
             )
             let totalCategoriesTitleFrame = CGRect(origin: CGPoint(x: sideInset + 15.0, y: contentHeight), size: totalCategoriesTitleSize)
             if let totalCategoriesTitleComponentView = self.totalCategoriesTitleView.view {
                 if totalCategoriesTitleComponentView.superview == nil {
                     totalCategoriesTitleComponentView.layer.anchorPoint = CGPoint()
+                    totalCategoriesTitleComponentView.accessibilityTraits = .header
                     self.scrollContainerView.addSubview(totalCategoriesTitleComponentView)
                 }
                 
@@ -1021,7 +1026,7 @@ final class DataUsageScreenComponent: Component {
                     toggleCategoryExpanded: nil
                 )),
                 environment: {},
-                containerSize: CGSize(width: availableSize.width - sideInset * 2.0, height: .greatestFiniteMagnitude)
+                containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset, height: .greatestFiniteMagnitude)
             )
             if let totalCategoriesComponentView = self.totalCategoriesView.view {
                 if totalCategoriesComponentView.superview == nil {
@@ -1033,9 +1038,20 @@ final class DataUsageScreenComponent: Component {
             contentHeight += totalCategoriesSize.height
             contentHeight += 40.0
             
+            // The Mobile tab links to cellular auto-download only on a device that has cellular.
+            let showsAutoDownloadSettings: Bool
+            switch self.selectedStats {
+            case .all:
+                showsAutoDownloadSettings = false
+            case .mobile:
+                showsAutoDownloadSettings = component.showsCellularAutoDownloadSettings
+            case .wifi:
+                showsAutoDownloadSettings = true
+            }
+            
             var autoDownloadSettingsContentHeight: CGFloat = 0.0
             let autoDownloadSettingsSize: CGSize
-            if case .all = self.selectedStats, let autoDownloadSettingsComponentView = self.autoDownloadSettingsView.view {
+            if !showsAutoDownloadSettings, let autoDownloadSettingsComponentView = self.autoDownloadSettingsView.view {
                 autoDownloadSettingsSize = autoDownloadSettingsComponentView.bounds.size
             } else {
                 autoDownloadSettingsSize = self.autoDownloadSettingsView.update(
@@ -1055,7 +1071,7 @@ final class DataUsageScreenComponent: Component {
                         }
                     )),
                     environment: {},
-                    containerSize: CGSize(width: availableSize.width - sideInset * 2.0, height: 10000.0)
+                    containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset, height: 10000.0)
                 )
             }
             let itemFrame = CGRect(origin: CGPoint(x: 0.0, y: autoDownloadSettingsContentHeight), size: autoDownloadSettingsSize)
@@ -1067,10 +1083,10 @@ final class DataUsageScreenComponent: Component {
             }
             autoDownloadSettingsContentHeight += autoDownloadSettingsSize.height
             self.autoDownloadSettingsContainerView.backgroundColor = environment.theme.list.itemBlocksBackgroundColor
-            transition.setFrame(view: self.autoDownloadSettingsContainerView, frame: CGRect(origin: CGPoint(x: sideInset, y: contentHeight), size: CGSize(width: availableSize.width - sideInset * 2.0, height: autoDownloadSettingsContentHeight)))
+            transition.setFrame(view: self.autoDownloadSettingsContainerView, frame: CGRect(origin: CGPoint(x: sideInset, y: contentHeight), size: CGSize(width: availableSize.width - sideInset - rightSideInset, height: autoDownloadSettingsContentHeight)))
             
             let autoDownloadSettingsDescriptionSize: CGSize
-            if case .all = self.selectedStats, let autoDownloadSettingsDescriptionComponentView = self.autoDownloadSettingsDescriptionView.view {
+            if !showsAutoDownloadSettings, let autoDownloadSettingsDescriptionComponentView = self.autoDownloadSettingsDescriptionView.view {
                 autoDownloadSettingsDescriptionSize = autoDownloadSettingsDescriptionComponentView.bounds.size
             } else {
                 autoDownloadSettingsDescriptionSize = self.autoDownloadSettingsDescriptionView.update(
@@ -1087,7 +1103,7 @@ final class DataUsageScreenComponent: Component {
                         maximumNumberOfLines: 0
                     )),
                     environment: {},
-                    containerSize: CGSize(width: availableSize.width - sideInset * 2.0 - 15.0 * 2.0, height: 10000.0)
+                    containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset - 15.0 * 2.0, height: 10000.0)
                 )
             }
             let autoDownloadSettingsDescriptionFrame = CGRect(origin: CGPoint(x: sideInset + 15.0, y: contentHeight + autoDownloadSettingsContentHeight + 8.0), size: autoDownloadSettingsDescriptionSize)
@@ -1096,13 +1112,13 @@ final class DataUsageScreenComponent: Component {
                     self.scrollContainerView.addSubview(autoDownloadSettingsDescriptionComponentView)
                 }
                 transition.setFrame(view: autoDownloadSettingsDescriptionComponentView, frame: autoDownloadSettingsDescriptionFrame)
-                transition.setAlpha(view: autoDownloadSettingsDescriptionComponentView, alpha: self.selectedStats == .all ? 0.0 : 1.0)
+                transition.setAlpha(view: autoDownloadSettingsDescriptionComponentView, alpha: showsAutoDownloadSettings ? 1.0 : 0.0)
             }
             
-            transition.setAlpha(view: self.autoDownloadSettingsContainerView, alpha: self.selectedStats == .all ? 0.0 : 1.0)
+            transition.setAlpha(view: self.autoDownloadSettingsContainerView, alpha: showsAutoDownloadSettings ? 1.0 : 0.0)
             
             let combinedAutoDownloadSettingsContentHeight = autoDownloadSettingsContentHeight + 8.0 + autoDownloadSettingsDescriptionSize.height + 40.0
-            if self.selectedStats != .all {
+            if showsAutoDownloadSettings {
                 contentHeight += combinedAutoDownloadSettingsContentHeight
             }
             
@@ -1117,7 +1133,7 @@ final class DataUsageScreenComponent: Component {
                     tag: resetTag
                 )),
                 environment: {},
-                containerSize: CGSize(width: availableSize.width - sideInset * 2.0, height: 1000.0)
+                containerSize: CGSize(width: availableSize.width - sideInset - rightSideInset, height: 1000.0)
             )
             let clearButtonFrame = CGRect(origin: CGPoint(x: sideInset, y: contentHeight), size: clearButtonSize)
             if let clearButtonComponentView = self.clearButtonView.view {
@@ -1194,20 +1210,13 @@ final class DataUsageScreenComponent: Component {
             let context = component.context
             
             let presentationData = context.sharedContext.currentPresentationData.with { $0 }
-            let actionSheet = ActionSheetController(presentationData: presentationData)
-            
-            actionSheet.setItemGroups([ActionSheetItemGroup(items: [
-                ActionSheetButtonItem(title: presentationData.strings.NetworkUsageSettings_ResetStats, color: .destructive, action: { [weak self, weak actionSheet] in
-                    actionSheet?.dismissAnimated()
-                    
+            let alertController = AlertScreen(context: context, title: presentationData.strings.DataUsage_ResetAlert_Title, text: presentationData.strings.NetworkUsageSettings_ResetStatsConfirmation, actions: [
+                AlertScreen.Action(title: presentationData.strings.Common_Cancel),
+                AlertScreen.Action(title: presentationData.strings.DataUsage_ResetAlert_Action, type: .defaultDestructive, action: { [weak self] in
                     self?.commitClear()
                 })
-            ]), ActionSheetItemGroup(items: [
-                ActionSheetButtonItem(title: presentationData.strings.Common_Cancel, color: .accent, font: .bold, action: { [weak actionSheet] in
-                    actionSheet?.dismissAnimated()
-                })
-            ])])
-            self.controller?()?.present(actionSheet, in: .window(.root))
+            ])
+            self.controller?()?.present(alertController, in: .window(.root))
         }
         
         private func commitClear() {
@@ -1246,14 +1255,14 @@ public final class DataUsageScreen: ViewControllerComponentContainer {
         return self.readyValue
     }
     
-    public init(context: AccountContext, stats: NetworkUsageStats, mediaAutoDownloadSettings: MediaAutoDownloadSettings, makeAutodownloadSettingsController: @escaping (Bool) -> ViewController, focusOnItemTag: DataUsageEntryTag? = nil) {
+    public init(context: AccountContext, stats: NetworkUsageStats, mediaAutoDownloadSettings: MediaAutoDownloadSettings, showsCellularAutoDownloadSettings: Bool, makeAutodownloadSettingsController: @escaping (Bool) -> ViewController, focusOnItemTag: DataUsageEntryTag? = nil) {
         self.context = context
         self.focusOnItemTag = focusOnItemTag
         
         self.overNavigationContainer = SparseContainerView()
         
         //let componentReady = Promise<Bool>()
-        super.init(context: context, component: DataUsageScreenComponent(context: context, overNavigationContainer: self.overNavigationContainer, statsSet: DataUsageScreenComponent.StatsSet(stats: stats), mediaAutoDownloadSettings: mediaAutoDownloadSettings, makeAutodownloadSettingsController: makeAutodownloadSettingsController), navigationBarAppearance: .default)
+        super.init(context: context, component: DataUsageScreenComponent(context: context, overNavigationContainer: self.overNavigationContainer, statsSet: DataUsageScreenComponent.StatsSet(stats: stats), mediaAutoDownloadSettings: mediaAutoDownloadSettings, showsCellularAutoDownloadSettings: showsCellularAutoDownloadSettings, makeAutodownloadSettingsController: makeAutodownloadSettingsController), navigationBarAppearance: .default)
         
         if let navigationBar = self.navigationBar {
             navigationBar.customOverBackgroundContentView.insertSubview(self.overNavigationContainer, at: 0)

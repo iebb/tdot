@@ -184,6 +184,61 @@ final class HorizontalTabsFillLayoutTests: XCTestCase {
         withExtendedLifetime(componentView) {}
     }
 
+    // MARK: NAGRAM — Chat folders and profile tabs can change while the user edits their order.
+    func testEditingOrderFollowsIncomingChangesUntilADragAndKeepsSurvivingTabsAfterward() {
+        let (host, view) = self.makeView(titles: Self.shortTitles, isEditing: true)
+        let tabs = self.makeComponent(titles: Self.shortTitles + ["New"], selectedTab: 0).tabs
+        func update(_ ids: [Int], editing: Bool = true) {
+            let component = HorizontalTabsComponent(context: nil, theme: defaultDarkPresentationTheme, tabs: ids.map { tabs[$0] }, selectedTab: 0, isEditing: editing)
+            let _ = host.update(transition: .immediate, component: AnyComponent(component), environment: {}, containerSize: CGSize(width: Self.barWidth, height: Self.barHeight))
+        }
+
+        XCTAssertEqual(view.reorderedItemIds, [0, 1, 2, 3])
+        update([0, 2, 1, 4])
+        XCTAssertEqual(view.reorderedItemIds, [0, 2, 1, 4])
+
+        let frames = self.measure(view).titleFrames
+        guard let first = frames.first, let last = frames.last else {
+            XCTFail("Missing tab frames")
+            return
+        }
+        view.beginReordering(at: CGPoint(x: last.midX, y: last.midY))
+        let offset = first.midX - last.midX
+        // Move onto the first tab, then cross its centre.
+        view.updateReordering(offset: offset)
+        view.updateReordering(offset: offset - 2.0)
+        view.endReordering()
+        XCTAssertEqual(view.reorderedItemIds, [4, 0, 2, 1])
+
+        update([0, 3, 1, 4])
+        XCTAssertEqual(view.reorderedItemIds, [4, 0, 1, 3])
+        let displayedIds = self.measure(view).titleFrames.compactMap { view.tabId(at: CGPoint(x: $0.midX, y: $0.midY)) }
+        XCTAssertEqual(displayedIds, [4, 0, 1, 3])
+
+        update([0, 3, 1, 4], editing: false)
+        XCTAssertNil(view.reorderedItemIds)
+        update([0, 3, 1, 4])
+        XCTAssertEqual(view.reorderedItemIds, [0, 3, 1, 4])
+    }
+
+    func testWithoutASelectedTabThePillStaysWhereItWas() {
+        // The chat list search's suggested peers replace its filters, so no tab is selected. The pill
+        // hides where it was: it used to shrink to an empty lens at the leading edge, which still drew
+        // a sliver there.
+        let (componentView, view) = self.makeView(titles: Self.shortTitles, selectedIndex: 1)
+        let before = self.measure(view)
+        XCTAssertGreaterThan(before.pillFrame.width, 0.0)
+
+        let _ = componentView.update(
+            transition: .immediate,
+            component: AnyComponent(self.makeComponent(titles: Self.shortTitles, selectedTab: nil)),
+            environment: {},
+            containerSize: CGSize(width: Self.barWidth, height: Self.barHeight)
+        )
+        let after = self.measure(view)
+        XCTAssertEqual(after.pillFrame, before.pillFrame)
+    }
+
     // MARK: - Slot widths
 
     func testShortTabsGetEqualSlots() {
@@ -305,7 +360,7 @@ final class HorizontalTabsFillLayoutTests: XCTestCase {
         }
     }
 
-    private func makeView(titles: [String], selectedIndex: Int = 0, isEditing: Bool = false, file: StaticString = #filePath, line: UInt = #line) -> (ComponentView<Empty>, HorizontalTabsComponent.View) {
+    private func makeComponent(titles: [String], selectedTab: AnyHashable?, isEditing: Bool = false) -> HorizontalTabsComponent {
         let tabs = titles.enumerated().map { index, title in
             HorizontalTabsComponent.Tab(
                 id: AnyHashable(index),
@@ -314,17 +369,20 @@ final class HorizontalTabsFillLayoutTests: XCTestCase {
                 action: {}
             )
         }
-        let component = HorizontalTabsComponent(
+        return HorizontalTabsComponent(
             context: nil,
             theme: defaultDarkPresentationTheme,
             tabs: tabs,
-            selectedTab: AnyHashable(selectedIndex),
+            selectedTab: selectedTab,
             isEditing: isEditing
         )
+    }
+
+    private func makeView(titles: [String], selectedIndex: Int = 0, isEditing: Bool = false, file: StaticString = #filePath, line: UInt = #line) -> (ComponentView<Empty>, HorizontalTabsComponent.View) {
         let componentView = ComponentView<Empty>()
         let _ = componentView.update(
             transition: .immediate,
-            component: AnyComponent(component),
+            component: AnyComponent(self.makeComponent(titles: titles, selectedTab: AnyHashable(selectedIndex), isEditing: isEditing)),
             environment: {},
             containerSize: CGSize(width: Self.barWidth, height: Self.barHeight)
         )

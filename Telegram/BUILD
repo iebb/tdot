@@ -1,3 +1,4 @@
+load(":framework_exported_symbols.bzl", "framework_exported_symbols")
 load("@rules_cc//cc:objc_library.bzl", "objc_library")
 
 load("@bazel_skylib//rules:common_settings.bzl",
@@ -56,15 +57,14 @@ load(
     "telegram_aps_environment",
     "telegram_team_id",
     "telegram_enable_icloud",
+    "nagram_enable_sensitive_content_analysis", # MARK: NAGRAM
     "telegram_enable_siri",
+    "telegram_has_widget_runtime_extension",
 )
+load("//submodules/TelegramUI/Components/MessageWidget/WidgetRuntimeExtension:extension.bzl", "widget_runtime_extension")
 
 load("@build_bazel_rules_apple//apple:resources.bzl",
     "swift_intent_library",
-)
-
-load("//build-system/bazel-utils:spm.bzl",
-    "generate_spm",
 )
 
 config_setting(
@@ -178,6 +178,10 @@ genrule(
         "GeneratedPresentationStrings/Sources/PresentationStrings.m",
         "GeneratedPresentationStrings/Resources/PresentationStrings.data",
     ],
+    # //Tests/ComposerHarness bundles the .data output. `-[_PresentationStrings
+    # initWithPrimaryComponent:…]` asserts when it cannot load it, so a standalone app that builds
+    # a PresentationData dies at launch without it.
+    visibility = ["//Tests:__subpackages__"],
 )
 
 minimum_os_version = "15.0"
@@ -300,6 +304,10 @@ filegroup(
         # MARK: NAGRAM — Nagram 本地化字符串打进 app bundle
         "//Nagram/Strings:NagramLocalizableStrings",
     ],
+    # //Tests/ComposerHarness bundles these. `defaultPresentationStrings` FORCE-UNWRAPS
+    # `getAppBundle().path(forResource: "Localizable" …)`, so any standalone app that builds a
+    # PresentationData traps at launch without them.
+    visibility = ["//Tests:__subpackages__"],
 )
 
 filegroup(
@@ -600,7 +608,7 @@ official_notification_filtering_fragment = """
 <true/>
 """
 # MARK: NAGRAM
-# Only add Nextgram bundle ids after Apple grants com.apple.developer.usernotifications.filtering.
+# Only add t. bundle ids after Apple grants com.apple.developer.usernotifications.filtering.
 nextgram_notification_filtering_bundle_ids = []
 
 notification_filtering_bundle_ids = ["ph.telegra.Telegraph"] + nextgram_notification_filtering_bundle_ids
@@ -629,6 +637,14 @@ official_background_gpu_fragment = """
 """
 background_gpu_fragment = official_background_gpu_fragment if telegram_bundle_id == "ph.telegra.Telegraph" else ""
 
+# MARK: NAGRAM
+sensitive_content_analysis_fragment = """
+<key>com.apple.developer.sensitivecontentanalysis.client</key>
+<array>
+    <string>analysis</string>
+</array>
+""" if nagram_enable_sensitive_content_analysis else ""
+
 plist_fragment(
     name = "TelegramEntitlements",
     extension = "entitlements",
@@ -645,6 +661,7 @@ plist_fragment(
         official_notification_filtering_fragment if telegram_bundle_id == "ph.telegra.Telegraph" else "", # MARK: NAGRAM
         signin_fragment,
         background_gpu_fragment,
+        sensitive_content_analysis_fragment, # MARK: NAGRAM
     ])
 )
 
@@ -872,6 +889,31 @@ plist_fragment(
     )
 )
 
+# TelegramCoreFramework exports only what its clients use: TelegramUI (linked into
+# TelegramUIFramework), the app binary and every extension. See framework_exported_symbols.bzl.
+framework_exported_symbols(
+    name = "TelegramCoreFrameworkExportedSymbols",
+    framework_deps = [
+        "//submodules/TelegramCore:TelegramCore",
+    ],
+    provided_by_frameworks = [
+        "//submodules/MtProtoKit:MtProtoKit",
+        "//submodules/SSignalKit/SwiftSignalKit:SwiftSignalKit",
+        "//submodules/Postbox:Postbox",
+    ],
+    clients = [
+        "//submodules/TelegramUI:TelegramUI",
+        ":Main",
+        ":Lib",
+        ":ShareExtensionLib",
+        ":NotificationContentExtensionLib",
+        ":BroadcastUploadExtensionLib",
+        ":WidgetExtensionLib",
+        ":IntentsExtensionLib",
+        "//Telegram/NotificationService:NotificationServiceExtensionLib",
+    ],
+)
+
 ios_framework(
     name = "TelegramCoreFramework",
     bundle_id = "{telegram_bundle_id}.TelegramCore".format(
@@ -895,12 +937,85 @@ ios_framework(
     minimum_os_version = minimum_os_version,
     extension_safe = True,
     ipa_post_processor = strip_framework,
+    # Exports only what TelegramUI, the app binary and the extensions use. TelegramApi, private to
+    # TelegramCore, is therefore never exported (it used to need -unexported_symbol patterns).
+    # Release only: debug keeps every symbol exported (debugger, faster edit-build cycle).
+    exported_symbols_lists = select({
+        ":debug": [],
+        "//conditions:default": [":TelegramCoreFrameworkExportedSymbols"],
+    }),
     deps = [
         "//submodules/TelegramCore:TelegramCore",
     ],
     visibility = [
         "//visibility:public",
     ]
+)
+
+plist_fragment(
+    name = "WidgetRuntimeFrameworkInfoPlist",
+    extension = "plist",
+    template =
+    """
+    <key>CFBundleIdentifier</key>
+    <string>{telegram_bundle_id}.WidgetRuntimeFramework</string>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleName</key>
+    <string>WidgetRuntimeFramework</string>
+    <key>CFBundlePackageType</key>
+    <string>FMWK</string>
+    """.format(
+        telegram_bundle_id = telegram_bundle_id,
+    )
+)
+
+# WidgetRuntimeFramework exports only what TelegramUI uses (the in-app widgets), plus the runtime extension's two
+# modules below. See framework_exported_symbols.bzl.
+framework_exported_symbols(
+    name = "WidgetRuntimeFrameworkExportedSymbols",
+    framework_deps = [
+        "//submodules/TelegramUI/Components/MessageWidget/WidgetRuntimeExtension:WidgetRuntimeExtensionLib",
+    ],
+    provided_by_frameworks = [],
+    clients = [
+        "//submodules/TelegramUI:TelegramUI",
+    ],
+)
+
+# The message widget runtime: QuickJS, the DOM, litehtml and the renderer (all of WidgetRuntimeExtensionLib's closure,
+# which only widget code uses). One copy for the app's widgets (through TelegramUIFramework) and for the runtime
+# extension, which links nothing else of Telegram: TelegramUIFramework's data alone would take ~7 MB of the extension's
+# ~35 MB memory limit.
+ios_framework(
+    name = "WidgetRuntimeFramework",
+    # Not `.WidgetRuntime`: that is the extension's bundle ID.
+    bundle_id = "{telegram_bundle_id}.WidgetRuntimeFramework".format(
+        telegram_bundle_id = telegram_bundle_id,
+    ),
+    families = [
+        "iphone",
+        "ipad",
+    ],
+    infoplists = [
+        ":WidgetRuntimeFrameworkInfoPlist",
+        ":BuildNumberInfoPlist",
+        ":VersionInfoPlist",
+        ":RequiredDeviceCapabilitiesPlist",
+    ],
+    minimum_os_version = minimum_os_version,
+    extension_safe = True,
+    ipa_post_processor = strip_framework,
+    # Release only: debug keeps every symbol exported (debugger, faster edit-build cycle).
+    exported_symbols_lists = select({
+        ":debug": [],
+        # The runtime extension's entry point needs iOS 26 and cannot be a client above (clients compile for the app's
+        # iOS 15): the two modules it calls are exported whole.
+        "//conditions:default": [":WidgetRuntimeFrameworkExportedSymbols", "WidgetRuntimeExtensionExportedSymbols.txt"],
+    }),
+    deps = [
+        "//submodules/TelegramUI/Components/MessageWidget/WidgetRuntimeExtension:WidgetRuntimeExtensionLib",
+    ],
 )
 
 plist_fragment(
@@ -1000,6 +1115,30 @@ plist_fragment(
     )
 )
 
+# TelegramUIFramework exports only what the app binary and the extensions that link it use:
+# 194 of its 161,496 public symbols at the time of writing. See framework_exported_symbols.bzl.
+framework_exported_symbols(
+    name = "TelegramUIFrameworkExportedSymbols",
+    framework_deps = [
+        "//submodules/TelegramUI:TelegramUI",
+    ],
+    provided_by_frameworks = [
+        "//submodules/MtProtoKit:MtProtoKit",
+        "//submodules/SSignalKit/SwiftSignalKit:SwiftSignalKit",
+        "//submodules/Postbox:Postbox",
+        "//submodules/TelegramCore:TelegramCore",
+        "//submodules/TelegramUI/Components/MessageWidget/WidgetRuntimeExtension:WidgetRuntimeExtensionLib",
+    ],
+    clients = [
+        ":Main",
+        ":Lib",
+        ":ShareExtensionLib",
+        ":NotificationContentExtensionLib",
+        ":BroadcastUploadExtensionLib",
+        "//Telegram/NotificationService:NotificationServiceExtensionLib",
+    ],
+)
+
 ios_framework(
     name = "TelegramUIFramework",
     additional_linker_inputs = [
@@ -1023,10 +1162,16 @@ ios_framework(
         ":SwiftSignalKitFramework",
         ":PostboxFramework",
         ":TelegramCoreFramework",
+        ":WidgetRuntimeFramework",
     ],
     minimum_os_version = minimum_os_version,
     extension_safe = True,
     ipa_post_processor = strip_framework,
+    # Release only: debug keeps every symbol exported (debugger, faster edit-build cycle).
+    exported_symbols_lists = select({
+        ":debug": [],
+        "//conditions:default": [":TelegramUIFrameworkExportedSymbols"],
+    }),
     linkopts = [
         "$(location //third-party/boringssl:crypto)",
     ],
@@ -1101,8 +1246,20 @@ swift_library(
     ],
 )
 
+plist_fragment(
+    name = "ShareExtensionEntitlements",
+    extension = "entitlements",
+    template = """
+<key>com.apple.security.application-groups</key>
+<array>
+    <string>group.{telegram_bundle_id}</string>
+</array>
+""".format(telegram_bundle_id = telegram_bundle_id),
+)
+
 ios_extension(
     name = "ShareExtension",
+    entitlements = ":ShareExtensionEntitlements.entitlements",
     bundle_id = "{telegram_bundle_id}.Share".format(
         telegram_bundle_id = telegram_bundle_id,
     ),
@@ -1287,11 +1444,44 @@ swift_library(
         "//submodules/WidgetItemsUtils:WidgetItemsUtils",
         "//submodules/AppLockState:AppLockState",
         "//submodules/SSignalKit/SwiftSignalKit:SwiftSignalKit",
-        "//submodules/Postbox:Postbox",
         "//submodules/TelegramCore:TelegramCore",
         "//submodules/PasscodeCore",
         "//submodules/OpenSSLEncryptionProvider:OpenSSLEncryptionProvider",
         "//Telegram:GeneratedSources",
+        "//submodules/AvatarPlaceholderColors",
+    ],
+)
+
+swift_library(
+    name = "WidgetExtensionTestsLib",
+    testonly = True,
+    srcs = glob([
+        "WidgetKitWidgetTests/**/*.swift",
+    ]),
+    deps = [
+        ":WidgetExtensionLib",
+        "//submodules/TelegramCore:TelegramCore",
+        "//submodules/WidgetItems:WidgetItems",
+        "//submodules/AvatarPlaceholderColors",
+        "//submodules/AvatarPlaceholderColors:AvatarPlaceholderColorsTestSupport",
+    ],
+)
+
+ios_test_runner(
+    name = "WidgetExtensionTestRunner",
+    device_type = "iPhone 17",
+    os_version = "26.5",
+)
+
+ios_unit_test(
+    name = "WidgetExtensionTests",
+    minimum_os_version = minimum_os_version,
+    runner = ":WidgetExtensionTestRunner",
+    deps = [
+        ":WidgetExtensionTestsLib",
+    ],
+    visibility = [
+        "//visibility:public",
     ],
 )
 
@@ -1359,7 +1549,7 @@ plist_fragment(
             <key>IntentsSupported</key>
             <array>
                 <string>INSendMessageIntent</string>
-                <string>INStartAudioCallIntent</string>
+                <string>INStartCallIntent</string>
                 <string>INSearchForMessagesIntent</string>
                 <string>INSetMessageAttributeIntent</string>
                 <string>INSearchCallHistoryIntent</string>
@@ -1407,7 +1597,6 @@ swift_library(
     deps = [
         "//submodules/SSignalKit/SwiftSignalKit:SwiftSignalKit",
         "//submodules/Postbox:Postbox",
-        "//submodules/TelegramApi:TelegramApi",
         "//submodules/TelegramCore:TelegramCore",
         "//submodules/BuildConfig:BuildConfig",
         "//submodules/OpenSSLEncryptionProvider:OpenSSLEncryptionProvider",
@@ -1415,6 +1604,7 @@ swift_library(
         "//submodules/PasscodeCore",
         "//Telegram:GeneratedSources",
         "//submodules/WidgetItems:WidgetItems",
+        "//submodules/AvatarPlaceholderColors",
     ],
 )
 
@@ -1429,6 +1619,8 @@ swift_library(
         "//submodules/Postbox:Postbox",
         "//submodules/TelegramCore:TelegramCore",
         "//submodules/SSignalKit/SwiftSignalKit:SwiftSignalKit",
+        "//submodules/AvatarPlaceholderColors",
+        "//submodules/AvatarPlaceholderColors:AvatarPlaceholderColorsTestSupport",
     ],
 )
 
@@ -1664,6 +1856,9 @@ plist_fragment(
     extension = "plist",
     template = 
     """
+    <!-- MARK: NAGRAM -->
+    <key>NagramSensitiveContentAnalysisEnabled</key>
+    <{analysis_enabled}/>
     <key>BGTaskSchedulerPermittedIdentifiers</key>
     <array>
         <string>{telegram_bundle_id}.refresh</string>
@@ -1742,11 +1937,10 @@ plist_fragment(
     <string>t. can sync your contacts so you can find people you know across your devices.</string>
     <key>NSFaceIDUsageDescription</key>
     <string>You can use Face ID to unlock the app.</string>
-    <!-- MARK: NEXTGRAM — Local Notification Fallback also relies on background location. -->
     <key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-    <string>When you share live location or enable Local Notification Fallback, t. uses background location to keep location sharing or the message connection active.</string>
+    <string>When you share your live location, t. uses background location access to keep it updated for the duration of sharing.</string>
     <key>NSLocationAlwaysUsageDescription</key>
-    <string>When you share live location or enable Local Notification Fallback, t. uses background location to keep location sharing or the message connection active.</string>
+    <string>When you share your live location, t. uses background location access to keep it updated for the duration of sharing.</string>
     <key>NSLocationWhenInUseUsageDescription</key>
     <string>When you choose to send your location, t. needs access to show and share it on a map.</string>
     <key>NSMicrophoneUsageDescription</key>
@@ -1757,6 +1951,9 @@ plist_fragment(
     <string>We need this so that you can share photos and videos from your photo library.</string>
     <key>NSPhotoLibraryUsageDescription</key>
     <string>We need this so that you can share photos and videos from your photo library.</string>
+    <!-- MARK: NAGRAM: with limited photo access PhotoKit otherwise asks to update the selection on the first library access of every launch; the attachment picker's Manage button offers it instead. -->
+    <key>PHPhotoLibraryPreventAutomaticLimitedAccessAlert</key>
+    <true/>
     <key>NSSiriUsageDescription</key>
     <string>You can use Siri to send messages.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
@@ -1764,6 +1961,7 @@ plist_fragment(
     <key>NSUserActivityTypes</key>
     <array>
         <string>INSendMessageIntent</string>
+        <string>INStartCallIntent</string>
         <string>RemindAboutChatIntent</string>
     </array>
     <!-- MARK: NEXTGRAM: Camera UI uses system fonts. -->
@@ -1793,6 +1991,7 @@ plist_fragment(
         <string>remote-notification</string>
         <string>voip</string>
         <string>processing</string>
+        <string>screen-capture</string>
     </array>
     <key>UIDeviceFamily</key>
     <array>
@@ -1820,8 +2019,12 @@ plist_fragment(
         <string>UIInterfaceOrientationLandscapeLeft</string>
         <string>UIInterfaceOrientationLandscapeRight</string>
     </array>
+    <!-- MARK: NAGRAM — the app, not the scene root controller, owns the status bar. With controller-based
+         appearance, rotating an iPad several times in a row left the system status bar laid out for the previous
+         orientation (iPadOS 27.3, iPad mini A20 Pro): in landscape its trailing icons stopped at the portrait width,
+         in portrait they were off screen. -->
     <key>UIViewControllerBasedStatusBarAppearance</key>
-    <true/>
+    <false/>
     <key>UIViewEdgeAntialiasing</key>
     <false/>
     <key>UIViewGroupOpacity</key>
@@ -1835,11 +2038,7 @@ plist_fragment(
             </array>
             <key>UTTypeDescription</key>
             <string>Telegram iOS Color Theme File</string>
-            <key>UTTypeIconFiles</key>
-            <array>
-                <!-- MARK: NAGRAM -->
-                <string>Nagram@3x.png</string>
-            </array>
+            <!-- MARK: NEXTGRAM — No separate theme document icon. -->
             <key>UTTypeIdentifier</key>
             <string>org.telegram.Telegram-iOS.theme</string>
             <key>UTTypeTagSpecification</key>
@@ -1857,6 +2056,7 @@ plist_fragment(
     <true/>
     """.format(
         telegram_bundle_id = telegram_bundle_id,
+        analysis_enabled = "true" if nagram_enable_sensitive_content_analysis else "false", # MARK: NAGRAM
     )
 )
 
@@ -1883,6 +2083,24 @@ apple_prebuilt_watchos_application(
         telegram_bundle_id = telegram_bundle_id,
     ),
     tags = ["manual"],
+)
+
+# The message widget runtime extension (Enhanced Security; docs/superpowers/specs/2026-11-12-message-widgets-enhanced-
+# security-extension-design.md). Embedded only when the build configuration has its profile
+# (`telegram_has_widget_runtime_extension`, Make.py); widgets run in the app either way until the server's switch.
+widget_runtime_extension(
+    name = "WidgetRuntimeExtension",
+    host_bundle_id = telegram_bundle_id,
+    host_executable = "Telegram",
+    display_name = "Telegram",
+    version_infoplists = [":VersionInfoPlist", ":BuildNumberInfoPlist"],
+    # The runtime comes from its framework, as the app's does: only the entry point is the extension's own.
+    frameworks = [":WidgetRuntimeFramework"],
+    tags = ["manual"],
+    provisioning_profile = select({
+        ":disableProvisioningProfilesSetting": None,
+        "//conditions:default": "@build_configuration//provisioning:WidgetRuntime.mobileprovision",
+    }) if telegram_has_widget_runtime_extension else None,
 )
 
 ios_application(
@@ -1912,13 +2130,16 @@ ios_application(
     ],
     resources = [
         ":LaunchScreen",
+        # MARK: NEXTGRAM — Keep the classifier without alternate icon previews.
+        "//Nagram/SensitiveMedia:CoreMLClassifier", # MARK: NAGRAM
         #":DefaultAppIcon",
-    ],
+    ] + ([":WidgetRuntimeExtension_ExtensionPoint"] if telegram_has_widget_runtime_extension else []),
     frameworks = [
         ":MtProtoKitFramework",
         ":SwiftSignalKitFramework",
         ":PostboxFramework",
         ":TelegramCoreFramework",
+        ":WidgetRuntimeFramework",
         ":TelegramUIFramework",
     ],
     strings = [
@@ -1938,7 +2159,7 @@ ios_application(
             ":IntentsExtension",
             ":WidgetExtension",
             ":BroadcastUploadExtension",
-        ],
+        ] + ([":WidgetRuntimeExtension"] if telegram_has_widget_runtime_extension else []),
     }),
     # Embed the in-repo tgwatch watch app (Telegram/WatchApp) under Watch/ only when
     # --//Telegram:embedWatchApp is set (Make.py sets it for device configs when
@@ -2008,49 +2229,6 @@ ios_ui_test_suite(
 )
 
 # Temporary targets used to simplify build tests
-
-ios_application(
-    name = "spm_build_app",
-    bundle_id = "{telegram_bundle_id}".format(
-        telegram_bundle_id = telegram_bundle_id,
-    ),
-    families = ["iphone", "ipad"],
-    minimum_os_version = minimum_os_version,
-    provisioning_profile = select({
-        ":disableProvisioningProfilesSetting": None,
-        "//conditions:default": "@build_configuration//provisioning:Telegram.mobileprovision",
-    }),
-    entitlements = ":TelegramEntitlements.entitlements",
-    infoplists = [
-        ":TelegramInfoPlist",
-        ":BuildNumberInfoPlist",
-        ":VersionInfoPlist",
-        ":RequiredDeviceCapabilitiesPlist",
-        ":UrlTypesInfoPlist",
-    ],
-    deps = [
-        #"//submodules/Display",
-        #"//submodules/TelegramCore",
-        #"//submodules/FFMpegBinding",
-        #"//third-party/webrtc",
-        #"//third-party/webrtc:webrtc_objc",
-        #"//submodules/AsyncDisplayKit",
-        #"//submodules/ObjCRuntimeUtils",
-        #"//submodules/OpusBinding",
-        #"//third-party/boringssl:ssl",
-        #"//third-party/boringssl:crypto",
-        #"//submodules/TelegramVoip",
-        #"//third-party/recaptcha:RecaptchaEnterprise",
-        "//submodules/TelegramUI",
-    ],
-)
-
-generate_spm(
-    name = "spm_build_root",
-    deps = [
-        ":spm_build_app",
-    ]
-)
 
 ios_application(
     name = "webrtc_build_test",

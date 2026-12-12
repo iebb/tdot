@@ -1,5 +1,5 @@
 import Foundation
-import LottieSettings
+import NagramSensitiveMedia // MARK: NAGRAM
 import UIKit
 import Display
 import ComponentFlow
@@ -46,6 +46,7 @@ import SliderContextItem
 import SaveProgressScreen
 import DirectMediaImageCache
 import PromptUI
+import AlertComponent
 
 public final class StoryAvailableReactions: Equatable {
     let reactionItems: [ReactionItem]
@@ -105,9 +106,19 @@ public final class StoryItemSetContainerComponent: Component {
     public let containerInsets: UIEdgeInsets
     public let safeInsets: UIEdgeInsets
     public let statusBarHeight: CGFloat
+    /// How much further in the header's right controls start, to clear a top-right status island beside the header
+    /// (iPhone Duo, unfolded portrait); 0 elsewhere.
+    public let headerTrailingInset: CGFloat
     public let inputHeight: CGFloat
     public let metrics: LayoutMetrics
     public let deviceMetrics: DeviceMetrics
+    /// The story is a card with space around it, as on an iPad, rather than filling the screen. The host sets it on a
+    /// regular width (the default) and on iPhone Duo's unfolded screen, whose width class is regular only in landscape.
+    public let isCardLayout: Bool
+    /// The least width of the input row and of the footer row (a channel's or one's own story: views, share, reposts,
+    /// likes), centred on the card when the card is narrower (iPhone Duo's unfolded landscape card is narrower than any
+    /// phone); 0 keeps them the card's width.
+    public let minimumInputPanelWidth: CGFloat
     public let isEmbeddedInCamera: Bool
     public let isProgressPaused: Bool
     public let isAudioMuted: Bool
@@ -146,9 +157,12 @@ public final class StoryItemSetContainerComponent: Component {
         containerInsets: UIEdgeInsets,
         safeInsets: UIEdgeInsets,
         statusBarHeight: CGFloat,
+        headerTrailingInset: CGFloat = 0.0,
         inputHeight: CGFloat,
         metrics: LayoutMetrics,
         deviceMetrics: DeviceMetrics,
+        isCardLayout: Bool? = nil,
+        minimumInputPanelWidth: CGFloat = 0.0,
         isEmbeddedInCamera: Bool,
         isProgressPaused: Bool,
         isAudioMuted: Bool,
@@ -186,9 +200,12 @@ public final class StoryItemSetContainerComponent: Component {
         self.containerInsets = containerInsets
         self.safeInsets = safeInsets
         self.statusBarHeight = statusBarHeight
+        self.headerTrailingInset = headerTrailingInset
         self.inputHeight = inputHeight
         self.metrics = metrics
         self.deviceMetrics = deviceMetrics
+        self.isCardLayout = isCardLayout ?? (metrics.widthClass == .regular)
+        self.minimumInputPanelWidth = minimumInputPanelWidth
         self.isEmbeddedInCamera = isEmbeddedInCamera
         self.isProgressPaused = isProgressPaused
         self.isAudioMuted = isAudioMuted
@@ -242,6 +259,9 @@ public final class StoryItemSetContainerComponent: Component {
         if lhs.statusBarHeight != rhs.statusBarHeight {
             return false
         }
+        if lhs.headerTrailingInset != rhs.headerTrailingInset {
+            return false
+        }
         if lhs.inputHeight != rhs.inputHeight {
             return false
         }
@@ -249,6 +269,12 @@ public final class StoryItemSetContainerComponent: Component {
             return false
         }
         if lhs.deviceMetrics != rhs.deviceMetrics {
+            return false
+        }
+        if lhs.isCardLayout != rhs.isCardLayout {
+            return false
+        }
+        if lhs.minimumInputPanelWidth != rhs.minimumInputPanelWidth {
             return false
         }
         if lhs.isEmbeddedInCamera != rhs.isEmbeddedInCamera {
@@ -337,6 +363,8 @@ public final class StoryItemSetContainerComponent: Component {
         var isBuffering: Bool = false
         var customSubtitle: String?
         var requestedNext: Bool = false
+        /// Under VoiceOver the story stays at its end instead of moving on; its timer is paused there.
+        var isHeldAtEndForAccessibility: Bool = false
         var footerPanel: ComponentView<Empty>?
         
         init() {
@@ -415,6 +443,36 @@ public final class StoryItemSetContainerComponent: Component {
     private static let shadowImage: UIImage? = {
         UIImage(named: "Stories/PanelGradient")
     }()
+    
+    // Whether the story shows the footer panel (views, share, repost, like) under the media.
+    private static func displaysFooterPanel(component: StoryItemSetContainerComponent) -> Bool {
+        let storyItem = component.slice.item.storyItem
+        if case .liveStream = storyItem.media {
+            return false
+        }
+        if case let .channel(channel) = component.slice.effectivePeer {
+            switch channel.info {
+            case .broadcast:
+                return true
+            case .group:
+                var canBypassRestrictions = false
+                if let appliedBoosts = component.slice.additionalPeerData.appliedBoosts, let boostsToUnrestrict = component.slice.additionalPeerData.boostsToUnrestrict {
+                    canBypassRestrictions = appliedBoosts >= boostsToUnrestrict
+                }
+                if let bannedSendText = channel.hasBannedPermission(.banSendText, ignoreDefault: canBypassRestrictions), bannedSendText.1 || component.slice.additionalPeerData.boostsToUnrestrict == nil {
+                    return true
+                }
+                return false
+            }
+        } else if component.slice.effectivePeer.id == component.context.account.peerId {
+            return true
+        } else if storyItem.isPending {
+            return true
+        } else if case let .user(user) = component.slice.peer, let botInfo = user.botInfo, botInfo.flags.contains(.canEdit) {
+            return true
+        }
+        return false
+    }
     
     enum ViewListDisplayState {
         case hidden
@@ -515,10 +573,95 @@ public final class StoryItemSetContainerComponent: Component {
         private var viewListSwipeRecognizer: InteractiveTransitionGestureRecognizer?
         
         private var verticalPanState: PanState?
+        /// The recognizer whose pan began last (`viewListDismissPanGesture`): the story's own, or one beside the story
+        /// (`StoryContainerScreen`, #269). While it drives, no other one starts (`isDismissPanDriven(elsewhereThan:)`).
+        private weak var verticalPanDriver: UIGestureRecognizer?
         
         private var isAnimatingOut: Bool = false
         
         private var scheduledStoryUnpinnedUndoOverlay: ViewController?
+        
+        var storyPagerAccessibilityElement: StoryPagerAccessibilityElement?
+        
+        /// VoiceOver order and contents: `storyAccessibilityElements()` (StoryItemSetContainerAccessibility.swift).
+        public override var accessibilityElements: [Any]? {
+            get {
+                return self.storyAccessibilityElements()
+            } set(value) {
+            }
+        }
+        
+        /// VoiceOver's escape (two-finger scrub) closes what a tap outside closes, in the order `tapGesture` checks
+        /// them: the reaction picker, the active input, the viewers sheet, an expanded caption; otherwise the viewer, as
+        /// the Close button does.
+        public override func accessibilityPerformEscape() -> Bool {
+            guard self.component != nil else {
+                return false
+            }
+            if self.displayLikeReactions {
+                self.displayLikeReactions = false
+                self.sendMessageContext.currentInputMode = .text
+                self.willDismissReactionContextNode = self.reactionContextNode
+                if hasFirstResponder(self) {
+                    self.endEditing(true)
+                }
+                self.state?.updated(transition: ComponentTransition(animation: .curve(duration: 0.25, curve: .easeInOut)))
+                self.updateIsProgressPaused()
+            } else if self.hasActiveDeactivateableInput() {
+                Queue.mainQueue().justDispatch {
+                    self.deactivateInput()
+                }
+            } else if let captionItem = self.captionItem, (captionItem.externalState.isExpanded || captionItem.externalState.isSelectingText), let captionItemView = captionItem.view.view as? StoryContentCaptionComponent.View {
+                if captionItem.externalState.isSelectingText {
+                    captionItemView.cancelTextSelection()
+                } else {
+                    captionItemView.collapse(transition: ComponentTransition(animation: .curve(duration: 0.4, curve: .spring)))
+                }
+            } else {
+                // With the viewers sheet up this collapses it; otherwise it closes the viewer.
+                self.closePressed()
+            }
+            return true
+        }
+        
+        /// Whether the story element's swipe up/down may move between stories now. It may where a sighted tap or the
+        /// viewers-sheet carousel swipe would navigate, and not while the tap would first close something (the reaction
+        /// picker, the keyboard or input panel, an expanded caption) or while the viewers sheet is fully expanded:
+        /// escape closes those first. Evaluated when VoiceOver asks.
+        func storyAccessibilityCanNavigate() -> Bool {
+            if self.displayLikeReactions || self.hasActiveDeactivateableInput() || self.viewListDisplayState == .full {
+                return false
+            }
+            if let captionItem = self.captionItem, captionItem.externalState.isExpanded || captionItem.externalState.isSelectingText {
+                return false
+            }
+            return true
+        }
+        
+        /// The story element's swipe up (`next`) or down. With the viewers sheet at half height it moves within this
+        /// author's stories as the sheet's sideways carousel swipe does (`viewListPanGesture`); otherwise it makes the final
+        /// call of the right/left tap zones (`tapGesture`), so past either end it moves to the next or previous author, or
+        /// closes the viewer after the last.
+        func storyAccessibilityNavigate(next: Bool) -> Bool {
+            guard let component = self.component, self.storyAccessibilityCanNavigate() else {
+                return false
+            }
+            if self.viewListDisplayState == .half {
+                guard let currentIndex = component.slice.allItems.firstIndex(where: { $0.id == component.slice.item.id }) else {
+                    return false
+                }
+                let targetIndex = next ? currentIndex + 1 : currentIndex - 1
+                guard targetIndex >= 0 && targetIndex < component.slice.allItems.count else {
+                    return false
+                }
+                let targetItem = component.slice.allItems[targetIndex]
+                self.animateNextNavigationId = targetItem.id
+                component.navigate(.id(targetItem.id))
+                return true
+            }
+            component.navigate(next ? .next : .previous)
+            return true
+        }
         
         override init(frame: CGRect) {
             self.sendMessageContext = StoryItemSetContainerSendMessage()
@@ -602,34 +745,12 @@ public final class StoryItemSetContainerComponent: Component {
                 guard let self else {
                     return []
                 }
-                
-                if let component = self.component, component.isEmbeddedInCamera {
+                // Not while a finger beside the story drives the pan (#269). While this recognizer drives, a second
+                // finger on the story gets the answer it always did.
+                if self.isDismissPanDriven(elsewhereThan: self) {
                     return []
                 }
-                
-                for (_, viewList) in self.viewLists {
-                    if let view = viewList.view.view, view.hitTest(self.convert(point, to: view), with: nil) != nil {
-                        return [.down]
-                    }
-                }
-                
-                if self.reactionContextNode != nil {
-                    return []
-                }
-                if hasFirstResponder(self) {
-                    return []
-                }
-                
-                if self.itemsContainerView.frame.contains(point) {
-                    if self.viewListDisplayState != .hidden {
-                    } else {
-                        if !self.isPointInsideContentArea(point: point) {
-                            return []
-                        }
-                    }
-                }
-                
-                return [.down]
+                return self.dismissPanAllowedDirections(point: point)
             })
             verticalPanRecognizer.delegate = self
             self.addGestureRecognizer(verticalPanRecognizer)
@@ -860,6 +981,47 @@ public final class StoryItemSetContainerComponent: Component {
             return true
         }
         
+        /// The directions the dismiss pan (down closes the viewer, up opens the view lists or the reply input) may start
+        /// in at `point`, in this view's coordinates. Also asked by the views beside the story whose touches never reach
+        /// this view, the backdrop beside the card and iPhone Duo's side strip (`StoryContainerScreen`, #269). Asked for
+        /// every finger that lands, also while the pan drives: an empty answer then fails the driving recognizer.
+        func dismissPanAllowedDirections(point: CGPoint) -> InteractiveTransitionGestureRecognizerDirections {
+            if let component = self.component, component.isEmbeddedInCamera {
+                return []
+            }
+            
+            for (_, viewList) in self.viewLists {
+                if let view = viewList.view.view, view.hitTest(self.convert(point, to: view), with: nil) != nil {
+                    return [.down]
+                }
+            }
+            
+            if self.reactionContextNode != nil {
+                return []
+            }
+            if hasFirstResponder(self) {
+                return []
+            }
+            
+            if self.itemsContainerView.frame.contains(point) {
+                if self.viewListDisplayState != .hidden {
+                } else {
+                    if !self.isPointInsideContentArea(point: point) {
+                        return []
+                    }
+                }
+            }
+            
+            return [.down]
+        }
+        
+        /// Whether a finger on another view than `view` drives the dismiss pan now, so that the pan recognizer on `view`
+        /// must not start (`storyViewerDismissPanIsDrivenElsewhere`, #269): this view for the story's own, the backdrop
+        /// or the Duo strip for the one beside the story.
+        func isDismissPanDriven(elsewhereThan view: UIView) -> Bool {
+            return storyViewerDismissPanIsDrivenElsewhere(driverView: self.verticalPanDriver?.view, driverState: self.verticalPanDriver?.state ?? .possible, view: view)
+        }
+        
         func allowsVerticalPanGesture() -> Bool {
             if self.viewListDisplayState != .hidden {
                 return false
@@ -876,6 +1038,10 @@ public final class StoryItemSetContainerComponent: Component {
             }
             if let itemView = visibleItem.view.view as? StoryContentItem.View {
                 itemView.rewind()
+            }
+            if visibleItem.isHeldAtEndForAccessibility {
+                visibleItem.isHeldAtEndForAccessibility = false
+                self.updateIsProgressPaused()
             }
         }
         
@@ -1129,12 +1295,16 @@ public final class StoryItemSetContainerComponent: Component {
             }
         }
         
-        @objc private func viewListDismissPanGesture(_ recognizer: UIPanGestureRecognizer) {
+        /// The dismiss pan, of this view's recognizer or of a view beside the story (`StoryContainerScreen`, #269).
+        @objc func viewListDismissPanGesture(_ recognizer: UIPanGestureRecognizer) {
             guard let component = self.component else {
                 return
             }
             switch recognizer.state {
             case .began, .changed:
+                if case .began = recognizer.state {
+                    self.verticalPanDriver = recognizer
+                }
                 let translation = recognizer.translation(in: self)
                 let fraction = max(-1.0, min(1.0, translation.y / self.bounds.height))
                 
@@ -1345,6 +1515,11 @@ public final class StoryItemSetContainerComponent: Component {
             if let inputView = self.inputPanel.view, let inputViewHitTest = inputView.hitTest(self.convert(point, to: inputView), with: event) {
                 return inputViewHitTest
             }
+            // The footer row can be wider than the card (`minimumInputPanelWidth`), as the input row can: its controls outside
+            // the card take touches too (the views button on the left, as on a phone); its empty space stays the backdrop's.
+            if !self.bounds.contains(point), let component = self.component, let footerPanelView = self.visibleItems[component.slice.item.id]?.footerPanel?.view, let footerPanelHitTest = footerPanelView.hitTest(self.convert(point, to: footerPanelView), with: event), footerPanelHitTest !== footerPanelView {
+                return footerPanelHitTest
+            }
             
             guard let result else {
                 return nil
@@ -1432,6 +1607,9 @@ public final class StoryItemSetContainerComponent: Component {
                 return .pause
             }
             if component.pinchState != nil {
+                return .pause
+            }
+            if let visibleItem = self.visibleItems[component.slice.item.id], visibleItem.isHeldAtEndForAccessibility {
                 return .pause
             }
             if self.verticalPanState != nil {
@@ -1612,10 +1790,22 @@ public final class StoryItemSetContainerComponent: Component {
                                     }
                                 }
                                 
+                                // Under VoiceOver a story does not move on by itself when its time is up: reading the
+                                // header, caption and reply row takes longer than a story lasts. It is held (paused) at its
+                                // end; the story element's swipe up moves on (StoryItemSetContainerAccessibility.swift).
+                                // DEBUG builds launched with `--force-voiceover-layout` behave the same for sighted use.
+                                // If VoiceOver is turned off while a story is held, a tap moves on.
                                 if progress >= 1.0 && canSwitch && !visibleItem.requestedNext {
-                                    visibleItem.requestedNext = true
-                                    
-                                    component.navigate(.next)
+                                    if isVoiceOverRunningForLayout {
+                                        if !visibleItem.isHeldAtEndForAccessibility {
+                                            visibleItem.isHeldAtEndForAccessibility = true
+                                            self.updateIsProgressPaused()
+                                        }
+                                    } else {
+                                        visibleItem.requestedNext = true
+                                        
+                                        component.navigate(.next)
+                                    }
                                 }
                             }
                         },
@@ -1761,39 +1951,15 @@ public final class StoryItemSetContainerComponent: Component {
                         
                         var isChannel = false
                         var canShare = true
-                        var displayFooter = false
+                        let displayFooter = StoryItemSetContainerComponent.displaysFooterPanel(component: component)
                         var displayFooterViews = true
                         if case let .channel(channel) = component.slice.effectivePeer {
                             isChannel = true
                             if channel.addressName == nil {
                                 canShare = false
                             }
-                            switch channel.info {
-                            case .broadcast:
-                                displayFooter = true
-                            case .group:
-                                var canBypassRestrictions = false
-                                if let appliedBoosts = component.slice.additionalPeerData.appliedBoosts, let boostsToUnrestrict = component.slice.additionalPeerData.boostsToUnrestrict {
-                                    canBypassRestrictions = appliedBoosts >= boostsToUnrestrict
-                                }
-                                if let bannedSendText = channel.hasBannedPermission(.banSendText, ignoreDefault: canBypassRestrictions), bannedSendText.1 || component.slice.additionalPeerData.boostsToUnrestrict == nil {
-                                    displayFooter = true
-                                }
-                            }
-                        } else if component.slice.effectivePeer.id == component.context.account.peerId {
-                            if case .liveStream = component.slice.item.storyItem.media {
-                                displayFooter = false
-                            } else {
-                                displayFooter = true
-                            }
-                        } else if component.slice.item.storyItem.isPending {
-                            displayFooter = true
-                        } else if case let .user(user) = component.slice.peer, let botInfo = user.botInfo, botInfo.flags.contains(.canEdit) {
-                            displayFooter = true
+                        } else if component.slice.effectivePeer.id != component.context.account.peerId, !component.slice.item.storyItem.isPending, case let .user(user) = component.slice.peer, let botInfo = user.botInfo, botInfo.flags.contains(.canEdit) {
                             displayFooterViews = false
-                        }
-                        if case .liveStream = component.slice.item.storyItem.media {
-                            displayFooter = false
                         }
                         if component.slice.item.storyItem.isForwardingDisabled {
                             canShare = false
@@ -1936,7 +2102,7 @@ public final class StoryItemSetContainerComponent: Component {
                                     }
                                 )),
                                 environment: {},
-                                containerSize: CGSize(width: itemLayout.containerSize.width, height: 200.0)
+                                containerSize: CGSize(width: max(itemLayout.containerSize.width, component.minimumInputPanelWidth), height: 200.0)
                             )
                             if let footerPanelView = footerPanel.view {
                                 if footerPanelView.superview == nil {
@@ -2711,6 +2877,8 @@ public final class StoryItemSetContainerComponent: Component {
             if self.component?.slice.item.id != component.slice.item.id {
                 isFirstItem = self.component == nil
                 itemChanged = self.component != nil
+                // A story shown again starts its time again, so it is not held at its end any more.
+                self.visibleItems[component.slice.item.id]?.isHeldAtEndForAccessibility = false
                 self.initializedOffset = false
                 
                 resetInputContents = .text(NSAttributedString())
@@ -2845,9 +3013,9 @@ public final class StoryItemSetContainerComponent: Component {
                 bottomContentInset = 0.0
             }
                         
-            var inputPanelAvailableWidth = availableSize.width
+            var inputPanelAvailableWidth = max(availableSize.width, component.minimumInputPanelWidth)
             var inputPanelTransition = transition
-            if case .regular = component.metrics.widthClass {
+            if component.isCardLayout {
                 if (self.inputPanelExternalState.isEditing || self.inputPanelExternalState.hasText) {
                     if wasPanning != component.isPanning {
                         inputPanelTransition = .easeInOut(duration: 0.25)
@@ -3106,7 +3274,7 @@ public final class StoryItemSetContainerComponent: Component {
                         maxLength: maxInputLength,
                         maxEmojiCount: maxEmojiCount,
                         queryTypes: [.mention, .hashtag, .emoji],
-                        alwaysDarkWhenHasText: component.metrics.widthClass == .regular,
+                        alwaysDarkWhenHasText: component.isCardLayout,
                         resetInputContents: resetInputContents,
                         nextInputMode: { [weak self] hasText in
                             if case .media = self?.sendMessageContext.currentInputMode {
@@ -3414,14 +3582,24 @@ public final class StoryItemSetContainerComponent: Component {
             
             var viewListInset: CGFloat = 0.0
             
+            // The footer panel's area under the media: the view list's collapsed height, less the bottom safe inset.
+            let footerPanelAreaHeight: CGFloat = 60.0 + 1.0
+            
             var inputPanelBottomInset: CGFloat
             let inputPanelIsOverlay: Bool
             if inputHeight == 0.0 {
                 inputPanelBottomInset = bottomContentInset
-                if case .regular = component.metrics.widthClass {
+                if component.isCardLayout {
                     bottomContentInset += 60.0
                 } else if let inputPanelSize {
                     bottomContentInset += inputPanelSize.height
+                } else if StoryItemSetContainerComponent.displaysFooterPanel(component: component) {
+                    // The footer panel is laid out under the media (10pt below it, 44pt tall), and nothing else makes
+                    // room for it when no view list does (a channel's story without stats access): with no bottom
+                    // safe inset (16:9 iPhones) the media took the full height and the footer fell below the screen.
+                    // Reserve the height the view list's collapsed state gives it (`defaultHeight` without a safe
+                    // inset); taller screens have that room below the 9:16 media already.
+                    bottomContentInset = max(bottomContentInset, footerPanelAreaHeight)
                 }
                 inputPanelIsOverlay = false
             } else {
@@ -3440,7 +3618,7 @@ public final class StoryItemSetContainerComponent: Component {
             var maximizedBottomContentHeight: CGFloat = 0.0
             
             let minimizedHeight = max(100.0, availableSize.height - (325.0 + 12.0))
-            let defaultHeight = 60.0 + component.safeInsets.bottom + 1.0
+            let defaultHeight = footerPanelAreaHeight + component.safeInsets.bottom
             
             var validViewListIds: [EngineStoryId] = []
             
@@ -3610,42 +3788,10 @@ public final class StoryItemSetContainerComponent: Component {
                             expandViewStats: {
                             },
                             deleteAction: { [weak self] in
-                                guard let self, let component = self.component else {
+                                guard let self else {
                                     return
                                 }
-                                
-                                let presentationData = component.context.sharedContext.currentPresentationData.with({ $0 }).withUpdated(theme: component.theme)
-                                let actionSheet = ActionSheetController(presentationData: presentationData)
-                                
-                                actionSheet.setItemGroups([
-                                    ActionSheetItemGroup(items: [
-                                        ActionSheetButtonItem(title: component.strings.Story_ContextDeleteStory, color: .destructive, action: { [weak self, weak actionSheet] in
-                                            actionSheet?.dismissAnimated()
-                                            
-                                            guard let self, let component = self.component else {
-                                                return
-                                            }
-                                            component.delete()
-                                        })
-                                    ]),
-                                    ActionSheetItemGroup(items: [
-                                        ActionSheetButtonItem(title: presentationData.strings.Common_Cancel, color: .accent, font: .bold, action: { [weak actionSheet] in
-                                            actionSheet?.dismissAnimated()
-                                        })
-                                    ])
-                                ])
-                                
-                                actionSheet.dismissed = { [weak self] _ in
-                                    guard let self else {
-                                        return
-                                    }
-                                    self.sendMessageContext.actionSheet = nil
-                                    self.updateIsProgressPaused()
-                                }
-                                self.sendMessageContext.actionSheet = actionSheet
-                                self.updateIsProgressPaused()
-                                
-                                component.presentController(actionSheet, nil)
+                                self.performDeleteAction()
                             },
                             moreAction: { [weak self] sourceView, gesture in
                                 guard let self else {
@@ -3979,7 +4125,7 @@ public final class StoryItemSetContainerComponent: Component {
             
             transition.setFrame(view: self.viewListsContainer, frame: CGRect(origin: CGPoint(x: contentFrame.minX, y: 0.0), size: CGSize(width: contentSize.width, height: availableSize.height)))
             let viewListsRadius: CGFloat
-            if component.metrics.widthClass == .regular {
+            if component.isCardLayout {
                 viewListsRadius = 10.0
             } else {
                 viewListsRadius = 0.0
@@ -4031,7 +4177,7 @@ public final class StoryItemSetContainerComponent: Component {
             
             transition.setCornerRadius(layer: self.controlsClippingView.layer, cornerRadius: 12.0 * (1.0 / contentVisualScale))
             
-            var headerRightOffset: CGFloat = availableSize.width
+            var headerRightOffset: CGFloat = availableSize.width - component.headerTrailingInset
             
             if self.closeButtonIconView.image == nil {
                 self.closeButtonIconView.image = UIImage(bundleImageName: "Stories/Close")?.withRenderingMode(.alwaysTemplate)
@@ -4045,6 +4191,8 @@ public final class StoryItemSetContainerComponent: Component {
                 
                 transition.setFrame(view: self.closeButton, frame: closeButtonFrame)
                 transition.setAlpha(view: self.closeButton, alpha: (component.hideUI || self.isEditingStory || component.isEmbeddedInCamera) ? 0.0 : 1.0)
+                self.closeButton.accessibilityLabel = component.strings.Common_Close
+                self.closeButton.accessibilityTraits = .button
                 transition.setFrame(view: self.closeButtonIconView, frame: CGRect(origin: CGPoint(x: floor((closeButtonFrame.width - image.size.width) * 0.5), y: floor((closeButtonFrame.height - image.size.height) * 0.5)), size: image.size))
                 headerRightOffset -= 51.0
             }
@@ -4062,8 +4210,7 @@ public final class StoryItemSetContainerComponent: Component {
                             ),
                             color: .white,
                             startingPosition: .end,
-                            size: CGSize(width: 30.0, height: 30.0),
-                            lottieSettings: component.context.lottieRenderingSettings
+                            size: CGSize(width: 30.0, height: 30.0)
                         )),
                         effectAlignment: .center,
                         minSize: CGSize(width: 33.0, height: 64.0),
@@ -4078,7 +4225,8 @@ public final class StoryItemSetContainerComponent: Component {
                                 animationView.playOnce()
                             }
                             self.performMoreAction(sourceView: moreButtonView, gesture: nil)
-                        }
+                        },
+                        accessibility: ComponentAccessibility(label: component.strings.Common_More)
                     )),
                     environment: {},
                     containerSize: CGSize(width: 33.0, height: 64.0)
@@ -4121,8 +4269,7 @@ public final class StoryItemSetContainerComponent: Component {
                         ),
                         color: .white,
                         startingPosition: .end,
-                        size: CGSize(width: 30.0, height: 30.0),
-                        lottieSettings: component.context.lottieRenderingSettings
+                        size: CGSize(width: 30.0, height: 30.0)
                     )),
                     effectAlignment: .center,
                     minSize: CGSize(width: 33.0, height: 64.0),
@@ -4146,7 +4293,11 @@ public final class StoryItemSetContainerComponent: Component {
                         } else {
                             component.toggleAmbientMode()
                         }
-                    }
+                    },
+                    accessibility: isVideo ? {
+                        let toggle = ComponentAccessibility.toggleDefaults(isOn: !soundButtonState)
+                        return ComponentAccessibility(label: component.strings.VoiceOver_Stories_Sound, value: toggle.value, traits: toggle.traits)
+                    }() : ComponentAccessibility(isHidden: true)
                 )),
                 environment: {},
                 containerSize: CGSize(width: 33.0, height: 64.0)
@@ -4262,7 +4413,19 @@ public final class StoryItemSetContainerComponent: Component {
                             self.sendMessageContext.tooltipScreen = tooltipScreen
                             self.updateIsProgressPaused()
                             component.controller()?.present(tooltipScreen, in: .current)
-                        }
+                        },
+                        accessibility: ComponentAccessibility(label: component.strings.Story_Context_Privacy, value: {
+                            switch storyPrivacyIcon {
+                            case .everyone:
+                                return component.strings.Story_Privacy_CategoryEveryone
+                            case .contacts:
+                                return component.strings.Story_Privacy_CategoryContacts
+                            case .closeFriends:
+                                return component.strings.Story_Privacy_CategoryCloseFriends
+                            case .selectedContacts:
+                                return component.strings.Story_Privacy_CategorySelectedContacts
+                            }
+                        }())
                     )),
                     environment: {},
                     containerSize: CGSize(width: 44.0, height: 44.0)
@@ -4307,7 +4470,8 @@ public final class StoryItemSetContainerComponent: Component {
                             }
                             
                             self.beginPictureInPicture()
-                        }
+                        },
+                        accessibility: ComponentAccessibility(label: component.strings.Gallery_VoiceOver_PictureInPicture)
                     )),
                     environment: {},
                     containerSize: CGSize(width: 44.0, height: 44.0)
@@ -4459,7 +4623,10 @@ public final class StoryItemSetContainerComponent: Component {
                                 self.navigateToPeer(peer: component.slice.effectivePeer, chat: false)
                             }
                         },
-                        isEnabled: !component.isEmbeddedInCamera
+                        isEnabled: !component.isEmbeddedInCamera,
+                        // The avatar opens what the author's name beside it opens, unless the story is a repost or
+                        // posted by someone else, when the name opens the original author: only then is it read.
+                        accessibility: (component.slice.item.storyItem.forwardInfo == nil && component.slice.item.storyItem.author == nil) ? ComponentAccessibility(isHidden: true) : ComponentAccessibility(label: component.slice.effectivePeer.compactDisplayTitle)
                     )),
                     environment: {},
                     containerSize: CGSize(width: 32.0, height: 32.0)
@@ -4494,7 +4661,7 @@ public final class StoryItemSetContainerComponent: Component {
                     inputPanelAlpha = 0.0
                 }
                 
-                if case .regular = component.metrics.widthClass {
+                if component.isCardLayout {
                     inputPanelAlpha *= component.visibilityFraction
                 }
                 inputPanelAlpha *= (1.0 - min(1.0, viewListHeightMidFraction * 1.3))
@@ -4597,11 +4764,11 @@ public final class StoryItemSetContainerComponent: Component {
                                 break
                             }
                         },
-                        longTapAction: { [weak self] action in
+                        longTapAction: { [weak self] action, sourceView, sourceLocation in
                             guard let self, let component = self.component else {
                                 return
                             }
-                            self.sendMessageContext.presentTextEntityActions(view: self, action: action, openUrl: { [weak self] url, concealed in
+                            self.sendMessageContext.presentTextEntityActions(view: self, action: action, sourceView: sourceView, sourceLocation: sourceLocation, openUrl: { [weak self] url, concealed in
                                 let _ = component.context.sharedContext.openUserGeneratedUrl(context: component.context, peerId: component.slice.effectivePeer.id, url: url, webpage: nil, concealed: concealed, forceConcealed: false, skipUrlAuth: false, skipConcealedAlert: false, forceDark: false, present: { [weak self] c in
                                     guard let self, let component = self.component, let controller = component.controller() else {
                                         return
@@ -4726,7 +4893,7 @@ public final class StoryItemSetContainerComponent: Component {
                 let captionFrame = CGRect(origin: CGPoint(x: 0.0, y: contentFrame.height - captionSize.height), size: captionSize)
                 if let captionItemView = captionItem.view.view {
                     if captionItemView.superview == nil {
-                        if case .regular = component.metrics.widthClass {
+                        if component.isCardLayout {
                             self.topContentGradientView.layer.cornerRadius = 12.0
                             self.topContentGradientView.clipsToBounds = true
                             captionItemView.layer.cornerRadius = 12.0
@@ -4804,6 +4971,7 @@ public final class StoryItemSetContainerComponent: Component {
                         animationCache: component.context.animationCache,
                         presentationData: component.context.sharedContext.currentPresentationData.with({ $0 }).withUpdated(theme: component.theme),
                         style: .glass(isTinted: false),
+                        glassHasTail: false,
                         items: reactionItems.map { ReactionContextItem.reaction(item: $0, icon: .none) },
                         selectedItems: component.slice.item.storyItem.myReaction.flatMap { Set([$0]) } ?? Set(),
                         title: reactionAdditionalTitle,
@@ -5628,11 +5796,9 @@ public final class StoryItemSetContainerComponent: Component {
                     }
                     navigationController.setViewControllers(currentViewControllers, animated: true)
                 } else {
-                    guard let chatController = component.context.sharedContext.makePeerInfoController(context: component.context, updatedPresentationData: nil, peer: peer, mode: .generic, avatarInitiallyExpanded: false, fromChat: false, requestsContext: nil) else {
-                        return
-                    }
-                    
-                    navigationController.pushViewController(chatController)
+                    component.context.sharedContext.pushPeerInfoController(context: component.context, peer: peer, source: controller, push: { chatController in
+                        navigationController.pushViewController(chatController)
+                    })
                 }
             }
         }
@@ -6041,44 +6207,40 @@ public final class StoryItemSetContainerComponent: Component {
             }
             
             let presentationData = component.context.sharedContext.currentPresentationData.with({ $0 }).withUpdated(theme: component.theme)
-            let actionSheet = ActionSheetController(presentationData: presentationData)
             
-            let deleteTitle: String
+            let alertTitle: String
             if case let .user(user) = component.slice.peer, user.botInfo != nil {
-                deleteTitle = component.strings.BotPreview_ViewContextDelete
+                alertTitle = presentationData.strings.BotPreview_DeleteConfirmation_Title
             } else {
-                deleteTitle = component.strings.Story_ContextDeleteStory
+                alertTitle = presentationData.strings.Story_DeleteConfirmation_Title
             }
             
-            actionSheet.setItemGroups([
-                ActionSheetItemGroup(items: [
-                    ActionSheetButtonItem(title: deleteTitle, color: .destructive, action: { [weak self, weak actionSheet] in
-                        actionSheet?.dismissAnimated()
-                        
+            let alertController = AlertScreen(
+                title: alertTitle,
+                text: "",
+                actions: [
+                    .init(title: presentationData.strings.Common_Cancel),
+                    .init(title: presentationData.strings.Common_Delete, type: .defaultDestructive, action: { [weak self] in
                         guard let self, let component = self.component else {
                             return
                         }
                         component.delete()
                     })
-                ]),
-                ActionSheetItemGroup(items: [
-                    ActionSheetButtonItem(title: presentationData.strings.Common_Cancel, color: .accent, font: .bold, action: { [weak actionSheet] in
-                        actionSheet?.dismissAnimated()
-                    })
-                ])
-            ])
+                ],
+                updatedPresentationData: (initial: presentationData, signal: .single(presentationData))
+            )
             
-            actionSheet.dismissed = { [weak self] _ in
+            alertController.dismissed = { [weak self] _ in
                 guard let self else {
                     return
                 }
                 self.sendMessageContext.actionSheet = nil
                 self.updateIsProgressPaused()
             }
-            self.sendMessageContext.actionSheet = actionSheet
+            self.sendMessageContext.actionSheet = alertController
             self.updateIsProgressPaused()
             
-            component.presentController(actionSheet, nil)
+            component.presentController(alertController, nil)
         }
         
         private func performReorderAction() {
@@ -6502,7 +6664,7 @@ public final class StoryItemSetContainerComponent: Component {
                                         iconSource = ContextMenuActionItemIconSource(
                                             size: CGSize(width: 24.0, height: 24.0),
                                             cornerRadius: 5.0,
-                                            signal: imageSignal
+                                            signal: nagramSensitiveStoryThumbnail(context: component.context, media: story.media, image: imageSignal) // MARK: NAGRAM
                                         )
                                     }
                                 }
@@ -7041,7 +7203,7 @@ public final class StoryItemSetContainerComponent: Component {
                     component.controller()?.present(tooltipScreen, in: .current)
                 })))
                 
-                if channel.hasPermission(.postStories) {
+                if storyContextMenuOffersLiveSettings(media: component.slice.item.storyItem.media, canPostStories: channel.hasPermission(.postStories)) {
                     items.append(.action(ContextMenuActionItem(text: component.strings.Story_ContextMenuLiveSettings, icon: { theme in
                         return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Settings"), color: theme.contextMenu.primaryColor)
                     }, action: { [weak self] _, a in
@@ -7061,42 +7223,10 @@ public final class StoryItemSetContainerComponent: Component {
                     }, action: { [weak self] _, a in
                         a(.default)
                         
-                        guard let self, let component = self.component else {
+                        guard let self else {
                             return
                         }
-                        
-                        let presentationData = component.context.sharedContext.currentPresentationData.with({ $0 }).withUpdated(theme: component.theme)
-                        let actionSheet = ActionSheetController(presentationData: presentationData)
-                        
-                        actionSheet.setItemGroups([
-                            ActionSheetItemGroup(items: [
-                                ActionSheetButtonItem(title: component.strings.Story_ContextDeleteStory, color: .destructive, action: { [weak self, weak actionSheet] in
-                                    actionSheet?.dismissAnimated()
-                                    
-                                    guard let self, let component = self.component else {
-                                        return
-                                    }
-                                    component.delete()
-                                })
-                            ]),
-                            ActionSheetItemGroup(items: [
-                                ActionSheetButtonItem(title: presentationData.strings.Common_Cancel, color: .accent, font: .bold, action: { [weak actionSheet] in
-                                    actionSheet?.dismissAnimated()
-                                })
-                            ])
-                        ])
-                        
-                        actionSheet.dismissed = { [weak self] _ in
-                            guard let self else {
-                                return
-                            }
-                            self.sendMessageContext.actionSheet = nil
-                            self.updateIsProgressPaused()
-                        }
-                        self.sendMessageContext.actionSheet = actionSheet
-                        self.updateIsProgressPaused()
-                        
-                        component.presentController(actionSheet, nil)
+                        self.performDeleteAction()
                     })))
                 }
                 
@@ -7615,17 +7745,9 @@ public final class StoryItemSetContainerComponent: Component {
                                                 guard let navigationController = controller.navigationController as? NavigationController else {
                                                     return
                                                 }
-                                                if let controller = component.context.sharedContext.makePeerInfoController(
-                                                    context: component.context,
-                                                    updatedPresentationData: nil,
-                                                    peer: peer,
-                                                    mode: .myProfile,
-                                                    avatarInitiallyExpanded: false,
-                                                    fromChat: false,
-                                                    requestsContext: nil
-                                                ) {
-                                                    navigationController.pushViewController(controller)
-                                                }
+                                                component.context.sharedContext.pushPeerInfoController(context: component.context, peer: peer, mode: .myProfile, source: controller, push: { profileController in
+                                                    navigationController.pushViewController(profileController)
+                                                })
                                             })
                                             return true
                                         }
@@ -7801,7 +7923,7 @@ public final class StoryItemSetContainerComponent: Component {
         }
         
         func updateModalTransitionFactor(_ value: CGFloat, transition: ContainedViewLayoutTransition) {
-            guard let component = self.component, case .compact = component.metrics.widthClass else {
+            guard let component = self.component, !component.isCardLayout else {
                 return
             }
             
@@ -7844,7 +7966,7 @@ final class HeaderContextReferenceContentSource: ContextReferenceContentSource {
     }
 
     func transitionInfo() -> ContextControllerReferenceViewInfo? {
-        return ContextControllerReferenceViewInfo(referenceView: self.sourceView, contentAreaInScreenSpace: UIScreen.main.bounds, actionsPosition: self.position)
+        return ContextControllerReferenceViewInfo(referenceView: self.sourceView, contentAreaInScreenSpace: mainWindowScreenBounds, actionsPosition: self.position)
     }
 }
 
@@ -7860,11 +7982,11 @@ final class ListContextExtractedContentSource: ContextExtractedContentSource {
     }
     
     func takeView() -> ContextControllerTakeViewInfo? {
-        return ContextControllerTakeViewInfo(containingItem: .view(self.contentView), contentAreaInScreenSpace: UIScreen.main.bounds)
+        return ContextControllerTakeViewInfo(containingItem: .view(self.contentView), contentAreaInScreenSpace: mainWindowScreenBounds)
     }
     
     func putBack() -> ContextControllerPutBackViewInfo? {
-        return ContextControllerPutBackViewInfo(contentAreaInScreenSpace: UIScreen.main.bounds)
+        return ContextControllerPutBackViewInfo(contentAreaInScreenSpace: mainWindowScreenBounds)
     }
 }
 

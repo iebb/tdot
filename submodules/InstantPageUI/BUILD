@@ -12,13 +12,13 @@ swift_library(
         "-warnings-as-errors",
     ],
     deps = [
+        "//Nagram/SensitiveMedia:NagramSensitiveMedia", # MARK: NAGRAM
         "//submodules/UrlWhitelist",
         "//submodules/SSignalKit/SwiftSignalKit:SwiftSignalKit",
         "//submodules/AsyncDisplayKit:AsyncDisplayKit",
         "//submodules/CheckNode:CheckNode",
         "//submodules/Display:Display",
         "//submodules/UIKitRuntimeUtils:UIKitRuntimeUtils",
-        "//submodules/Postbox:Postbox",
         "//submodules/TelegramCore:TelegramCore",
         "//submodules/TelegramUIPreferences:TelegramUIPreferences",
         "//submodules/TextFormat:TextFormat",
@@ -60,6 +60,8 @@ swift_library(
     ]),
     deps = [
         ":InstantPageUI",
+        "//submodules/MosaicLayout:MosaicLayout",
+        "//submodules/SSignalKit/SwiftSignalKit:SwiftSignalKit",
         "//submodules/TelegramUI/Components/RichTextEditor:RichTextEditorUIKit",
         "//submodules/TelegramUI/Components/RichTextEditor:RichTextEditorCore",
         "//submodules/TelegramPresentationData:TelegramPresentationData",
@@ -70,6 +72,9 @@ swift_library(
         "//submodules/TelegramUI/Components/UnsupportedContentPill",
         "//submodules/TelegramUI/Components/RichTextButtonIcons",
         "//submodules/TelegramUI/Components/RichTextEditorMessageConversion",
+        "//submodules/SemanticStatusNode:SemanticStatusNode",
+        "//submodules/MediaPlayer:UniversalMediaPlayer",
+        "//third-party/SwiftMath:SwiftMath",
     ],
 )
 
@@ -89,6 +94,8 @@ ios_unit_test(
     # the dependency graph, which the -Werror config turns fatal.
     minimum_os_version = "15.0",
     runner = ":InstantPageUITestRunner",
+    # The formula font, which the InstantPageMath*Tests typeset with.
+    resources = ["//submodules/TelegramUI:MathFontResources"],
     deps = [
         ":InstantPageUITestsLib",
     ],

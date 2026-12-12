@@ -235,8 +235,18 @@ public func entityPreservingFallbackAttributedString(
         return result
     }
 
-    func appendParagraph(_ paragraph: NSAttributedString, blockAttribute: ChatTextInputTextQuoteAttribute?) {
-        if paragraph.length == 0 {
+    // MARK: NAGRAM — inside a quote a blank line is part of the quote's text, so it is kept (see `.blockQuote`).
+    var quoteDepth = 0
+
+    func isEmptyParagraph(_ block: ChatInputBlock) -> Bool {
+        if case let .paragraph(paragraph) = block {
+            return attributedRuns(paragraph.runs).length == 0
+        }
+        return false
+    }
+
+    func appendParagraph(_ paragraph: NSAttributedString, blockAttribute: ChatTextInputTextQuoteAttribute?, keepIfEmpty: Bool = false) {
+        if paragraph.length == 0 && !keepIfEmpty {
             return
         }
         appendSeparatorIfNeeded()
@@ -255,7 +265,7 @@ public func entityPreservingFallbackAttributedString(
         for block in content.blocks {
             switch block {
             case let .paragraph(paragraph):
-                appendRuns(paragraph.runs, blockAttribute: inheritedBlockAttribute)
+                appendParagraph(attributedRuns(paragraph.runs), blockAttribute: inheritedBlockAttribute, keepIfEmpty: quoteDepth > 0)
             case let .code(code):
                 let blockAttribute = inheritedBlockAttribute ?? ChatTextInputTextQuoteAttribute(kind: .code(language: code.language), isCollapsed: false)
                 appendParagraph(attributedRuns(code.runs, preserveInlineAttributes: inheritedBlockAttribute != nil), blockAttribute: blockAttribute)
@@ -265,7 +275,33 @@ public func entityPreservingFallbackAttributedString(
                 appendRuns(pullQuote.author, blockAttribute: inheritedBlockAttribute)
             case let .blockQuote(blockQuote):
                 let quoteAttribute = inheritedBlockAttribute ?? ChatTextInputTextQuoteAttribute(kind: .quote, isCollapsed: blockQuote.collapsed)
-                appendContent(blockQuote.content, inheritedBlockAttribute: quoteAttribute)
+                if inheritedBlockAttribute == nil {
+                    // MARK: NAGRAM — one quote must stay one quote entity. Marking each line on its own left the
+                    // "\n" between lines unmarked, so every line became its own quote, and blank lines were dropped.
+                    // Keep the blank lines between the quote's lines, trim the ones at its edges, and mark the whole
+                    // run, separators included.
+                    var quoteBlocks = blockQuote.content.blocks
+                    while let first = quoteBlocks.first, isEmptyParagraph(first) {
+                        quoteBlocks.removeFirst()
+                    }
+                    while let last = quoteBlocks.last, isEmptyParagraph(last) {
+                        quoteBlocks.removeLast()
+                    }
+                    let wasFirst = isFirst
+                    let quoteStart = result.length
+                    quoteDepth += 1
+                    appendContent(ChatInputContent(blocks: quoteBlocks), inheritedBlockAttribute: quoteAttribute)
+                    quoteDepth -= 1
+                    var start = quoteStart
+                    if !wasFirst && start < result.length && (result.string as NSString).character(at: start) == 0x0A {
+                        start += 1
+                    }
+                    if start < result.length {
+                        result.addAttribute(ChatTextInputAttributes.block, value: quoteAttribute, range: NSRange(location: start, length: result.length - start))
+                    }
+                } else {
+                    appendContent(blockQuote.content, inheritedBlockAttribute: quoteAttribute)
+                }
                 appendRuns(blockQuote.author, blockAttribute: inheritedBlockAttribute)
             case let .details(details):
                 // Defensive entity-path fallback (details normally forces the rich path): flatten the title
@@ -296,6 +332,121 @@ public func entityPreservingFallbackAttributedString(
 
     appendContent(content, inheritedBlockAttribute: nil)
     return result
+}
+
+/// `content` reduced to what a media caption can hold, text + message entities, keeping all of its text: a
+/// heading becomes a plain line, a list item a line starting with its marker, a table row a line of
+/// tab-separated cells, a detail block its title's line and then its content, a pull quote or a quote with an
+/// author a quote followed by the author's line, a quote nested in a quote part of the outer one, a formula
+/// its source and a media block its caption. Buttons are removed: a pill's label is not document text and
+/// has no entity form, and a line that held only buttons leaves no empty line behind. The result is
+/// entity-expressible (`chatComposerEditRoute`). `entityPreservingFallbackAttributedString` above, the premium
+/// "Send Without Formatting", is the older flattener of the same content and keeps less: no empty lines, no list
+/// markers.
+public func chatInputContentForMediaCaption(_ content: ChatInputContent) -> ChatInputContent {
+    var orderedCounters: [Int32: Int] = [:]
+
+    func captionRuns(_ runs: [ChatInputRun]) -> [ChatInputRun] {
+        return runs.compactMap { run -> ChatInputRun? in
+            if case .button = run.attributes.entity {
+                return nil
+            }
+            var run = run
+            if let formula = run.attributes.formula {
+                run.text = formula
+                run.attributes.formula = nil
+            }
+            return run
+        }
+    }
+
+    func isEmptyText(_ runs: [ChatInputRun]) -> Bool {
+        return runs.allSatisfy { $0.text.isEmpty }
+    }
+
+    func line(_ runs: [ChatInputRun]) -> ChatInputBlock {
+        return .paragraph(ChatInputParagraph(runs: runs))
+    }
+
+    func flatten(_ content: ChatInputContent, inQuote: Bool) -> [ChatInputBlock] {
+        var blocks: [ChatInputBlock] = []
+
+        func appendLineIfNotEmpty(_ runs: [ChatInputRun]) {
+            let runs = captionRuns(runs)
+            if !isEmptyText(runs) {
+                blocks.append(line(runs))
+            }
+        }
+
+        for block in content.blocks {
+            switch block {
+            case let .paragraph(paragraph):
+                var runs = captionRuns(paragraph.runs)
+                if isEmptyText(runs) && !isEmptyText(paragraph.runs) {
+                    continue
+                }
+                if let list = paragraph.list {
+                    runs.insert(ChatInputRun(text: listMarkerText(for: list, counters: &orderedCounters)), at: 0)
+                } else {
+                    // A non-list paragraph ends any ordered run, as in `attributedString(from:renderListMarkers:)`.
+                    orderedCounters.removeAll()
+                }
+                blocks.append(line(runs))
+            case let .code(code):
+                let runs = captionRuns(code.runs)
+                if isEmptyText(runs) && !isEmptyText(code.runs) {
+                    continue
+                }
+                if inQuote {
+                    blocks.append(line(runs))
+                } else {
+                    blocks.append(.code(ChatInputCode(language: code.language, runs: runs)))
+                }
+            case let .pullQuote(pullQuote):
+                if inQuote {
+                    appendLineIfNotEmpty(pullQuote.runs)
+                } else {
+                    let runs = captionRuns(pullQuote.runs)
+                    if !isEmptyText(runs) {
+                        blocks.append(.blockQuote(ChatInputBlockQuote(content: ChatInputContent(blocks: [line(runs)]), collapsed: false)))
+                    }
+                }
+                appendLineIfNotEmpty(pullQuote.author)
+            case let .blockQuote(blockQuote):
+                let quoted = flatten(blockQuote.content, inQuote: true)
+                if inQuote {
+                    blocks.append(contentsOf: quoted)
+                } else if !quoted.isEmpty {
+                    blocks.append(.blockQuote(ChatInputBlockQuote(content: ChatInputContent(blocks: quoted), collapsed: blockQuote.collapsed)))
+                }
+                appendLineIfNotEmpty(blockQuote.author)
+            case let .details(details):
+                appendLineIfNotEmpty(details.title)
+                blocks.append(contentsOf: flatten(details.content, inQuote: inQuote))
+            case let .media(media):
+                appendLineIfNotEmpty(media.caption)
+            case let .table(table):
+                for row in table.rows {
+                    if row.cells.allSatisfy({ isEmptyText(captionRuns($0.runs)) }) {
+                        continue
+                    }
+                    var runs: [ChatInputRun] = []
+                    for i in 0 ..< row.cells.count {
+                        if i != 0 {
+                            runs.append(ChatInputRun(text: "\t"))
+                        }
+                        runs.append(contentsOf: row.cells[i].runs)
+                    }
+                    appendLineIfNotEmpty(runs)
+                }
+            case .buttonRow:
+                break
+            }
+        }
+        return blocks
+    }
+
+    return ChatInputContent(schemaVersion: content.schemaVersion, blocks: flatten(content, inQuote: false))
 }
 
 /// NSAttributedString → ChatInputContent (two-pass: carve non-paragraph block regions — code, EXPANDED quotes,
@@ -355,6 +506,24 @@ public func chatInputRuns(fromAttributedString attributedText: NSAttributedStrin
                          in: NSRange(location: 0, length: attributedText.length))
 }
 
+/// The body a `.collapsedBlock` placeholder carries, without the collapsed quote's own `.block` attribute.
+/// `chatInputStateStringWithAppliedEntities` (a `.textEntities` draft restore, a sent message opened for
+/// editing) folds a `.BlockQuote(isCollapsed: true)` run into the placeholder with that run's
+/// `.block(quote, isCollapsed: true)` still on it, where the composer's collapse toggle removes it. Read as
+/// is, it is a second quote nested in the collapsed one, which the entity set cannot express. Only a
+/// COLLAPSED quote attribute is the quote itself: a nested quote's body arrives expanded (a nested collapsed
+/// quote is its own `.collapsedBlock`), and a code block keeps its attribute. Content already stored in the
+/// structural form (`ChatInputContent`) does not pass through here.
+private func collapsedBlockBody(_ content: NSAttributedString) -> NSAttributedString {
+    let result = NSMutableAttributedString(attributedString: content)
+    content.enumerateAttribute(ChatTextInputAttributes.block, in: NSRange(location: 0, length: content.length), options: []) { value, range, _ in
+        if let quote = value as? ChatTextInputTextQuoteAttribute, case .quote = quote.kind, quote.isCollapsed {
+            result.removeAttribute(ChatTextInputAttributes.block, range: range)
+        }
+    }
+    return result
+}
+
 public func chatInputContent(from attributedText: NSAttributedString) -> ChatInputContent {
     let full = attributedText.string as NSString
     var blocks: [ChatInputBlock] = []
@@ -398,16 +567,13 @@ public func chatInputContent(from attributedText: NSAttributedString) -> ChatInp
     }
     // Each maximal `.block`/.quote run becomes one carve (adjacent equal-valued runs are already merged by
     // `enumerateAttribute`), so a multi-line quote stays one block and its interior "\n"s become inner paragraphs.
-    // MARK: NAGRAM — a quoted trailing "\n" does not pull the empty last line into the quote.
-    var nagramQuoteSeparators = Set<Int>()
+    // MARK: NAGRAM — a quoted trailing "\n" does not pull the empty last line into the quote. The empty line
+    // after it comes from the trailing-separator rule below.
     attributedText.enumerateAttribute(ChatTextInputAttributes.block, in: NSRange(location: 0, length: attributedText.length), options: []) { value, range, _ in
         if let q = value as? ChatTextInputTextQuoteAttribute, case .quote = q.kind {
             var quoteRange = range
             if quoteRange.length > 0 && full.character(at: quoteRange.location + quoteRange.length - 1) == 0x0A {
                 quoteRange.length -= 1
-                if quoteRange.length > 0 {
-                    nagramQuoteSeparators.insert(quoteRange.location + quoteRange.length)
-                }
             }
             if quoteRange.length > 0 {
                 carves.append((range: quoteRange, kind: .quote(collapsed: q.isCollapsed)))
@@ -424,8 +590,21 @@ public func chatInputContent(from attributedText: NSAttributedString) -> ChatInp
     var cursor = 0
     for carve in carves {
         var gapEnd = carve.range.location
-        if gapEnd > cursor && full.character(at: gapEnd - 1) == 0x0A { gapEnd -= 1 }
-        if gapEnd > cursor { blocks.append(contentsOf: paragraphBlocks(in: NSRange(location: cursor, length: gapEnd - cursor))) }
+        var gapHadSeparator = false
+        if gapEnd > cursor && full.character(at: gapEnd - 1) == 0x0A {
+            gapEnd -= 1
+            gapHadSeparator = true
+        }
+        if gapEnd > cursor {
+            blocks.append(contentsOf: paragraphBlocks(in: NSRange(location: cursor, length: gapEnd - cursor)))
+        } else if gapHadSeparator {
+            // The gap is exactly one "\n": the separator BEFORE this carve, with the cursor already past
+            // the separator after the previous block (or at the start). Between those two separators is
+            // one EMPTY line — `"A\n\nB"` between two quotes or code blocks is `[A] [p ""] [B]`, which
+            // `attributedString(from:)` encodes exactly so. Emitting nothing lost that line on every edit
+            // load of a sent message (composer harness p20, `HarnessSendPathBlankLineReloadTests`).
+            blocks.append(.paragraph(ChatInputParagraph(style: .body, runs: [])))
+        }
         switch carve.kind {
         case let .code(language):
             blocks.append(.code(ChatInputCode(
@@ -438,17 +617,24 @@ public func chatInputContent(from attributedText: NSAttributedString) -> ChatInp
         case let .collapsedBlock(content):
             // `.collapsedBlock` attribute now maps to a collapsed `.blockQuote` (Task 16b).
             blocks.append(.blockQuote(ChatInputBlockQuote(
-                content: chatInputContent(from: content),
+                content: chatInputContent(from: collapsedBlockBody(content)),
                 collapsed: true)))
         }
         cursor = carve.range.location + carve.range.length
-        if cursor < full.length && full.character(at: cursor) == 0x0A { cursor += 1 }
+        if cursor < full.length && full.character(at: cursor) == 0x0A {
+            cursor += 1
+            if cursor == full.length {
+                // The separator after the block is the text's LAST character, so an empty line
+                // follows it: `"abc\n"` is `[code "abc"] [p ""]`, which `attributedString(from:)`
+                // encodes exactly so. Emitting nothing dropped the line, and the legacy composer,
+                // which writes the model back into its text view, then removed the line break
+                // outside UIKit's undo stack — the next Undo raised `NSRangeException`
+                // (`HarnessLegacyDeleteLineAfterBlockUndoTests`).
+                blocks.append(.paragraph(ChatInputParagraph(style: .body, runs: [])))
+            }
+        }
     }
     if cursor < full.length { blocks.append(contentsOf: paragraphBlocks(in: NSRange(location: cursor, length: full.length - cursor))) }
-    // MARK: NAGRAM
-    if cursor == full.length && nagramQuoteSeparators.contains(full.length - 1) {
-        blocks.append(.paragraph(ChatInputParagraph(style: .body, runs: [])))
-    }
 
     if blocks.isEmpty { blocks = [.paragraph(ChatInputParagraph())] }
     return ChatInputContent(blocks: blocks)

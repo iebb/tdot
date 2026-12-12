@@ -3,8 +3,8 @@ import PasscodeUI
 import LocalAuthentication
 import Foundation
 import SwiftSignalKit
+import TelegramAudio
 import UIKit
-import Postbox
 import TelegramCore
 import Display
 import DeviceAccess
@@ -23,18 +23,21 @@ import FetchManagerImpl
 import InAppPurchaseManager
 import NagramSettings
 import NagramSettingsSignal // MARK: NEXTGRAM
+import NagramSensitiveMedia // MARK: NAGRAM
 import NagramStrings
 import AnimationCache
 import MultiAnimationRenderer
 import DCTAnimationCacheImpl
 import DCTMultiAnimationRendererImpl
 import AppBundle
-import LottieSettings
 import DirectMediaImageCache
 import WalletContext
 import WalletConnectScreen
 import AlertUI
 import MetalEngine
+import MessageWidget
+import ChatListV2Model
+import SettingsModel
 
 private final class DeviceSpecificContactImportContext {
     let disposable = MetaDisposable()
@@ -51,7 +54,7 @@ private final class DeviceSpecificContactImportContext {
 private final class DeviceSpecificContactImportContexts {
     private let queue: Queue
     
-    private var contexts: [PeerId: DeviceSpecificContactImportContext] = [:]
+    private var contexts: [EnginePeer.Id: DeviceSpecificContactImportContext] = [:]
     
     init(queue: Queue) {
         self.queue = queue
@@ -61,8 +64,8 @@ private final class DeviceSpecificContactImportContexts {
         assert(self.queue.isCurrent())
     }
     
-    func update(account: Account, deviceContactDataManager: DeviceContactDataManager, references: [PeerId: DeviceContactBasicDataWithReference]) {
-        var validIds = Set<PeerId>()
+    func update(account: Account, deviceContactDataManager: DeviceContactDataManager, references: [EnginePeer.Id: DeviceContactBasicDataWithReference]) {
+        var validIds = Set<EnginePeer.Id>()
         for (peerId, reference) in references {
             validIds.insert(peerId)
             
@@ -108,7 +111,7 @@ private final class DeviceSpecificContactImportContexts {
             }
         }
         
-        var removeIds: [PeerId] = []
+        var removeIds: [EnginePeer.Id] = []
         for peerId in self.contexts.keys {
             if !validIds.contains(peerId) {
                 removeIds.append(peerId)
@@ -120,7 +123,16 @@ private final class DeviceSpecificContactImportContexts {
     }
 }
 
+/// One account's widget switches from its app configuration (read once per configuration: `getAppConfigValue` is
+/// expensive), through MessageWidget's one builder, which its tests use too.
+private func messageWidgetSwitches(_ data: JSON?) -> MessageWidgetAppConfiguration.Switches {
+    return MessageWidgetAppConfiguration.Switches(lookup: { data?[$0] })
+}
+
 public final class AccountContextImpl: AccountContext {
+    /// This context's entry in the process-wide widget switches (`MessageWidgetAppConfiguration`).
+    private let messageWidgetSwitchesOwner = AnyHashable(UUID())
+
     public let sharedContextImpl: SharedAccountContextImpl
     public var sharedContext: SharedAccountContext {
         return self.sharedContextImpl
@@ -143,6 +155,7 @@ public final class AccountContextImpl: AccountContext {
     public let tonContext: StarsContext?
     public let walletContext: WalletContext?
     private let walletTonConnectDisposable = MetaDisposable()
+    private let widgetWalletDisposable = MetaDisposable()
     private let walletTonConnectDecisionDisposable = MetaDisposable()
     private var walletTonConnectState: WalletContext.TonConnectState?
     private var walletTonConnectController: ViewController?
@@ -172,14 +185,6 @@ public final class AccountContextImpl: AccountContext {
     
     public var currentAppConfiguration: Atomic<AppConfiguration>
     private let _appConfiguration = Promise<AppConfiguration>()
-
-    /// Resolved once and refreshed from the two subscriptions that feed it,
-    /// rather than recomputed per read: this is consulted on every animated
-    /// sticker and on every LottieComponent construction, and resolving it
-    /// copies the whole ExperimentalUISettings struct (retaining its string and
-    /// array fields) and hashes a dictionary key — far too much work to repeat
-    /// per playback.
-    private let cachedLottieRenderingSettings: Atomic<LottieRenderingSettings>
     public var appConfiguration: Signal<AppConfiguration, NoError> {
         return self._appConfiguration.get()
     }
@@ -318,18 +323,24 @@ public final class AccountContextImpl: AccountContext {
     
     public let imageCache: AnyObject?
     
-    public init(sharedContext: SharedAccountContextImpl, account: Account, limitsConfiguration: LimitsConfiguration, contentSettings: ContentSettings, appConfiguration: AppConfiguration, availableReplyColors: EngineAvailableColorOptions, availableProfileColors: EngineAvailableColorOptions, temp: Bool = false)
+    /// `premium`, the stored account peer's Premium status and the user limits for it, seeds `isPremium` and `userLimits`
+    /// until the account peer's subscription delivers them; without it they start as a non-Premium account's defaults.
+    public init(sharedContext: SharedAccountContextImpl, account: Account, limitsConfiguration: LimitsConfiguration, contentSettings: ContentSettings, appConfiguration: AppConfiguration, availableReplyColors: EngineAvailableColorOptions, availableProfileColors: EngineAvailableColorOptions, premium: (isPremium: Bool, userLimits: EngineConfiguration.UserLimits)? = nil, temp: Bool = false)
     {
         self.sharedContextImpl = sharedContext
         self.account = account
         self.engine = TelegramEngine(account: account)
+        // MARK: NAGRAM — Prune this account's analysis cache and register existing verdicts in Storage Usage.
+        let resources = self.engine.resources
+        let cacheDirectory = URL(fileURLWithPath: resources.mediaBasePath).appendingPathComponent("cache", isDirectory: true)
+        nagramMaintainSensitiveMediaCache(in: cacheDirectory, refreshSizes: resources.refreshCachedRepresentationSizes(at:))
         
         self.imageCache = DirectMediaImageCache(account: account)
         
-        self.userLimits = EngineConfiguration.UserLimits(UserLimitsConfiguration.defaultValue)
+        self.userLimits = premium?.userLimits ?? EngineConfiguration.UserLimits(UserLimitsConfiguration.defaultValue)
         self.peerNameColors = PeerNameColors.with(availableReplyColors: availableReplyColors, availableProfileColors: availableProfileColors)
         self.audioTranscriptionTrial = AudioTranscription.TrialState.defaultValue
-        self.isPremium = false
+        self.isPremium = premium?.isPremium ?? false
         self.isFrozen = false
         
         self.downloadedMediaStoreManager = DownloadedMediaStoreManagerImpl(postbox: account.postbox, accountManager: sharedContext.accountManager)
@@ -389,8 +400,8 @@ public final class AccountContextImpl: AccountContext {
         self.cachedGroupCallContexts = AccountGroupCallContextCacheImpl()
         
         let cacheStorageBox = self.account.postbox.mediaBox.cacheStorageBox
-        self.animationCache = DCTAnimationCacheImpl(basePath: self.account.postbox.mediaBox.basePath + "/animation-cache", allocateTempFile: {
-            return TempBox.shared.tempFile(fileName: "file").path
+        self.animationCache = DCTAnimationCacheImpl(basePath: self.engine.resources.mediaBasePath + "/animation-cache", allocateTempFile: {
+            return EngineTempBox.shared.tempFile(fileName: "file").path
         }, updateStorageStats: { path, size in
             if let pathData = path.data(using: .utf8) {
                 cacheStorageBox.update(id: pathData, size: size)
@@ -398,6 +409,8 @@ public final class AccountContextImpl: AccountContext {
         })
         self.animationRenderer = DCTMultiAnimationRendererImpl()
         (self.animationRenderer as? DCTMultiAnimationRendererImpl)?.useYuvA = sharedContext.immediateExperimentalUISettings.compressedEmojiCache
+        MessageWidgetIsolation.usesExtension = sharedContext.immediateExperimentalUISettings.widgetsInExtension
+        MessageWidgetEngine.debugOverride = MessageWidgetEngine.Override(rawValue: sharedContext.immediateExperimentalUISettings.widgetEngine) ?? .server
         
         let updatedLimitsConfiguration = self.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.ApplicationSpecificPreference(key: PreferencesKeys.limitsConfiguration))
         |> map { preferences -> LimitsConfiguration in
@@ -425,26 +438,54 @@ public final class AccountContextImpl: AccountContext {
         
         let updatedAppConfiguration = getAppConfiguration(engine: self.engine)
         self.currentAppConfiguration = Atomic(value: appConfiguration)
-        self.cachedLottieRenderingSettings = Atomic(value: AccountContextImpl.resolveLottieRenderingSettings(
-            appConfiguration: appConfiguration,
-            experimentalSettings: sharedContext.immediateExperimentalUISettings
-        ))
         self._appConfiguration.set(.single(appConfiguration) |> then(updatedAppConfiguration))
+        // The widget switches are process-wide and the configuration is this account's: each live account sets its own,
+        // the strictest applies, and a temporary context sets none (its default configuration turned isolation off).
+        MessageWidgetIsolationLog.appLogger = { line in
+            Logger.shared.log("MessageWidget", line)
+        }
+        let messageWidgetSwitchesOwner = self.messageWidgetSwitchesOwner
+        if !temp {
+            MessageWidgetAppConfiguration.set(messageWidgetSwitches(appConfiguration.data), owner: messageWidgetSwitchesOwner)
+        }
                 
         let currentAppConfiguration = self.currentAppConfiguration
-        let cachedLottieRenderingSettings = self.cachedLottieRenderingSettings
-        let lottieSharedContext = sharedContext
         self.appConfigurationDisposable = (self._appConfiguration.get()
         |> deliverOnMainQueue).start(next: { value in
             let _ = currentAppConfiguration.swap(value)
-            let _ = cachedLottieRenderingSettings.swap(AccountContextImpl.resolveLottieRenderingSettings(
-                appConfiguration: value,
-                experimentalSettings: lottieSharedContext.immediateExperimentalUISettings
-            ))
             
             // Switches off the on-disk archive of compiled Metal pipelines (now, and on later launches until the key
             // is removed); pipelines are then compiled on first use as before.
             MetalEngine.shared.pipelineCache.setArchiveDisabled(value.data?["ios_killswitch_disable_metal_pipeline_cache"] != nil)
+
+            // The concurrent audio session's killswitch, for the next launch: the session is chosen before any
+            // configuration loads (`ConcurrentAudioSessionSwitch`). A test-server account's configuration is not
+            // production's, and a fresh store's default configuration states nothing.
+            if !temp, !account.testingEnvironment, let killswitch = ConcurrentAudioSessionSwitch.serverKillswitch(hasServerConfiguration: value.data != nil, appConfigurationValue: { key in
+                return value.data?[key]
+            }) {
+                ConcurrentAudioSessionSwitch.rememberKillswitch(killswitch)
+            }
+            
+            // Chat list v2's killswitch as this account's server stated it, for the launch after a login or Clear
+            // Database, whose configuration is the default until the server's arrives (`ChatListV2SwitchMemory`). A
+            // test-server account's configuration is not production's, so it is not remembered.
+            if !temp, !account.testingEnvironment, let killswitch = ChatListV2Switch.serverKillswitch(hasServerConfiguration: value.data != nil, appConfigurationValue: { key in
+                return value.data?[key]
+            }) {
+                ChatListV2SwitchMemory().remember(killswitch, accountId: account.id.int64)
+            }
+            // Settings v2's killswitch, kept the same way (`SettingsV2SwitchMemory`).
+            if !temp, !account.testingEnvironment, let killswitch = SettingsV2Switch.serverKillswitch(hasServerConfiguration: value.data != nil, appConfigurationValue: { key in
+                return value.data?[key]
+            }) {
+                SettingsV2SwitchMemory().remember(killswitch, accountId: account.id.int64)
+            }
+            
+            // Read here once per configuration: bubble layout reads the flags on every pass, on any thread.
+            if !temp {
+                MessageWidgetAppConfiguration.set(messageWidgetSwitches(value.data), owner: messageWidgetSwitchesOwner)
+            }
             
             guard let data = appConfiguration.data else {
                 return
@@ -457,7 +498,7 @@ public final class AccountContextImpl: AccountContext {
             if let url = data["ios_update_url"] as? String, !url.isEmpty {
                 let _ = (sharedContext.accountManager.transaction { transaction -> Void in
                     transaction.updateSharedData(ApplicationSpecificSharedDataKeys.updateSettings, { _ in
-                        return PreferencesEntry(UpdateSettings(url: url))
+                        return EnginePreferencesEntry(UpdateSettings(url: url))
                     })
                 }).start()
             }
@@ -651,11 +692,9 @@ public final class AccountContextImpl: AccountContext {
                 return
             }
             (self.animationRenderer as? DCTMultiAnimationRendererImpl)?.useYuvA = settings.compressedEmojiCache
-
-            let _ = self.cachedLottieRenderingSettings.swap(AccountContextImpl.resolveLottieRenderingSettings(
-                appConfiguration: self.currentAppConfiguration.with { $0 },
-                experimentalSettings: settings
-            ))
+            // Debug Settings ▸ "Widgets in the runtime extension": widgets booted from now on.
+            MessageWidgetIsolation.usesExtension = settings.widgetsInExtension
+            MessageWidgetEngine.debugOverride = MessageWidgetEngine.Override(rawValue: settings.widgetEngine) ?? .server
         })
 
         self.twoStepAuthData.set(
@@ -670,6 +709,18 @@ public final class AccountContextImpl: AccountContext {
         )
 
         if let walletContext = self.walletContext {
+            self.account.walletTransferTasksRunning.set(walletContext.hasTransferBackgroundTasks)
+            // widget-sandbox v0.5.0 (sdk-v1 §5.13): message widgets get the wallet where it is available to this user
+            // (wallet_available) and this device can sign for it (the user's call of 2026-10-30).
+            let widgetWalletAccountId = self.account.peerId.id._internalGetInt64Value()
+            let widgetWalletOwner = ObjectIdentifier(self)
+            self.widgetWalletDisposable.set((combineLatest(
+                self._appConfiguration.get() |> map { WalletConfiguration.with(appConfiguration: $0).isAvailable } |> distinctUntilChanged,
+                walletContext.widgetWalletReady
+            )
+            |> deliverOnMainQueue).start(next: { isAvailable, isReady in
+                MessageWidgetWalletAvailability.set(isAvailable && isReady, accountId: widgetWalletAccountId, owner: widgetWalletOwner)
+            }))
             self.walletTonConnectDisposable.set((walletContext.tonConnectState
             |> deliverOnMainQueue).start(next: { [weak self] state in
                 self?.updateWalletTonConnectPresentation(state)
@@ -703,7 +754,15 @@ public final class AccountContextImpl: AccountContext {
     }
 
     deinit {
+        MessageWidgetAppConfiguration.set(nil, owner: self.messageWidgetSwitchesOwner)
+        if self.walletContext != nil {
+            self.account.walletTransferTasksRunning.set(.single(false))
+        }
         self.walletTonConnectDisposable.dispose()
+        self.widgetWalletDisposable.dispose()
+        if self.walletContext != nil {
+            MessageWidgetWalletAvailability.release(accountId: self.account.peerId.id._internalGetInt64Value(), owner: ObjectIdentifier(self))
+        }
         self.walletTonConnectDecisionDisposable.dispose()
         self.limitsConfigurationDisposable?.dispose()
         self.managedAppSpecificContactsDisposable?.dispose()
@@ -740,7 +799,7 @@ public final class AccountContextImpl: AccountContext {
         }
     }
     
-    public func chatLocationInput(for location: ChatLocation, contextHolder: Atomic<ChatLocationContextHolder?>) -> ChatLocationInput {
+    public func chatLocationInput(for location: ChatLocation, contextHolder: Atomic<ChatLocationContextHolder?>) -> EngineChatLocationInput {
         switch location {
         case let .peer(peerId):
             return .peer(peerId: peerId, threadId: nil)
@@ -756,16 +815,16 @@ public final class AccountContextImpl: AccountContext {
         }
     }
     
-    public func chatLocationOutgoingReadState(for location: ChatLocation, contextHolder: Atomic<ChatLocationContextHolder?>) -> Signal<MessageId?, NoError> {
+    public func chatLocationOutgoingReadState(for location: ChatLocation, contextHolder: Atomic<ChatLocationContextHolder?>) -> Signal<EngineMessage.Id?, NoError> {
         switch location {
         case .peer:
             return .single(nil)
         case let .replyThread(data):
             if data.isForumPost, let peerId = location.peerId {
                 return self.engine.data.subscribe(TelegramEngine.EngineData.Item.Messages.ThreadInfo(peerId: data.peerId, threadId: data.threadId))
-                |> map { threadData -> MessageId? in
+                |> map { threadData -> EngineMessage.Id? in
                     if let threadData {
-                        return MessageId(peerId: peerId, namespace: Namespaces.Message.Cloud, id: threadData.maxOutgoingReadId)
+                        return EngineMessage.Id(peerId: peerId, namespace: Namespaces.Message.Cloud, id: threadData.maxOutgoingReadId)
                     } else {
                         return nil
                     }
@@ -806,7 +865,7 @@ public final class AccountContextImpl: AccountContext {
         }
     }
     
-    public func applyMaxReadIndex(for location: ChatLocation, contextHolder: Atomic<ChatLocationContextHolder?>, messageIndex: MessageIndex) {
+    public func applyMaxReadIndex(for location: ChatLocation, contextHolder: Atomic<ChatLocationContextHolder?>, messageIndex: EngineMessage.Index) {
         switch location {
         case .peer:
             let _ = self.engine.messages.applyMaxReadIndexInteractively(index: messageIndex).start()
@@ -818,11 +877,11 @@ public final class AccountContextImpl: AccountContext {
         }
     }
     
-    public func scheduleGroupCall(peerId: PeerId, parentController: ViewController) {
+    public func scheduleGroupCall(peerId: EnginePeer.Id, parentController: ViewController) {
         let _ = self.sharedContext.callManager?.scheduleGroupCall(context: self, peerId: peerId, endCurrentIfAny: true, parentController: parentController)
     }
     
-    public func joinGroupCall(peerId: PeerId, invite: String?, requestJoinAsPeerId: ((@escaping (PeerId?) -> Void) -> Void)?, activeCall: EngineGroupCallDescription) {
+    public func joinGroupCall(peerId: EnginePeer.Id, invite: String?, requestJoinAsPeerId: ((@escaping (EnginePeer.Id?) -> Void) -> Void)?, activeCall: EngineGroupCallDescription) {
         let callResult = self.sharedContext.callManager?.joinGroupCall(context: self, peerId: peerId, invite: invite, requestJoinAsPeerId: requestJoinAsPeerId, initialCall: activeCall, endCurrentIfAny: false)
         if let callResult = callResult, case let .alreadyInProgress(currentCallType) = callResult {
             if case let .peer(currentPeerId) = currentCallType, currentPeerId == peerId {
@@ -1021,9 +1080,9 @@ public final class AccountContextImpl: AccountContext {
         }
     }
     
-    public func requestCall(peerId: PeerId, isVideo: Bool, completion: @escaping () -> Void) {
+    public func requestCall(peerId: EnginePeer.Id, isVideo: Bool, completion: @escaping () -> Void) {
         // MARK: NAGRAM — 通话前确认:原逻辑封装为 makeCall,confirmCalls 开启时先弹确认
-        let makeCall: () -> Void = {
+        let makeCall: () -> Void = { [self] in
         guard let callResult = self.sharedContext.callManager?.requestCall(context: self, peerId: peerId, isVideo: isVideo, endCurrentIfAny: false) else {
             return
         }
@@ -1108,24 +1167,6 @@ public final class AccountContextImpl: AccountContext {
             return value
         }
         return nil
-    }
-
-    public var lottieRenderingSettings: LottieRenderingSettings {
-        return self.cachedLottieRenderingSettings.with { $0 }
-    }
-
-    fileprivate static func resolveLottieRenderingSettings(appConfiguration: AppConfiguration, experimentalSettings: ExperimentalUISettings) -> LottieRenderingSettings {
-        // Default on; the server can roll it back and outranks the debug switch,
-        // because the point of a killswitch is that setting it guarantees no
-        // tlottie in the field. The device-local opt-out is the switch itself.
-        var backend: LottieBackend = .tlottie
-        if experimentalSettings.forceRLottieBackend {
-            backend = .rlottie
-        }
-        if let data = appConfiguration.data, data["ios_killswitch_disable_tlottie"] != nil {
-            backend = .rlottie
-        }
-        return LottieRenderingSettings(backend: backend)
     }
 }
 
@@ -1217,6 +1258,22 @@ private func loadCountryCodes() -> [Country] {
     return result
 }
 
+private func tonConnectFailureText(_ failure: TonConnectFailure, strings: PresentationStrings) -> String {
+    switch failure {
+    case .unavailable: return strings.Wallet_TonConnect_Error_Unavailable
+    case .invalidLink: return strings.Wallet_TonConnect_Error_InvalidLink
+    case .conflictingLink: return strings.Wallet_TonConnect_Error_ConflictingLink
+    case .invalidManifest: return strings.Wallet_TonConnect_Error_InvalidManifest
+    case .wrongNetwork: return strings.Wallet_TonConnect_Error_WrongNetwork
+    case .bridgeUnavailable: return strings.Wallet_TonConnect_Error_BridgeUnavailable
+    case .outcomeUnknown: return strings.Wallet_TonConnect_Error_OutcomeUnknown
+    case .keyMismatch: return strings.Wallet_TonConnect_Error_KeyMismatch
+    case .expired: return strings.Wallet_TonConnect_Error_Expired
+    case .handledElsewhere: return strings.Wallet_TonConnect_Error_HandledElsewhere
+    case .insufficientBalance: return strings.Wallet_TonConnect_Error_InsufficientBalance
+    }
+}
+
 private extension AccountContextImpl {
     func dismissWalletTonConnectController() {
         let controller = self.walletTonConnectController
@@ -1254,14 +1311,17 @@ private extension AccountContextImpl {
                     TextAlertAction(type: .genericAction, title: strings.Common_Cancel, action: {
                         walletContext.closeTonConnectPresentation(id: requestId)
                     }),
-                    TextAlertAction(type: .defaultAction, title: "Retry", action: {
+                    TextAlertAction(type: .defaultAction, title: strings.Wallet_Retry, action: {
                         walletContext.retryTonConnectRequest(id: requestId)
                     })
                 ]
             } else {
-                actions = [TextAlertAction(type: .defaultAction, title: strings.Common_OK, action: {})]
+                let diagnosticId = diagnostic.id
+                actions = [TextAlertAction(type: .defaultAction, title: strings.Common_OK, action: { [weak self] in
+                    self?.walletContext?.dismissTonConnectDiagnostic(id: diagnosticId)
+                })]
             }
-            let controller = textAlertController(context: self, title: nil, text: diagnostic.failure.message,
+            let controller = textAlertController(context: self, title: nil, text: tonConnectFailureText(diagnostic.failure, strings: strings),
                 actions: actions, dismissOnOutsideTap: diagnostic.requestId == nil)
             self.walletTonConnectDiagnosticController = controller
             self.sharedContext.presentGlobalController(controller, nil)

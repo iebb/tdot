@@ -2,7 +2,7 @@ import Foundation
 import MtProtoKit
 import Postbox
 import SwiftSignalKit
-import TelegramApi
+internal import TelegramApi
 
 public extension TelegramEngine {
     final class Wallet {
@@ -16,12 +16,63 @@ public extension TelegramEngine {
             return _internal_getWalletState(account: self.account)
         }
 
+        public func card() -> Signal<WalletCard?, NoError> {
+            let key = PostboxViewKey.cachedPeerData(peerId: self.account.peerId)
+            return self.account.postbox.combinedView(keys: [key])
+            |> map { view in
+                ((view.views[key] as? CachedPeerDataView)?.cachedPeerData as? CachedUserData)?.walletCard
+            }
+            |> distinctUntilChanged
+        }
+
+        public func refreshCard() -> Signal<Bool, NoError> {
+            return _internal_fetchAndUpdateCachedPeerData(accountPeerId: self.account.peerId,
+                peerId: self.account.peerId, network: self.account.network, postbox: self.account.postbox)
+        }
+
+        public func setCardStickers(_ stickers: [WalletCard.InputSticker], backgroundNftAddress: String? = nil) -> Signal<WalletCard, WalletCardUpdateError> {
+            return _internal_setWalletCardStickers(account: self.account, stickers: stickers, backgroundNftAddress: backgroundNftAddress)
+        }
+
         public func getNfts(offset: String, limit: Int32 = 20) -> Signal<WalletNfts, WalletGetNftsError> {
             return _internal_getWalletNfts(account: self.account, offset: offset, limit: limit)
         }
 
         public func getExistingWaltBalance() -> Signal<WalletExistingBalance?, NoError> {
             return _internal_getExistingWaltBalance(account: self.account)
+        }
+
+        public func getStakingInfo() -> Signal<WalletStakingInfo, WalletStakingError> {
+            return _internal_getWalletStakingInfo(account: self.account)
+        }
+
+        /// The last position stored for the wallet with `address`.
+        public func getCachedStakingInfo(address: String) -> Signal<WalletStakingInfo?, NoError> {
+            return _internal_getCachedWalletStakingInfo(account: self.account, address: address)
+        }
+
+        public func setCachedStakingInfo(address: String, info: WalletStakingInfo?) -> Signal<Void, NoError> {
+            return _internal_setCachedWalletStakingInfo(account: self.account, address: address, info: info)
+        }
+
+        /// The withdrawals this device sent from the wallet with `address`, newest last.
+        public func getStakingRequests(address: String) -> Signal<[WalletStakingWithdrawalRequest], NoError> {
+            return _internal_getWalletStakingRequests(account: self.account, address: address)
+        }
+
+        public func setStakingRequests(address: String, requests: [WalletStakingWithdrawalRequest]) -> Signal<Void, NoError> {
+            return _internal_setWalletStakingRequests(account: self.account, address: address, requests: requests)
+        }
+
+        /// The message that stakes: `amount` is everything it carries, the pool's returned reserve included. With
+        /// `stakeAll` the server picks the amount.
+        public func prepareStake(amount: Int64, stakeAll: Bool) -> Signal<WalletStakingPrepared, WalletStakingError> {
+            return _internal_prepareWalletStake(account: self.account, amount: amount, stakeAll: stakeAll)
+        }
+
+        /// The message that takes `amount` out of the pool (everything with `withdrawAll`). Its value is a fee reserve, not `amount`.
+        public func prepareUnstake(amount: Int64, withdrawAll: Bool) -> Signal<WalletStakingPrepared, WalletStakingError> {
+            return _internal_prepareWalletUnstake(account: self.account, amount: amount, withdrawAll: withdrawAll)
         }
 
         public func getGaslessInfo() -> Signal<WalletGaslessInfo, WalletGetGaslessInfoError> {
@@ -130,6 +181,10 @@ public extension TelegramEngine {
                 force: force,
                 ageLimit: ageLimit
             )
+        }
+
+        public func getCachedUserAddressPeers(addresses: [String]) -> Signal<[WalletTransactionPeer], NoError> {
+            return _internal_getCachedWalletUserAddressPeers(account: self.account, addresses: addresses)
         }
 
         public func getTransactions(

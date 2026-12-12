@@ -497,6 +497,22 @@ func binaryIndexOrLower(_ inputArr: [MessageHistoryMessageEntry], _ searchItem: 
     return hi
 }
 
+func binaryIndexOrLower(_ inputArr: [MutableMessageHistoryEntry], _ searchItem: HistoryViewAnchor) -> Int {
+    var lo = 0
+    var hi = inputArr.count - 1
+    while lo <= hi {
+        let mid = (lo + hi) / 2
+        if searchItem.internal_isGreater(than: inputArr[mid].index) {
+            lo = mid + 1
+        } else if searchItem.internal_isLower(than: inputArr[mid].index) {
+            hi = mid - 1
+        } else {
+            return mid
+        }
+    }
+    return hi
+}
+
 func binaryIndexOrLower(_ inputArr: [MessageHistoryMessageEntry], _ searchItem: HistoryViewAnchor) -> Int {
     var lo = 0
     var hi = inputArr.count - 1
@@ -937,6 +953,26 @@ struct HistoryViewHoles {
     }
 }
 
+/// What a loaded view holds back in one space (the no-hidden-gap design's R6): the block of ids it showed (the ids it
+/// was handed and those it showed when a hole was added under it) and the ids that may be missing: those of the space's
+/// holes, its own and those added since, that are not among its entries.
+private struct HistoryViewHoldBack {
+    let lowestShownId: Int
+    let highestShownId: Int
+    let missingIds: IndexSet
+
+    /// Whether `id` lies beyond a hole from the block: an id that may be missing strictly between them.
+    func holdsBack(_ id: Int) -> Bool {
+        if id > self.highestShownId + 1 {
+            return self.missingIds.intersects(integersIn: (self.highestShownId + 1) ..< id)
+        } else if id < self.lowestShownId - 1 {
+            return self.missingIds.intersects(integersIn: (id + 1) ..< self.lowestShownId)
+        } else {
+            return false
+        }
+    }
+}
+
 struct OrderedHistoryViewEntries {
     private let spacePeerId: PeerId
     private let spaceNamespace: MessageId.Namespace
@@ -1292,6 +1328,7 @@ struct OrderedHistoryViewEntries {
 struct HistoryViewLoadedSample {
     let anchor: HistoryViewAnchor
     let entries: [MessageHistoryMessageEntry]
+    let unrenderedEntries: [MutableMessageHistoryEntry]
     let holesToLower: Bool
     let holesToHigher: Bool
     let hole: SampledHistoryViewHole?
@@ -1318,7 +1355,16 @@ final class HistoryViewLoadedState {
     var threadSummaries: [Int64: Int32]
     var holes: HistoryViewHoles
     var spacesWithRemovals = Set<PeerIdAndNamespace>()
-    
+    /// Holes added after the view was made. They clip nothing from the anchor (what the view shows stays, and their fill
+    /// comes from the view the chat makes anew on their `.FillHole` update); they only hold back an entry that lies
+    /// beyond one of them from what the view showed (R6, `HistoryViewHoldBack`).
+    private var lateHoles: [PeerIdAndNamespace: IndexSet] = [:]
+    /// What the last sample showed.
+    private var lastSampledIds = Set<MessageId>()
+    /// What the view showed when a hole was added under it, and has shown since while such a hole stands: the block a
+    /// hold-back is judged from.
+    private var shownWhenHoled = Set<MessageId>()
+
     init(anchor: HistoryViewAnchor, tag: HistoryViewInputTag?, appendMessagesFromTheSameGroup: Bool, namespaces: MessageIdNamespaces, statistics: MessageHistoryViewOrderStatistics, ignoreMessagesInTimestampRange: ClosedRange<Int32>?, ignoreMessageIds: Set<MessageId>, halfLimit: Int, locations: MessageHistoryViewInput, postbox: PostboxImpl, holes: HistoryViewHoles) {
         precondition(halfLimit >= 3)
         self.anchor = anchor
@@ -1494,14 +1540,68 @@ final class HistoryViewLoadedState {
     
     func insertHole(space: PeerIdAndNamespace, range: ClosedRange<MessageId.Id>) -> Bool {
         assert(canContainHoles(space, input: self.input, seedConfiguration: self.seedConfiguration))
-        return self.holes.insertHole(space: space, range: range)
+        if self.holes.insertHole(space: space, range: range) {
+            return true
+        }
+        let intRange = Int(range.lowerBound) ... Int(range.upperBound)
+        if let current = self.lateHoles[space], current.contains(integersIn: intRange) {
+            return false
+        }
+        self.lateHoles[space, default: IndexSet()].insert(integersIn: intRange)
+        self.shownWhenHoled.formUnion(self.lastSampledIds)
+        return true
     }
-    
+
     func removeHole(space: PeerIdAndNamespace, range: ClosedRange<MessageId.Id>) -> Bool {
         assert(canContainHoles(space, input: self.input, seedConfiguration: self.seedConfiguration))
-        return self.holes.removeHole(space: space, range: range)
+        var removed = self.holes.removeHole(space: space, range: range)
+        let intRange = Int(range.lowerBound) ... Int(range.upperBound)
+        if var late = self.lateHoles[space], late.intersects(integersIn: intRange) {
+            late.remove(integersIn: intRange)
+            self.lateHoles[space] = late.isEmpty ? nil : late
+            removed = true
+        }
+        return removed
     }
-    
+
+    /// Per space, what the view holds back (R6): with a block of ids it was handed or showed when a hole was added under
+    /// it, among its entries, and a hole in the space. An id of the hole is missing unless the view shows its entry: an
+    /// entry a hole clips (stored inside a hole the view was made with, not kept) is no more shown than an unstored one.
+    private func holdBacks(keptMessageIds: Set<MessageId>, clipRanges: [ClosedRange<MessageIndex>]) -> [PeerIdAndNamespace: HistoryViewHoldBack] {
+        let shownIds = self.shownWhenHoled.isEmpty ? keptMessageIds : keptMessageIds.union(self.shownWhenHoled)
+        if shownIds.isEmpty {
+            return [:]
+        }
+        var result: [PeerIdAndNamespace: HistoryViewHoldBack] = [:]
+        for (space, entries) in self.orderedEntriesBySpace {
+            var holes = self.holes.holesBySpace[space] ?? IndexSet()
+            if let late = self.lateHoles[space] {
+                holes.formUnion(late)
+            }
+            if holes.isEmpty {
+                continue
+            }
+            var lowest: Int?
+            var highest: Int?
+            for list in [entries.lowerOrAtAnchor, entries.higherThanAnchor] {
+                for entry in list {
+                    let id = Int(entry.index.id.id)
+                    if keptMessageIds.contains(entry.index.id) || !clipRanges.contains(where: { $0.contains(entry.index) }) {
+                        holes.remove(id)
+                    }
+                    if shownIds.contains(entry.index.id) {
+                        lowest = min(lowest ?? id, id)
+                        highest = max(highest ?? id, id)
+                    }
+                }
+            }
+            if let lowest, let highest {
+                result[space] = HistoryViewHoldBack(lowestShownId: lowest, highestShownId: highest, missingIds: holes)
+            }
+        }
+        return result
+    }
+
     func updateTimestamp(postbox: PostboxImpl, index: MessageIndex, timestamp: Int32) -> Bool {
         let space = PeerIdAndNamespace(peerId: index.id.peerId, namespace: index.id.namespace)
         if self.orderedEntriesBySpace[space] == nil {
@@ -1688,17 +1788,21 @@ final class HistoryViewLoadedState {
                     for (id, associatedMessage) in message.associatedMessages {
                         var peers = associatedMessage.peers
                         var author = associatedMessage.author
+                        var associatedRebuild = false
                         for (peerId, _) in associatedMessage.peers {
                             if let updatedPeer = updatedPeers[peerId] {
                                 peers[peerId] = updatedPeer
-                                rebuild = true
+                                associatedRebuild = true
                             }
                         }
                         if let authorValue = author, let updatedAuthor = updatedPeers[authorValue.id] {
                             author = updatedAuthor
+                            associatedRebuild = true
+                        }
+                        if associatedRebuild {
+                            associatedMessages[id] = associatedMessage.withUpdatedPeers(peers).withUpdatedAuthor(author)
                             rebuild = true
                         }
-                        associatedMessages[id] = associatedMessage.withUpdatedPeers(peers).withUpdatedAuthor(author)
                     }
                     
                     if rebuild {
@@ -1847,7 +1951,7 @@ final class HistoryViewLoadedState {
         return updated
     }
     
-    func completeAndSample(postbox: PostboxImpl, clipHoles: Bool) -> HistoryViewLoadedSample {
+    func completeAndSample(postbox: PostboxImpl, clipHoles: Bool, keptMessageIds: Set<MessageId>, renderEntries: Bool = true) -> HistoryViewLoadedSample {
         if !self.spacesWithRemovals.isEmpty {
             var refilledSpaces = self.spacesWithRemovals
             if self.peerIds.count > 1 && self.statistics.contains(.combinedLocation) {
@@ -1862,7 +1966,8 @@ final class HistoryViewLoadedState {
         }
         let combinedSpacesAndIndicesByDirection = sampleEntries(orderedEntriesBySpace: self.orderedEntriesBySpace, anchor: self.anchor, halfLimit: self.halfLimit)
         let (clipRanges, sampledHole) = sampleHoleRanges(input: self.input, orderedEntriesBySpace: self.orderedEntriesBySpace, holes: self.holes, anchor: self.anchor, halfLimit: self.halfLimit, seedConfiguration: self.seedConfiguration)
-        
+        let holdBacks = clipHoles ? self.holdBacks(keptMessageIds: keptMessageIds, clipRanges: clipRanges) : [:]
+
         /*switch self.input {
         case .external:
             if sampledHole == nil {
@@ -1875,6 +1980,7 @@ final class HistoryViewLoadedState {
         var holesToLower = false
         var holesToHigher = false
         var result: [MessageHistoryMessageEntry] = []
+        var unrendered: [MutableMessageHistoryEntry] = []
         
         if combinedSpacesAndIndicesByDirection.lowerOrAtAnchor.isEmpty && combinedSpacesAndIndicesByDirection.higherThanAnchor.isEmpty {
             if !clipRanges.isEmpty {
@@ -1894,19 +2000,30 @@ final class HistoryViewLoadedState {
                         entry = self.orderedEntriesBySpace[space]!.higherThanAnchor[index]
                     }
                     
-                    if clipHoles && !clipRanges.isEmpty {
+                    // A kept message (one the chat showed before it made this view anew) is never clipped: a hole
+                    // added under an open chat must not hide what it shows. The hole is still sampled for its fill.
+                    // An entry beyond a hole from what the view showed is held back (R6): no message is shown with a
+                    // missing one between it and the others.
+                    if clipHoles && (!clipRanges.isEmpty || !holdBacks.isEmpty) && !keptMessageIds.contains(entry.index.id) {
                         let entryIndex = entry.index
-                        for range in clipRanges {
-                            if range.contains(entryIndex) {
-                                if directionIndex == 0 && i == 0 {
-                                    holesToLower = true
-                                }
-                                if directionIndex == 1 && i == directions[directionIndex].count - 1 {
-                                    holesToHigher = true
-                                }
-                                continue outer
-                            }
+                        var clipped = clipRanges.contains(where: { $0.contains(entryIndex) })
+                        if !clipped, let holdBack = holdBacks[space] {
+                            clipped = holdBack.holdsBack(Int(entryIndex.id.id))
                         }
+                        if clipped {
+                            if directionIndex == 0 && i == 0 {
+                                holesToLower = true
+                            }
+                            if directionIndex == 1 && i == directions[directionIndex].count - 1 {
+                                holesToHigher = true
+                            }
+                            continue outer
+                        }
+                    }
+                    
+                    if !renderEntries {
+                        unrendered.append(entry)
+                        continue outer
                     }
                     
                     switch entry {
@@ -1950,7 +2067,16 @@ final class HistoryViewLoadedState {
         }
         
         //assert(Set(result.map({ $0.message.stableId })).count == result.count)
-        return HistoryViewLoadedSample(anchor: self.anchor, entries: result, holesToLower: holesToLower, holesToHigher: holesToHigher, hole: sampledHole)
+        // A view that does not render its entries (`renderEntries: false`) shows them all the same.
+        self.lastSampledIds = Set(result.map { $0.message.id })
+        self.lastSampledIds.formUnion(unrendered.map { $0.index.id })
+        // While a hole added under the view stands, what it shows joins the block a hold-back is judged from: a message
+        // stored later beyond that hole from it, below as well as above, stays back as one beyond what it showed when
+        // the hole came.
+        if !self.lateHoles.isEmpty {
+            self.shownWhenHoled.formUnion(self.lastSampledIds)
+        }
+        return HistoryViewLoadedSample(anchor: self.anchor, entries: result, unrenderedEntries: unrendered, holesToLower: holesToLower, holesToHigher: holesToHigher, hole: sampledHole)
     }
 }
 
@@ -2104,12 +2230,19 @@ final class HistoryViewLoadingState {
     let threadId: Int64?
     let halfLimit: Int
     var holes: HistoryViewHoles
+    /// Whether `checkAndSample` renders the anchor message (and its album) while the hole still covers it.
+    let includeAnchorWhileLoading: Bool
+    /// The anchor's index and rendered entries, set by `checkAndSample` while the hole covers the anchor;
+    /// empty when the message is not stored or the flag is off.
+    private(set) var anchorIndex: MessageIndex?
+    private(set) var anchorEntries: [MessageHistoryMessageEntry] = []
     
-    init(postbox: PostboxImpl, locations: MessageHistoryViewInput, tag: HistoryViewInputTag?, threadId: Int64?, namespaces: MessageIdNamespaces, messageId: MessageId, halfLimit: Int) {
+    init(postbox: PostboxImpl, locations: MessageHistoryViewInput, tag: HistoryViewInputTag?, threadId: Int64?, namespaces: MessageIdNamespaces, messageId: MessageId, halfLimit: Int, includeAnchorWhileLoading: Bool = false) {
         self.messageId = messageId
         self.tag = tag
         self.threadId = threadId
         self.halfLimit = halfLimit
+        self.includeAnchorWhileLoading = includeAnchorWhileLoading
         self.holes = HistoryViewHoles(holesBySpace: fetchHoles(postbox: postbox, locations: locations, tag: tag, namespaces: namespaces))
     }
     
@@ -2125,6 +2258,7 @@ final class HistoryViewLoadingState {
         while true {
             if let indices = self.holes.holesBySpace[PeerIdAndNamespace(peerId: self.messageId.peerId, namespace: self.messageId.namespace)] {
                 if indices.contains(Int(messageId.id)) {
+                    self.sampleAnchorEntries(postbox: postbox)
                     return .loadHole(messageId.peerId, messageId.namespace, self.tag, self.threadId, messageId.id)
                 }
             }
@@ -2139,6 +2273,28 @@ final class HistoryViewLoadingState {
             }
         }
     }
+    
+    /// Renders the stored anchor and its album the way loaded entries are rendered, so a consumer can
+    /// show the cached message before the hole around it is filled.
+    private func sampleAnchorEntries(postbox: PostboxImpl) {
+        self.anchorIndex = nil
+        self.anchorEntries = []
+        guard self.includeAnchorWhileLoading, let index = postbox.messageHistoryIndexTable.getIndex(self.messageId), let message = postbox.messageHistoryTable.getMessage(index) else {
+            return
+        }
+        self.anchorIndex = index
+        let group = postbox.messageHistoryTable.getMessageGroup(at: index, limit: 20) ?? [message]
+        var entries: [MessageHistoryMessageEntry] = []
+        for intermediate in group {
+            let rendered = postbox.messageHistoryTable.renderMessage(intermediate, peerTable: postbox.peerTable, threadIndexTable: postbox.messageHistoryThreadIndexTable, storyTable: postbox.storyTable)
+            var authorIsContact = false
+            if let author = rendered.author {
+                authorIsContact = postbox.contactsTable.isContact(peerId: author.id)
+            }
+            entries.append(MessageHistoryMessageEntry(message: rendered, location: nil, monthLocation: nil, attributes: MutableMessageHistoryEntryAttributes(authorIsContact: authorIsContact)))
+        }
+        self.anchorEntries = entries.sorted(by: { $0.message.index < $1.message.index })
+    }
 }
 
 enum HistoryViewSample {
@@ -2150,7 +2306,7 @@ enum HistoryViewState {
     case loaded(HistoryViewLoadedState)
     case loading(HistoryViewLoadingState)
     
-    init(postbox: PostboxImpl, inputAnchor: HistoryViewInputAnchor, tag: HistoryViewInputTag?, appendMessagesFromTheSameGroup: Bool, namespaces: MessageIdNamespaces, statistics: MessageHistoryViewOrderStatistics, ignoreMessagesInTimestampRange: ClosedRange<Int32>?, ignoreMessageIds: Set<MessageId>, halfLimit: Int, locations: MessageHistoryViewInput) {
+    init(postbox: PostboxImpl, inputAnchor: HistoryViewInputAnchor, tag: HistoryViewInputTag?, appendMessagesFromTheSameGroup: Bool, namespaces: MessageIdNamespaces, statistics: MessageHistoryViewOrderStatistics, ignoreMessagesInTimestampRange: ClosedRange<Int32>?, ignoreMessageIds: Set<MessageId>, halfLimit: Int, locations: MessageHistoryViewInput, includeAnchorWhileLoading: Bool = false) {
         switch inputAnchor {
         case let .index(index):
             self = .loaded(HistoryViewLoadedState(anchor: .index(index), tag: tag, appendMessagesFromTheSameGroup: appendMessagesFromTheSameGroup, namespaces: namespaces, statistics: statistics, ignoreMessagesInTimestampRange: ignoreMessagesInTimestampRange, ignoreMessageIds: ignoreMessageIds, halfLimit: halfLimit, locations: locations, postbox: postbox, holes: HistoryViewHoles(holesBySpace: fetchHoles(postbox: postbox, locations: locations, tag: tag, namespaces: namespaces))))
@@ -2226,7 +2382,7 @@ enum HistoryViewState {
             default:
                 break
             }
-            let loadingState = HistoryViewLoadingState(postbox: postbox, locations: locations, tag: tag, threadId: threadId, namespaces: namespaces, messageId: messageId, halfLimit: halfLimit)
+            let loadingState = HistoryViewLoadingState(postbox: postbox, locations: locations, tag: tag, threadId: threadId, namespaces: namespaces, messageId: messageId, halfLimit: halfLimit, includeAnchorWhileLoading: includeAnchorWhileLoading)
             let sampledState = loadingState.checkAndSample(postbox: postbox)
             switch sampledState {
             case let .ready(anchor, holes):
@@ -2237,12 +2393,12 @@ enum HistoryViewState {
         }
     }
     
-    func sample(postbox: PostboxImpl, clipHoles: Bool) -> HistoryViewSample {
+    func sample(postbox: PostboxImpl, clipHoles: Bool, keptMessageIds: Set<MessageId>, renderEntries: Bool = true) -> HistoryViewSample {
         switch self {
         case let .loading(loadingState):
             return .loading(loadingState.checkAndSample(postbox: postbox))
         case let .loaded(loadedState):
-            return .loaded(loadedState.completeAndSample(postbox: postbox, clipHoles: clipHoles))
+            return .loaded(loadedState.completeAndSample(postbox: postbox, clipHoles: clipHoles, keptMessageIds: keptMessageIds, renderEntries: renderEntries))
         }
     }
 }

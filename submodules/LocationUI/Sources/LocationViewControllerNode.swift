@@ -23,7 +23,6 @@ import BundleIconComponent
 import EdgeEffect
 import MultilineTextComponent
 import GlassBackgroundComponent
-import Weather
 
 func getLocation(from message: EngineMessage) -> TelegramMediaMap? {
     if let poll = message.media.first(where: { $0 is TelegramMediaPoll } ) as? TelegramMediaPoll, let map = poll.attachedMedia as? TelegramMediaMap {
@@ -286,6 +285,7 @@ final class LocationViewControllerNode: ViewControllerTracingNode, CLLocationMan
     
     private let topEdgeEffectView = EdgeEffectView()
     private let buttons = ComponentView<Empty>()
+    private let sideColumnCloseButton = ComponentView<Empty>()
     private let title = ComponentView<Empty>()
     
     private let listNode: ListView
@@ -295,7 +295,6 @@ final class LocationViewControllerNode: ViewControllerTracingNode, CLLocationMan
     private var enqueuedTransitions: [LocationViewTransaction] = []
     
     private var disposable: Disposable?
-    private let weatherDisposable = MetaDisposable()
     private var state: LocationViewState
     private let statePromise: Promise<LocationViewState>
     
@@ -475,6 +474,7 @@ final class LocationViewControllerNode: ViewControllerTracingNode, CLLocationMan
                 var annotations: [LocationPinAnnotation] = []
                 var userAnnotation: LocationPinAnnotation? = nil
                 var effectiveLiveLocations: [EngineMessage] = liveLocations
+                var initialCoordinate = location.coordinate
                 
                 let currentTime = Int32(CFAbsoluteTimeGetCurrent() + kCFAbsoluteTimeIntervalSince1970)
                 
@@ -547,18 +547,27 @@ final class LocationViewControllerNode: ViewControllerTracingNode, CLLocationMan
                     
                     var sortedLiveLocations: [EngineMessage] = []
                     
-                    var effectiveSubject: EngineMessage?
-                    for message in effectiveLiveLocations {
-                        if message.id == subject.id {
-                            effectiveSubject = message
-                        } else {
+                    var liveLocationsAndSubject = effectiveLiveLocations
+                    if !liveLocationsAndSubject.contains(where: { $0.id == subject.id }) {
+                        liveLocationsAndSubject.insert(subject, at: 0)
+                    }
+                    // Only each person's newest live location is shown (one from a phone they no longer use never
+                    // expires); the one shown for the subject's author goes first.
+                    let newestLiveLocations = newestLiveLocationPerAuthor(liveLocationsAndSubject)
+                    var effectiveSubject = newestLiveLocations.first(where: { $0.id == subject.id })
+                    if effectiveSubject == nil, case let .user(subjectAuthor) = subject.author {
+                        effectiveSubject = newestLiveLocations.first(where: { $0.author?.id == subjectAuthor.id })
+                    }
+                    for message in newestLiveLocations {
+                        if message.id != effectiveSubject?.id {
                             sortedLiveLocations.append(message)
                         }
                     }
-                    if let effectiveSubject = effectiveSubject {
+                    if let effectiveSubject {
                         sortedLiveLocations.insert(effectiveSubject, at: 0)
-                    } else {
-                        sortedLiveLocations.insert(subject, at: 0)
+                        if effectiveSubject.id != subject.id, let effectiveLocation = getLocation(from: effectiveSubject) {
+                            initialCoordinate = effectiveLocation.coordinate
+                        }
                     }
                     effectiveLiveLocations = sortedLiveLocations
                 }
@@ -706,7 +715,7 @@ final class LocationViewControllerNode: ViewControllerTracingNode, CLLocationMan
                 switch state.selectedLocation {
                     case .initial:
                         if previousState?.selectedLocation != .initial {
-                            strongSelf.headerNode.mapNode.setMapCenter(coordinate: location.coordinate, span: LocationMapNode.viewMapSpan, animated: previousState != nil)
+                            strongSelf.headerNode.mapNode.setMapCenter(coordinate: initialCoordinate, span: LocationMapNode.viewMapSpan, animated: previousState != nil)
                         }
                     case let .coordinate(coordinate, defaultSpan):
                         if let previousState = previousState, case let .coordinate(previousCoordinate, _) = previousState.selectedLocation, locationCoordinatesAreEqual(previousCoordinate, coordinate) {
@@ -820,15 +829,10 @@ final class LocationViewControllerNode: ViewControllerTracingNode, CLLocationMan
         
         self.locationManager.manager.startUpdatingHeading()
         self.locationManager.manager.delegate = self
-
-        if !self.isPreview, let location = getLocation(from: subject) {
-            self.requestWeatherData(coordinate: location.coordinate)
-        }
     }
     
     deinit {
         self.disposable?.dispose()
-        self.weatherDisposable.dispose()
         self.travelDisposables.dispose()
         self.locationManager.manager.stopUpdatingHeading()
     }
@@ -867,20 +871,6 @@ final class LocationViewControllerNode: ViewControllerTracingNode, CLLocationMan
         self.statePromise.set(.single(self.state))
     }
 
-    private func requestWeatherData(coordinate: CLLocationCoordinate2D) {
-        self.weatherDisposable.set((Weather.requestWeatherData(context: self.context, location: coordinate)
-        |> deliverOnMainQueue).start(next: { [weak self] weatherData in
-            guard let self else {
-                return
-            }
-            if let weatherData {
-                self.headerNode.updateWeatherData(context: self.context, emoji: weatherData.emoji, temperature: stringForTemperature(weatherData.temperature), animated: true)
-            } else {
-                self.headerNode.clearWeatherData(animated: true)
-            }
-        }))
-    }
-
     func updateHeader(transition: ContainedViewLayoutTransition) {
         guard let (layout, navigationBarHeight) = self.validLayout else {
             return
@@ -905,14 +895,16 @@ final class LocationViewControllerNode: ViewControllerTracingNode, CLLocationMan
         let backgroundSize = CGSize(width: layout.size.width - glassInset * 2.0, height: backgroundHeight)
 
         let bottomCornerRadius = max(24.0, layout.deviceMetrics.screenCornerRadius) - 2.0
+        // iPhone Duo's cover screen: each bottom corner follows its own screen corner (nil where they are uniform).
+        let bottomCornerRadii = layout.screenCornerRadii.sheetBottomCornerRadii(inset: 2.0)
 
         self.backgroundView.update(
             size: backgroundSize,
             cornerRadii: .init(
                 topLeft: 38.0,
                 topRight: 38.0,
-                bottomLeft: bottomCornerRadius,
-                bottomRight: bottomCornerRadius
+                bottomLeft: bottomCornerRadii?.left ?? bottomCornerRadius,
+                bottomRight: bottomCornerRadii?.right ?? bottomCornerRadius
             ),
             isDark: self.presentationData.theme.overallDarkAppearance,
             tintColor: .init(kind: .panel),
@@ -1148,12 +1140,16 @@ final class LocationViewControllerNode: ViewControllerTracingNode, CLLocationMan
                 )
             }
                 
+            // iPhone Duo: with a side strip the close leaves the top row for the strip, where a standard bar's close goes
+            // (folded landscape shows this screen full screen, and in landscape-right the row's left end is the status block).
+            let sideColumnCloseFrame = layout.sideColumnNavigationButtonFrame
+            
             let barButtonSideInset: CGFloat = 16.0
             let buttonsSize = self.buttons.update(
                 transition: ComponentTransition(transition),
                 component: AnyComponent(GlassControlPanelComponent(
                     theme: self.presentationData.theme,
-                    leftItem: GlassControlPanelComponent.Item(
+                    leftItem: sideColumnCloseFrame != nil ? nil : GlassControlPanelComponent.Item(
                         items: leftControlItems,
                         background: .panel
                     ),
@@ -1175,6 +1171,34 @@ final class LocationViewControllerNode: ViewControllerTracingNode, CLLocationMan
                 }
                 view.bounds = CGRect(origin: .zero, size: buttonsFrame.size)
                 view.center = buttonsFrame.center
+            }
+            
+            if let sideColumnCloseFrame {
+                let closeButtonSize = self.sideColumnCloseButton.update(
+                    transition: ComponentTransition(transition),
+                    component: AnyComponent(GlassControlPanelComponent(
+                        theme: self.presentationData.theme,
+                        leftItem: GlassControlPanelComponent.Item(
+                            items: leftControlItems,
+                            background: .panel
+                        ),
+                        centralItem: nil,
+                        rightItem: nil,
+                        isDark: self.presentationData.theme.overallDarkAppearance
+                    )),
+                    environment: {},
+                    containerSize: CGSize(width: 44.0, height: 44.0)
+                )
+                let closeButtonFrame = CGRect(origin: CGPoint(x: floorToScreenPixels(sideColumnCloseFrame.midX - closeButtonSize.width * 0.5), y: floorToScreenPixels(sideColumnCloseFrame.midY - closeButtonSize.height * 0.5)), size: closeButtonSize)
+                if let view = self.sideColumnCloseButton.view {
+                    if view.superview == nil {
+                        self.view.addSubview(view)
+                    }
+                    view.bounds = CGRect(origin: .zero, size: closeButtonFrame.size)
+                    view.center = closeButtonFrame.center
+                }
+            } else if let view = self.sideColumnCloseButton.view {
+                view.removeFromSuperview()
             }
             
             let titleSize = self.title.update(

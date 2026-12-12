@@ -1,7 +1,7 @@
 import Foundation
 import Postbox
 import SwiftSignalKit
-import TelegramApi
+internal import TelegramApi
 
 public final class ChatThemes: Codable, Equatable {
     public let chatThemes: [TelegramTheme]
@@ -295,6 +295,47 @@ func _internal_setChatTheme(account: Account, peerId: PeerId, chatTheme: ChatThe
                 return .complete()
             }
         } |> switchToLatest
+    }
+}
+
+/// One refresh of the chat themes (launch sync time, Part 4b): `account.getChatThemes` with the stored hash when
+/// `sendsHash`, a changed list stored as `_internal_getChatThemes` stores it (the app-wide shared data), then the outcome;
+/// an error stores nothing. `enabled` false (a test DC, which the old path never asks): answered with no request.
+func synchronizeChatThemesOnce(accountManager: AccountManager<TelegramAccountManagerTypes>, network: Network, sendsHash: Bool, enabled: Bool) -> Signal<RefreshOutcome, NoError> {
+    if !enabled {
+        return .single(.answered(nextMillis: nil))
+    }
+    return accountManager.sharedData(keys: [SharedDataKeys.chatThemes])
+    |> take(1)
+    |> map { sharedData -> ([TelegramTheme], Int64) in
+        if let chatThemes = sharedData.entries[SharedDataKeys.chatThemes]?.get(ChatThemes.self) {
+            return (chatThemes.chatThemes, chatThemes.hash)
+        } else {
+            return ([], 0)
+        }
+    }
+    |> mapToSignal { current, hash -> Signal<RefreshOutcome, NoError> in
+        return refreshAnswer(network.request(Api.functions.account.getChatThemes(hash: sendsHash ? hash : 0)))
+        |> mapToSignal { answer -> Signal<RefreshOutcome, NoError> in
+            switch answer {
+            case let .error(error):
+                return .single(refreshOutcome(failure: error))
+            case .value(.themesNotModified):
+                return .single(.answered(nextMillis: nil))
+            case let .value(.themes(themesData)):
+                let (hash, apiThemes) = (themesData.hash, themesData.themes)
+                let result = apiThemes.compactMap { TelegramTheme(apiTheme: $0) }
+                if result == current {
+                    return .single(.answered(nextMillis: nil))
+                }
+                return accountManager.transaction { transaction -> RefreshOutcome in
+                    transaction.updateSharedData(SharedDataKeys.chatThemes, { _ in
+                        return PreferencesEntry(ChatThemes(chatThemes: result, hash: hash))
+                    })
+                    return .answered(nextMillis: nil)
+                }
+            }
+        }
     }
 }
 

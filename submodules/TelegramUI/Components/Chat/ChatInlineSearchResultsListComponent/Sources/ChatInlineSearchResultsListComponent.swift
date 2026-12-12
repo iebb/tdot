@@ -1,4 +1,3 @@
-import LottieSettings
 import UIKit
 import ComponentFlow
 import Display
@@ -21,6 +20,7 @@ import MultilineTextComponent
 // MARK: NEXTGRAM
 import NagramFlippedList
 import NagramSettings
+import NagramSettingsSignal // MARK: NAGRAM
 
 public final class ChatInlineSearchResultsListComponent: Component {
     public struct Presentation: Equatable {
@@ -285,6 +285,10 @@ public final class ChatInlineSearchResultsListComponent: Component {
         private var nextContentsId: Int = 0
         private var contentsState: ContentsState?
         private var appliedContentsState: ContentsState?
+        // MARK: NAGRAM — A layout change refreshes the existing results without restarting the search.
+        private var rowLayout = NagramChatListRowLayout()
+        private var appliedRowLayout: NagramChatListRowLayout?
+        private var rowLayoutDisposable: Disposable?
         
         private var currentChatListPresentationData: (Presentation, ChatListPresentationData)?
         private var chatListNodeInteraction: ChatListNodeInteraction?
@@ -303,6 +307,18 @@ public final class ChatInlineSearchResultsListComponent: Component {
             self.listNode = self.nagramBottomUp ? NagramFlippedListView() : ListViewImpl() // MARK: NEXTGRAM
             
             super.init(frame: frame)
+
+            // MARK: NAGRAM — Resize visible results when the chat list row settings change.
+            self.rowLayoutDisposable = (nagramChatListRowLayoutSignal()
+            |> deliverOnMainQueue).startStrict(next: { [weak self] layout in
+                guard let self, self.rowLayout != layout else {
+                    return
+                }
+                self.rowLayout = layout
+                if !self.isUpdating {
+                    self.state?.updated(transition: .immediate)
+                }
+            })
             
             self.addSubnode(self.listNode)
             
@@ -319,6 +335,7 @@ public final class ChatInlineSearchResultsListComponent: Component {
         }
         
         deinit {
+            self.rowLayoutDisposable?.dispose() // MARK: NAGRAM
             self.tagContents?.disposable?.dispose()
             self.searchContents?.disposable?.dispose()
         }
@@ -834,9 +851,12 @@ public final class ChatInlineSearchResultsListComponent: Component {
                 }
             }
             
-            if let contentsState = self.contentsState, self.contentsState != self.appliedContentsState {
+            // MARK: NAGRAM — Reconfigure existing results when either the layout or their presentation changes.
+            let refreshRows = self.rowLayout != self.appliedRowLayout || self.currentChatListPresentationData?.0 != component.presentation
+            if let contentsState = self.contentsState, self.contentsState != self.appliedContentsState || refreshRows {
                 let previousContentsState = self.appliedContentsState
                 self.appliedContentsState = self.contentsState
+                self.appliedRowLayout = self.rowLayout
                 
                 let chatListNodeInteraction: ChatListNodeInteraction
                 if let current = self.chatListNodeInteraction {
@@ -967,7 +987,7 @@ public final class ChatInlineSearchResultsListComponent: Component {
                     searchTextHighightState = query.lowercased()
                 }
                 
-                var allUpdated = false
+                var allUpdated = refreshRows // MARK: NAGRAM
                 if chatListNodeInteraction.searchTextHighightState != searchTextHighightState {
                     chatListNodeInteraction.searchTextHighightState = searchTextHighightState
                     allUpdated = true
@@ -1006,7 +1026,14 @@ public final class ChatInlineSearchResultsListComponent: Component {
                     self.currentChatListPresentationData = (component.presentation, chatListPresentationData)
                 }
                 
-                let listPresentationData = ItemListPresentationData(component.context.sharedContext.currentPresentationData.with({ $0 }))
+                // MARK: NAGRAM — Peer results and section headers share the message rows' resolved presentation.
+                let listPresentationData = ItemListPresentationData(
+                    theme: component.presentation.theme,
+                    fontSize: component.presentation.chatListFontSize,
+                    strings: component.presentation.strings,
+                    nameDisplayOrder: component.presentation.nameDisplayOrder,
+                    dateTimeFormat: component.presentation.dateTimeFormat
+                )
                 let peerSelected = component.peerSelected
                 
                 let entryToItem: (Entry) -> ListViewItem = { [weak self] entry -> ListViewItem in
@@ -1268,8 +1295,7 @@ public final class ChatInlineSearchResultsListComponent: Component {
                 let emptyResultsAnimationSize = self.emptyResultsAnimation.update(
                     transition: .immediate,
                     component: AnyComponent(LottieComponent(
-                        content: LottieComponent.AppBundleContent(name: "ChatListNoResults"),
-                        lottieSettings: component.context.lottieRenderingSettings
+                        content: LottieComponent.AppBundleContent(name: "ChatListNoResults")
                     )),
                     environment: {},
                     containerSize: CGSize(width: emptyAnimationHeight, height: emptyAnimationHeight)

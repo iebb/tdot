@@ -14,6 +14,7 @@ import ChatMessageTextBubbleContentNode
 import TextFormat
 import ChatMessageItemView
 import ChatMessageBubbleItemNode
+import ChatMessageBubbleContentNode
 import TelegramNotices
 import ChatMessageWebpageBubbleContentNode
 import PremiumUI
@@ -218,7 +219,8 @@ private func chatForwardOptions(selfController: ChatControllerImpl, sourceView: 
                     if !message.text.isEmpty {
                         hasCaptions = true
                     }
-                } else if media is TelegramMediaDice {
+                } else if media is TelegramMediaDice || media is TelegramMediaWidget {
+                    // A widget, as a dice, is never forwarded without its sender (widget-sandbox v0.2, tgw-format.md).
                     isDice = true
                 } else if media is TelegramMediaImage || media is TelegramMediaFile {
                     if !message.text.isEmpty {
@@ -356,44 +358,43 @@ func presentChatForwardOptions(selfController: ChatControllerImpl, sourceView: U
     presentChatInputOptions(selfController: selfController, sourceView: sourceView, initialId: .forward)
 }
 
+/// Makes the text selected in the reply preview (`chatController`) the quote of the reply being composed in
+/// `selfController`. Does nothing when nothing is selected.
+private func applyReplyPreviewQuoteSelection(selfController: ChatControllerImpl, chatController: ChatControllerImpl, messageId: EngineMessage.Id) {
+    var messageItemNode: ChatMessageItemView?
+    chatController.chatDisplayNode.historyNode.enumerateItemNodes { itemNode in
+        if let itemNode = itemNode as? ChatMessageItemView, let item = itemNode.item, item.message.id == messageId {
+            messageItemNode = itemNode
+        }
+        return true
+    }
+    var targetContentNode: ChatMessageQuoteSourceContentNode?
+    if let messageItemNode = messageItemNode as? ChatMessageBubbleItemNode {
+        for contentNode in messageItemNode.contentNodes {
+            if let contentNode = contentNode as? ChatMessageQuoteSourceContentNode {
+                targetContentNode = contentNode
+                break
+            }
+        }
+    }
+    guard let contentNode = targetContentNode, contentNode.hasTextSelection else {
+        return
+    }
+    let quote = contentNode.currentReplyQuote(maxLength: quoteMaxLength(appConfig: selfController.context.currentAppConfiguration.with({ $0 })))
+
+    selfController.updateChatPresentationInterfaceState(animated: false, interactive: true, { $0.updatedInterfaceState({ $0.withUpdatedReplyMessageSubject(ChatInterfaceState.ReplyMessageSubject(messageId: messageId, quote: quote, innerSubject: nil)).withoutSelectionState() }) })
+}
+
 private func generateChatReplyOptionItems(selfController: ChatControllerImpl, chatController: ChatControllerImpl) -> Signal<ContextController.Items, NoError> {
     guard let replySubject = selfController.presentationInterfaceState.interfaceState.replyMessageSubject else {
         return .complete()
     }
-    
+
     let applyCurrentQuoteSelection: () -> Void = { [weak selfController, weak chatController] in
         guard let selfController, let chatController else {
             return
         }
-        var messageItemNode: ChatMessageItemView?
-        chatController.chatDisplayNode.historyNode.enumerateItemNodes { itemNode in
-            if let itemNode = itemNode as? ChatMessageItemView, let item = itemNode.item, item.message.id == replySubject.messageId {
-                messageItemNode = itemNode
-            }
-            return true
-        }
-        var targetContentNode: ChatMessageTextBubbleContentNode?
-        if let messageItemNode = messageItemNode as? ChatMessageBubbleItemNode {
-            for contentNode in messageItemNode.contentNodes {
-                if let contentNode = contentNode as? ChatMessageTextBubbleContentNode {
-                    targetContentNode = contentNode
-                    break
-                }
-            }
-        }
-        guard let contentNode = targetContentNode else {
-            return
-        }
-        guard let textSelection = contentNode.getCurrentTextSelection() else {
-            return
-        }
-        var quote: EngineMessageReplyQuote?
-        let trimmedText = trimStringWithEntities(string: textSelection.text, entities: textSelection.entities, maxLength: quoteMaxLength(appConfig: selfController.context.currentAppConfiguration.with({ $0 })))
-        if !trimmedText.string.isEmpty {
-            quote = EngineMessageReplyQuote(text: trimmedText.string, offset: textSelection.offset, entities: trimmedText.entities, media: nil)
-        }
-        
-        selfController.updateChatPresentationInterfaceState(animated: false, interactive: true, { $0.updatedInterfaceState({ $0.withUpdatedReplyMessageSubject(ChatInterfaceState.ReplyMessageSubject(messageId: replySubject.messageId, quote: quote, innerSubject: nil)).withoutSelectionState() }) })
+        applyReplyPreviewQuoteSelection(selfController: selfController, chatController: chatController, messageId: replySubject.messageId)
     }
     
     let items = combineLatest(queue: .mainQueue(),
@@ -416,7 +417,7 @@ private func generateChatReplyOptionItems(selfController: ChatControllerImpl, ch
                 
                 f(.default)
             })))
-        } else if let message = messages.first, !message.text.isEmpty {
+        } else if let message = messages.first, !message.text.isEmpty || message.richText != nil {
             items.append(.action(ContextMenuActionItem(text: selfController.presentationData.strings.Conversation_MessageOptionsQuoteSelect, icon: { theme in return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Quote"), color: theme.contextMenu.primaryColor) }, action: { [weak selfController, weak chatController] c, _ in
                 guard let selfController, let chatController else {
                     return
@@ -430,8 +431,8 @@ private func generateChatReplyOptionItems(selfController: ChatControllerImpl, ch
                 }
                 if let messageItemNode = messageItemNode as? ChatMessageBubbleItemNode {
                     for contentNode in messageItemNode.contentNodes {
-                        if let contentNode = contentNode as? ChatMessageTextBubbleContentNode {
-                            contentNode.beginTextSelection(range: nil)
+                        if let contentNode = contentNode as? ChatMessageQuoteSourceContentNode {
+                            contentNode.beginTextSelection(range: nil, displayMenu: true)
                             
                             var subItems: [ContextMenuItem] = []
                             
@@ -445,18 +446,10 @@ private func generateChatReplyOptionItems(selfController: ChatControllerImpl, ch
                             subItems.append(.action(ContextMenuActionItem(text: selfController.presentationData.strings.Conversation_MessageOptionsQuoteSelectedPart, icon: { theme in
                                 return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/QuoteSelected"), color: theme.contextMenu.primaryColor)
                             }, action: { [weak selfController, weak contentNode] _, f in
-                                guard let selfController, let contentNode else {
+                                guard let selfController, let contentNode, contentNode.hasTextSelection else {
                                     return
                                 }
-                                guard let textSelection = contentNode.getCurrentTextSelection() else {
-                                    return
-                                }
-                                
-                                var quote: EngineMessageReplyQuote?
-                                let trimmedText = trimStringWithEntities(string: textSelection.text, entities: textSelection.entities, maxLength: quoteMaxLength(appConfig: selfController.context.currentAppConfiguration.with({ $0 })))
-                                if !trimmedText.string.isEmpty {
-                                    quote = EngineMessageReplyQuote(text: trimmedText.string, offset: textSelection.offset, entities: trimmedText.entities, media: nil)
-                                }
+                                let quote = contentNode.currentReplyQuote(maxLength: quoteMaxLength(appConfig: selfController.context.currentAppConfiguration.with({ $0 })))
                                 
                                 selfController.updateChatPresentationInterfaceState(animated: false, interactive: true, { $0.updatedInterfaceState({ $0.withUpdatedReplyMessageSubject(ChatInterfaceState.ReplyMessageSubject(messageId: replySubject.messageId, quote: quote, innerSubject: nil)).withoutSelectionState() }) })
                                 
@@ -566,7 +559,7 @@ private func generateChatReplyOptionItems(selfController: ChatControllerImpl, ch
         }
         
         var tip: ContextController.Tip?
-        if quoteTextSelectionTips <= 3, let message = messages.first, !message.text.isEmpty {
+        if quoteTextSelectionTips <= 3, let message = messages.first, !message.text.isEmpty || message.richText != nil {
             tip = .quoteSelection
         }
         
@@ -593,7 +586,7 @@ private func chatReplyOptions(selfController: ChatControllerImpl, sourceView: UI
     selectionState.set(selfController.context.account.postbox.messagesAtIds([replySubject.messageId])
     |> map { messages -> ChatControllerSubject.MessageOptionsInfo.SelectionState in
         var canQuote = false
-        if let message = messages.first, !message.text.isEmpty {
+        if let message = messages.first, !message.text.isEmpty || message.richText != nil {
             canQuote = true
         }
         return ChatControllerSubject.MessageOptionsInfo.SelectionState(
@@ -610,11 +603,20 @@ private func chatReplyOptions(selfController: ChatControllerImpl, sourceView: UI
     
     let items = generateChatReplyOptionItems(selfController: selfController, chatController: chatController)
     
-    chatController.performTextSelectionAction = { [weak selfController] message, canCopy, text, entities, action in
+    chatController.performTextSelectionAction = { [weak selfController, weak chatController] message, canCopy, text, entities, action in
         guard let selfController, let contextController = getContextController() else {
             return
         }
-        
+
+        // The chat builds a rich message's quote from the selection in its own bubble, but the selection lives in
+        // this preview's bubble: the quote is taken here, as Apply Changes takes it, before closing the menu clears it.
+        if case .quote = action, let message, message.richText != nil, let chatController {
+            applyReplyPreviewQuoteSelection(selfController: selfController, chatController: chatController, messageId: message.id)
+            contextController.dismiss()
+            selfController.chatDisplayNode.ensureInputViewFocused()
+            return
+        }
+
         contextController.dismiss()
         
         selfController.controllerInteraction?.performTextSelectionAction(message, canCopy, text, entities, action)
@@ -648,6 +650,19 @@ func moveReplyMessageToAnotherChat(selfController: ChatControllerImpl, replySubj
                 suggestedPeers.append(.user(author))
             }
             
+            // Replying to a post of a channel with direct messages: anyone but its admins is offered the channel's
+            // direct-messages chat first.
+            var channelDirectMessages: (channel: EnginePeer, monoforum: EnginePeer)?
+            if case let .channel(channel) = await selfController.context.engine.data.get(
+                TelegramEngine.EngineData.Item.Peer.Peer(id: replySubject.messageId.peerId)
+            ).get(), case let .broadcast(info) = channel.info, info.flags.contains(.hasMonoforum), let linkedMonoforumId = channel.linkedMonoforumId, channel.adminRights == nil, !channel.flags.contains(.isCreator) {
+                if let monoforum = await selfController.context.engine.data.get(
+                    TelegramEngine.EngineData.Item.Peer.Peer(id: linkedMonoforumId)
+                ).get() {
+                    channelDirectMessages = (.channel(channel), monoforum)
+                }
+            }
+            
             let controller = selfController.context.sharedContext.makePeerSelectionController(PeerSelectionControllerParams(
                 context: selfController.context,
                 updatedPresentationData: selfController.updatedPresentationData,
@@ -660,7 +675,8 @@ func moveReplyMessageToAnotherChat(selfController: ChatControllerImpl, replySubj
                 multipleSelection: false,
                 forwardedMessageIds: [],
                 selectForumThreads: true,
-                suggestedPeers: suggestedPeers
+                suggestedPeers: suggestedPeers,
+                channelDirectMessages: channelDirectMessages
             ))
             let context = selfController.context
             attemptSelectionImpl = { [weak selfController, weak controller] peer, reason in
@@ -1178,4 +1194,35 @@ extension ChatControllerImpl {
             subject: subject
         ))
     }
+}
+
+// MARK: NAGRAM — 私下回复：把群消息设为与发送者私聊的回复对象，再打开该私聊
+func nagramReplyPrivately(selfController: ChatControllerImpl, message: EngineRawMessage) {
+    guard let authorId = message.author?.id else {
+        return
+    }
+    let replySubject = ChatInterfaceState.ReplyMessageSubject(messageId: message.id, quote: nil, innerSubject: nil)
+    let _ = selfController.presentVoiceMessageDiscardAlert(action: { [weak selfController] in
+        guard let selfController, let navigationController = selfController.effectiveNavigationController else {
+            return
+        }
+        for controller in navigationController.viewControllers {
+            if let chatController = controller as? ChatControllerImpl, chatLocationMatchesDestination(chatController.chatLocation, peerId: authorId, threadId: nil), chatController.presentationInterfaceState.subject == nil {
+                chatController.updateChatPresentationInterfaceState(animated: false, interactive: true, { $0.updatedInterfaceState({ $0.withUpdatedReplyMessageSubject(replySubject).withoutSelectionState() }) })
+                let _ = navigationController.popToViewController(chatController, animated: true)
+                return
+            }
+        }
+        let _ = (ChatInterfaceState.update(engine: selfController.context.engine, peerId: authorId, threadId: nil, { currentState in
+            return currentState.withUpdatedReplyMessageSubject(replySubject)
+        })
+        |> deliverOnMainQueue).startStandalone(completed: { [weak navigationController, weak selfController] in
+            guard let selfController, let navigationController else {
+                return
+            }
+            let chatController = ChatControllerImpl(context: selfController.context, chatLocation: .peer(id: authorId))
+            chatController.activateInput(type: .text)
+            navigationController.pushViewController(chatController)
+        })
+    })
 }

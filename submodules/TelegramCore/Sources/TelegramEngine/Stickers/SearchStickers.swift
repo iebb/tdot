@@ -1,6 +1,6 @@
 import Foundation
 import Postbox
-import TelegramApi
+internal import TelegramApi
 import SwiftSignalKit
 
 private struct SearchStickersConfiguration {
@@ -225,7 +225,7 @@ private func stickerSearchContextInitialData(account: Account, query: String, em
             
             for searchQuery in searchQueries {
                 for item in transaction.searchItemCollection(namespace: Namespaces.ItemCollection.CloudStickerPacks, query: searchQuery) {
-                    if let item = item as? StickerPackItem {
+                    if let item = item as? StickerPackItem, !item.hasMalformedFilePlaceholder {
                         if !currentItems.contains(item.file.fileId) {
                             currentItems.insert(item.file.fileId)
                             
@@ -815,7 +815,7 @@ func _internal_searchStickers(account: Account, query: String?, emoticon: [Strin
             
             for searchQuery in searchQueries {
                 for item in transaction.searchItemCollection(namespace: Namespaces.ItemCollection.CloudStickerPacks, query: searchQuery) {
-                    if let item = item as? StickerPackItem {
+                    if let item = item as? StickerPackItem, !item.hasMalformedFilePlaceholder {
                         if !currentItems.contains(item.file.fileId) {
                             currentItems.insert(item.file.fileId)
                             
@@ -1287,7 +1287,7 @@ func _internal_searchStickers(account: Account, category: EmojiSearchCategories.
             } else {
                 for searchQuery in searchQueries {
                     for item in transaction.searchItemCollection(namespace: Namespaces.ItemCollection.CloudStickerPacks, query: searchQuery) {
-                        if let item = item as? StickerPackItem {
+                        if let item = item as? StickerPackItem, !item.hasMalformedFilePlaceholder {
                             if !currentItems.contains(item.file.fileId) {
                                 currentItems.insert(item.file.fileId)
                                 
@@ -1640,6 +1640,8 @@ func _internal_searchEmoji(account: Account, query: String?, emoticon: [String],
                     return (intermediateResult, true)
                 }
             }
+        } else if emoticon.joined(separator: "").isEmpty {
+            return .single((intermediateResult, true))
         } else {
             remote = account.network.request(Api.functions.messages.searchCustomEmoji(emoticon: emoticon.joined(separator: ""), hash: cached?.hash ?? 0))
             |> `catch` { _ -> Signal<Api.EmojiList, NoError> in

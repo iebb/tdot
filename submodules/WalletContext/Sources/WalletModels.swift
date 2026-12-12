@@ -425,18 +425,29 @@ public extension WalletContext {
 
         public enum Peer: Equatable, @unchecked Sendable {
             case user(EnginePeer, address: String, domain: String?)
+            case channel(EnginePeer, address: String, domain: String?)
+            case telegramGift(ownProfile: Bool)
             case address(String, domain: String?)
             case onramp(address: String, domain: String?, providerName: String)
             case unsupported
 
+            public var peer: EnginePeer? {
+                switch self {
+                case let .user(peer, _, _), let .channel(peer, _, _):
+                    return peer
+                case .telegramGift, .address, .onramp, .unsupported:
+                    return nil
+                }
+            }
+
             public var address: String? {
                 let value: String
                 switch self {
-                case let .user(_, address, _):
+                case let .user(_, address, _), let .channel(_, address, _):
                     value = address
                 case let .address(address, _), let .onramp(address, _, _):
                     value = address
-                case .unsupported:
+                case .telegramGift, .unsupported:
                     return nil
                 }
                 if !value.isEmpty {
@@ -448,9 +459,9 @@ public extension WalletContext {
             public var domain: String? {
                 let value: String?
                 switch self {
-                case let .user(_, _, domain), let .address(_, domain), let .onramp(_, domain, _):
+                case let .user(_, _, domain), let .channel(_, _, domain), let .address(_, domain), let .onramp(_, domain, _):
                     value = domain
-                case .unsupported:
+                case .telegramGift, .unsupported:
                     value = nil
                 }
                 guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
@@ -459,13 +470,22 @@ public extension WalletContext {
                 return value
             }
 
+            public var counterpartyPeer: EnginePeer? {
+                switch self {
+                case let .user(peer, _, _), let .channel(peer, _, _):
+                    return peer
+                case .telegramGift, .address, .onramp, .unsupported:
+                    return nil
+                }
+            }
+
             public var displayName: String? {
                 switch self {
-                case let .user(peer, _, _):
+                case let .user(peer, _, _), let .channel(peer, _, _):
                     return peer.debugDisplayTitle
                 case let .onramp(_, _, providerName):
                     return providerName
-                case .address, .unsupported:
+                case .telegramGift, .address, .unsupported:
                     return nil
                 }
             }
@@ -486,6 +506,7 @@ public extension WalletContext {
             public let lottie: WalletNftFile?
             public let collectionName: String?
             public let collectionUrl: String?
+            public let nft: WalletNftItem?
             public let kind: Kind
 
             public init(
@@ -496,7 +517,8 @@ public extension WalletContext {
                 lottie: WalletNftFile? = nil,
                 collectionName: String? = nil,
                 collectionUrl: String? = nil,
-                kind: Kind
+                kind: Kind,
+                nft: WalletNftItem? = nil
             ) {
                 self.address = address
                 self.name = name
@@ -506,6 +528,7 @@ public extension WalletContext {
                 self.collectionName = collectionName
                 self.collectionUrl = collectionUrl
                 self.kind = kind
+                self.nft = nft
             }
         }
 
@@ -524,6 +547,8 @@ public extension WalletContext {
         public let commentEncrypted: Bool
         public let currency: Currency
         public let collectible: CollectibleTransfer?
+        public let onchainGiftAction: WalletOnchainGiftAction?
+        public let stakingAction: WalletStakingAction?
         public let status: Status
 
         public init(
@@ -542,7 +567,9 @@ public extension WalletContext {
             currency: Currency = .ton,
             collectible: CollectibleTransfer? = nil,
             status: Status = .completed,
-            kind: Kind = .transfer
+            kind: Kind = .transfer,
+            onchainGiftAction: WalletOnchainGiftAction? = nil,
+            stakingAction: WalletStakingAction? = nil
         ) {
             self.id = id
             self.presentationId = presentationId ?? id
@@ -559,6 +586,8 @@ public extension WalletContext {
             self.commentEncrypted = commentEncrypted
             self.currency = currency
             self.collectible = collectible
+            self.onchainGiftAction = onchainGiftAction
+            self.stakingAction = stakingAction
             self.status = status
         }
 
@@ -570,7 +599,7 @@ public extension WalletContext {
         }
 
         public var isVisibleInWalletHistory: Bool {
-            if self.status == .failed || self.kind == .deployContract || self.kind == .keyChange {
+            if self.onchainGiftAction != nil || self.stakingAction != nil || self.status == .failed || self.kind == .deployContract || self.kind == .keyChange {
                 return true
             }
             if self.collectible != nil {
@@ -704,16 +733,34 @@ public extension WalletContext {
         let generation: UInt64
     }
 
+    /// What a pending transfer that stakes or unstakes is shown as until the server reports it: the Grams the
+    /// operation is about, not the amount its message carries.
+    struct StakingOperation: Codable, Equatable, Sendable {
+        public let action: WalletStakingAction
+        public let amount: Int64
+
+        public init(action: WalletStakingAction, amount: Int64) {
+            self.action = action
+            self.amount = amount
+        }
+    }
+
     struct PendingTransfer: Codable, Equatable, Sendable {
         public struct StreamingData: Codable, Equatable, Sendable {
             public let normalBodyHash: String?
             public let gaslessBodyHash: String?
+            let gaslessRecipient: String?
             public var traceId: String?
             public var chainTraceId: String?
 
             public init(normalBodyHash: String?, gaslessBodyHash: String?, traceId: String? = nil, chainTraceId: String? = nil) {
+                self.init(normalBodyHash: normalBodyHash, gaslessBodyHash: gaslessBodyHash, gaslessRecipient: nil, traceId: traceId, chainTraceId: chainTraceId)
+            }
+
+            init(normalBodyHash: String?, gaslessBodyHash: String?, gaslessRecipient: String?, traceId: String? = nil, chainTraceId: String? = nil) {
                 self.normalBodyHash = normalBodyHash
                 self.gaslessBodyHash = gaslessBodyHash
+                self.gaslessRecipient = gaslessRecipient
                 self.traceId = traceId
                 self.chainTraceId = chainTraceId
             }
@@ -742,6 +789,10 @@ public extension WalletContext {
             return self.sentTransfer?.gasless ?? self.expectedGasless
         }
 
+        var submittedRecipient: String {
+            self.sentTransfer?.gasless == true ? self.streamingData?.gaslessRecipient ?? self.recipient : self.recipient
+        }
+
         public var streamingTraceId: String? {
             return self.streamingData?.traceId ?? (self.sentTransfer?.gasless == true ? nil : self.normalizedHash)
         }
@@ -753,6 +804,7 @@ public extension WalletContext {
         public let createdAt: Int32
         public let status: Status
         public let isPreparing: Bool
+        public let stakingOperation: StakingOperation?
 
         public init(
             id: String,
@@ -772,7 +824,8 @@ public extension WalletContext {
             uiExpiresAt: Int32? = nil,
             createdAt: Int32,
             status: Status,
-            isPreparing: Bool = false
+            isPreparing: Bool = false,
+            stakingOperation: StakingOperation? = nil
         ) {
             self.id = id
             self.recipient = recipient
@@ -792,6 +845,7 @@ public extension WalletContext {
             self.createdAt = createdAt
             self.status = status
             self.isPreparing = isPreparing
+            self.stakingOperation = stakingOperation
         }
 
         public init(from decoder: Decoder) throws {
@@ -814,7 +868,8 @@ public extension WalletContext {
                 uiExpiresAt: try container.decodeIfPresent(Int32.self, forKey: .uiExpiresAt),
                 createdAt: try container.decode(Int32.self, forKey: .createdAt),
                 status: try container.decode(Status.self, forKey: .status),
-                isPreparing: try container.decodeIfPresent(Bool.self, forKey: .isPreparing) ?? false
+                isPreparing: try container.decodeIfPresent(Bool.self, forKey: .isPreparing) ?? false,
+                stakingOperation: try container.decodeIfPresent(StakingOperation.self, forKey: .stakingOperation)
             )
         }
     }
@@ -938,6 +993,86 @@ public extension WalletContext {
         case failed(FatalStorageError)
     }
 
+    struct CardGiftStyle: Codable, Equatable, Sendable {
+        public let innerColor: Int32
+        public let outerColor: Int32
+        public let patternColor: Int32
+        public let patternFile: Data?
+        public init(innerColor: Int32, outerColor: Int32, patternColor: Int32, patternFile: Data?) {
+            self.innerColor = innerColor
+            self.outerColor = outerColor
+            self.patternColor = patternColor
+            self.patternFile = patternFile
+        }
+    }
+
+    /// Editor geometry, relative to the untransformed card.
+    struct CardSticker: Codable, Equatable, Sendable {
+        public let gift: Collectible
+        public let x: Double
+        public let y: Double
+        public let angle: Double
+        public let scale: Double
+        /// Encoded TelegramMediaFile for the model, independent of the NFT composition.
+        public let modelFile: Data?
+        public let geometryVersion: Int?
+        public let aspectRatio: Double?
+        public let cornerRadius: Double?
+        public let style: CardGiftStyle?
+        public let giftStyle: CardGiftStyle?
+        public static let minimumScale = 32.0 / 83.4
+        public static let maximumScale = 1.1
+        public static let widthFraction = 83.4 / 361.0
+        /// Versionless layouts used an 80pt canvas and 22px inset in a 320px image.
+        public var renderedWidthFraction: Double {
+            self.geometryVersion == nil ? 80.0 / 370.0 * (276.0 / 298.0) * self.scale : Self.widthFraction * self.scale
+        }
+        public func updated(x: Double? = nil, y: Double? = nil, angle: Double? = nil, scale: Double? = nil,
+                            modelFile: Data? = nil, geometryVersion: Int? = nil) -> CardSticker {
+            CardSticker(gift: self.gift, x: x ?? self.x, y: y ?? self.y, angle: angle ?? self.angle,
+                scale: scale ?? self.scale, modelFile: modelFile ?? self.modelFile,
+                geometryVersion: geometryVersion ?? self.geometryVersion, style: self.style, giftStyle: self.giftStyle,
+                aspectRatio: self.aspectRatio, cornerRadius: self.cornerRadius)
+        }
+        public func withStyle(_ style: CardGiftStyle?) -> CardSticker {
+            CardSticker(gift: self.gift, x: self.x, y: self.y, angle: self.angle, scale: self.scale,
+                modelFile: self.modelFile, geometryVersion: self.geometryVersion, style: style, giftStyle: self.giftStyle ?? style,
+                aspectRatio: self.aspectRatio, cornerRadius: self.cornerRadius)
+        }
+
+        public init(gift: Collectible, x: Double, y: Double, angle: Double, scale: Double, modelFile: Data? = nil, geometryVersion: Int? = nil, style: CardGiftStyle? = nil, giftStyle: CardGiftStyle? = nil,
+                    aspectRatio: Double? = nil, cornerRadius: Double? = nil) {
+            self.gift = gift
+            self.x = x
+            self.y = y
+            self.angle = angle
+            self.scale = scale
+            self.modelFile = modelFile
+            self.geometryVersion = geometryVersion
+            self.aspectRatio = aspectRatio
+            self.cornerRadius = cornerRadius
+            self.style = style
+            self.giftStyle = giftStyle ?? style
+        }
+
+        public static func validated(_ stickers: [CardSticker]) -> [CardSticker] {
+            var seen = Set<String>()
+            var hasStyle = false
+            return Array(stickers.reversed().filter {
+                $0.gift.kind == .gift && !$0.gift.address.isEmpty
+                    && $0.x.isFinite && $0.y.isFinite && abs($0.x) <= 2 && abs($0.y) <= 2
+                    && $0.angle.isFinite && $0.scale.isFinite && ($0.geometryVersion == 2 ? ($0.scale > 0 && $0.renderedWidthFraction <= 1) : ($0.geometryVersion == nil ? (0.55 ... 1.8).contains($0.scale) : (Self.minimumScale ... Self.maximumScale).contains($0.scale)))
+                    && ($0.aspectRatio.map { $0.isFinite && $0 > 0 } ?? true)
+                    && seen.insert(walletCollectibleAddressKey($0.gift.address)).inserted
+            }.map { sticker in
+                guard sticker.style != nil else { return sticker }
+                if hasStyle { return sticker.withStyle(nil) }
+                hasStyle = true
+                return sticker
+            }.reversed())
+        }
+    }
+
     struct State: Equatable, Sendable {
         public let phase: Phase
         public let walletAddress: String?
@@ -948,6 +1083,11 @@ public extension WalletContext {
         public let activeOperation: ActiveOperation?
         public let fiat: FiatState
         public let gaslessInfo: Resource<WalletGaslessInfo>
+        public let cardStickers: [CardSticker]
+        public let cardStickerChangesPending: Bool
+        public let isSavingCardStickers: Bool
+        public let cardStickerSaveError: WalletCardUpdateError?
+        public var cardStyle: CardGiftStyle? { self.cardStickers.compactMap(\.style).last }
 
         public init(
             phase: Phase,
@@ -958,7 +1098,11 @@ public extension WalletContext {
             pendingTransfers: [PendingTransfer],
             activeOperation: ActiveOperation?,
             fiat: FiatState = .init(selectedCurrency: .usd, rates: .idle),
-            gaslessInfo: Resource<WalletGaslessInfo> = .idle
+            gaslessInfo: Resource<WalletGaslessInfo> = .idle,
+            cardStickers: [CardSticker] = [],
+            cardStickerChangesPending: Bool = false,
+            isSavingCardStickers: Bool = false,
+            cardStickerSaveError: WalletCardUpdateError? = nil
         ) {
             self.phase = phase
             switch phase {
@@ -976,6 +1120,10 @@ public extension WalletContext {
             self.activeOperation = activeOperation
             self.fiat = fiat
             self.gaslessInfo = gaslessInfo
+            self.cardStickers = cardStickers
+            self.cardStickerChangesPending = cardStickerChangesPending
+            self.isSavingCardStickers = isSavingCardStickers
+            self.cardStickerSaveError = cardStickerSaveError
         }
     }
 
@@ -1050,6 +1198,7 @@ public extension WalletContext {
         public let collectible: Collectible?
         public let fee: Int64
         public let expiresAt: Int32
+        public let gaslessAmount: Int64?
 
         public init(
             id: String,
@@ -1061,11 +1210,13 @@ public extension WalletContext {
             commentEncrypted: Bool = false,
             collectible: Collectible? = nil,
             fee: Int64,
-            expiresAt: Int32
+            expiresAt: Int32,
+            gaslessAmount: Int64? = nil
         ) {
             self.id = id
             self.recipient = recipient
             self.amount = amount
+            self.gaslessAmount = gaslessAmount
             self.requestedAmount = requestedAmount ?? amount
             self.isSendAll = isSendAll
             self.comment = comment
@@ -1090,6 +1241,32 @@ extension WalletContext.ActiveOperation {
         case .preparingBackupDisable,
              .preparingTransfer, .submittingTransfer, .tonConnect, .decryptingComment, .loadingMoreTransactions, .loadingMoreCollectibles:
             return false
+        }
+    }
+}
+
+@available(macOS 10.15, *)
+public extension WalletOnchainGiftAction {
+    /// Which way the gift itself moved; nil when it stayed put (an offer being placed or refunded).
+    /// A lot bought from this wallet's sale: the server reports the purchase (`buy`) to both sides, and the seller's
+    /// transaction is the incoming one (the Grams come in, the gift leaves).
+    func isSoldLot(direction: WalletContext.Transaction.Direction) -> Bool {
+        return self == .buy && direction == .incoming
+    }
+
+    var movedCollectibleDirection: WalletContext.Transaction.Direction? {
+        switch self {
+        case .buy, .delist:
+            return .incoming
+        case .list:
+            return .outgoing
+        case let .changePrice(oldPrice, _):
+            // A first listing hands the gift to the sale; a new price leaves it where it is.
+            return oldPrice == nil ? .outgoing : nil
+        case let .offerAccept(_, isBuyer, _, _):
+            return isBuyer ? .incoming : .outgoing
+        case .offerCreate, .offerCancel, .offerDecline, .offerExpire:
+            return nil
         }
     }
 }

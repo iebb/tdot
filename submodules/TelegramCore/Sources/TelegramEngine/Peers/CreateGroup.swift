@@ -1,7 +1,7 @@
 import Foundation
 import Postbox
 import SwiftSignalKit
-import TelegramApi
+internal import TelegramApi
 import MtProtoKit
 
 public enum CreateGroupError {
@@ -9,7 +9,6 @@ public enum CreateGroupError {
     case privacy
     case restricted
     case tooMuchJoined
-    case tooMuchLocationBasedGroups
     case serverProvided(String)
 }
 

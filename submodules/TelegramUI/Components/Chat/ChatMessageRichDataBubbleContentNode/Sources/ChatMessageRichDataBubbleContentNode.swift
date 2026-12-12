@@ -1,5 +1,4 @@
 import Foundation
-import LottieSettings
 import UIKit
 import AsyncDisplayKit
 import Display
@@ -53,16 +52,69 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                 return .original
             }
         }
+
+        func withPage(_ page: ObjectIdentifier) -> ResolvedRichDataPageKey {
+            switch self {
+            case let .pendingEdit(attribute, _):
+                return .pendingEdit(attribute: attribute, page: page)
+            case let .translated(language, attribute, _):
+                return .translated(language: language, attribute: attribute, page: page)
+            case let .original(attribute, _):
+                return .original(attribute: attribute, page: page)
+            }
+        }
     }
 
     private struct ResolvedRichDataContent {
-        let instantPage: InstantPage
+        var instantPage: InstantPage
         let originalAttribute: RichTextMessageAttribute?
-        let key: ResolvedRichDataPageKey
+        var key: ResolvedRichDataPageKey
         let isTranslated: Bool
         let isTranslating: Bool
+        /// Set when `instantPage` is a suspicious sender's page as shown (`showing(_:)`).
+        var suspiciousSenderPage: SuspiciousSenderPage? = nil
+
+        /// The page a selection quotes from: the page the server stored, which a suspicious sender's
+        /// shown page maps back to only when stripping it left every quotable node's text alone.
+        var quotablePage: InstantPage? {
+            guard let suspiciousSenderPage = self.suspiciousSenderPage else {
+                return self.instantPage
+            }
+            return suspiciousSenderPage.keepsQuotes ? suspiciousSenderPage.original : nil
+        }
+
+        func showing(_ suspiciousSenderPage: SuspiciousSenderPage) -> ResolvedRichDataContent {
+            var result = self
+            result.instantPage = suspiciousSenderPage.shown
+            result.key = self.key.withPage(ObjectIdentifier(suspiciousSenderPage.shown))
+            result.suspiciousSenderPage = suspiciousSenderPage
+            return result
+        }
     }
-    
+
+    /// A suspicious sender's page as shown (`instantPageForSuspiciousSender`), kept across layouts so
+    /// the shown page's identity, and with it the page key the layout cache and the page view reuse
+    /// on, changes only when the original page does.
+    private struct SuspiciousSenderPage {
+        let original: InstantPage
+        let shown: InstantPage
+        /// Stripping left every quotable node's text as it was. Removing an inline pill drops its
+        /// label from its node, so a selection there would quote the wrong range.
+        let keepsQuotes: Bool
+
+        init(original: InstantPage, previous: SuspiciousSenderPage?) {
+            self.original = original
+            if let previous, previous.original === original {
+                self.shown = previous.shown
+                self.keepsQuotes = previous.keepsQuotes
+            } else {
+                let shown = instantPageForSuspiciousSender(original)
+                self.shown = shown
+                self.keepsQuotes = shown.quotableNodes.map(\.flatText) == original.quotableNodes.map(\.flatText)
+            }
+        }
+    }
+
     private let containerNode: ContainerNode
     /// Clips `containerNode` to the bubble's four (possibly unequal, when merged) corner radii —
     /// see `applyContainerCorners`. Created on first layout, since an unloaded node has no layer.
@@ -102,6 +154,7 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
     // materialization), so this is a straight structural compare. It runs only on the
     // about-to-crossfade path, never on the hot same-content path.
     private var appliedInstantPage: InstantPage?
+    private var suspiciousSenderPage: SuspiciousSenderPage?
     // messageStableVersion is in the cache key because the synthesized instantPage content
     // mutates between streamed AI message chunks (each chunk bumps stableVersion); without
     // this, the cached layout would shadow newly-arrived content during streaming.
@@ -117,6 +170,10 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                                     richPageKey: ResolvedRichDataPageKey,
                                     showMoreExpanded: Bool,
                                     codeHighlight: CachedMessageSyntaxHighlight?,
+                                    // Without bubbles the page lays out on its own (`InstantPageV2ContainerStyle`).
+                                    containerStyle: InstantPageV2ContainerStyle,
+                                    // On an iPad the height a photo message may take, which also caps the page's media.
+                                    maxMediaHeight: CGFloat?,
                                     layout: InstantPageV2Layout)?
     private var currentExpandedDetails: [Int: Bool] = [:]
     /// Quotes the reader expanded, keyed by structural block path. Lives on the content node, so
@@ -136,15 +193,52 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
     private var shimmeringNodeIsSkeleton: Bool = false
     private var textSelectionAdapter: InstantPageMultiTextAdapter?
     private var textSelectionNode: TextSelectionNode?
+    /// Where the selection's knobs are drawn: over `containerNode`, not in it. The container clips to the page, and a
+    /// knob's ball stands above the first line and below the last.
+    private var textSelectionKnobSurface: UIView?
+    /// What the reply-options preview reads the current selection's quote from.
+    private var textSelectionState: Promise<ChatControllerSubject.MessageOptionsInfo.SelectionState>?
+    /// The page a selection can quote: the message's own page as laid out (`instantPage`, or
+    /// `fullInstantPage` after Show more). Nil under translation or a pending edit: those show a page
+    /// the server never stored, so a quote cut from it would not validate.
+    private var quotablePage: InstantPage?
+    /// `quotablePage.quotableNodes`, built once per page: a selection drag rebuilds the quote on every
+    /// range change.
+    private var quotableNodes: [InstantPageQuotableNode] = []
+    private var quoteHighlightingNode: LinkHighlightingNode?
+    /// The quote highlight being shown, re-applied after every page layout: a relayout (Show more, a
+    /// toggled details or quote, a width change) moves the text under it.
+    private var currentQuoteHighlight: (text: String, offset: Int?, color: UIColor)?
+    /// Whether this message may be quoted at all; Quote is offered only while the selection also maps
+    /// to a quote.
+    private var selectionEnablesQuote = false
 
     private var textRevealController: TextRevealController?
+
+    // A stopped draft is not streaming, whatever its reveal still does.
+    override public var isStreamingContent: Bool {
+        guard self.textRevealController != nil else {
+            return false
+        }
+        if let item = self.item, let draft = item.message.attributes.first(where: { $0 is TypingDraftMessageAttribute }) as? TypingDraftMessageAttribute, draft.isStopped {
+            return false
+        }
+        return true
+    }
     private var textRevealLink: SharedDisplayLinkDriver.Link?
     private var currentRevealCostMap: InstantPageV2RevealCostMap?
+    // The layout `currentRevealCostMap` was computed from: the reveal position is carried from it to the next one by
+    // content (`instantPageV2RevealedCount(carrying:…)`).
+    private var currentRevealLayout: InstantPageV2Layout?
     // Cursor value pushed into pageView.applyReveal on the prior tick. The display-link tick
     // compares the revealed prefix's height at this cursor vs the new cursor to decide when
     // to request a full bubble re-layout (so the bubble grows with the reveal).
     private var lastAppliedRevealedCount: Int = 0
-    private var displayContentsUnderSpoilers: Bool = false
+    // MARK: NAGRAM — Turning automatic display off restores the manual reveal state.
+    private var manuallyRevealedSpoilers = false
+    private var displayContentsUnderSpoilers: Bool {
+        return self.manuallyRevealedSpoilers || NagramSettings.shared.autoShowMaskedContent
+    }
     private var relativeDateTimer: (timer: SwiftSignalKit.Timer, period: Int32)?
 
     // "Show more" affordance for partial rich messages (instantPage.isComplete == false).
@@ -162,6 +256,13 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
     // collapse→expand transition so the bubble can grow downward in screen space (see the
     // setInvertOffsetDirection call in the apply closure). nil until the first apply.
     private var appliedShowMoreExpanded: Bool?
+    // The edge the bubble keeps through the relayout a reader's toggle asks for, set only while that request is made
+    // (`requestRelayoutKeepingTop`).
+    private var toggleResizeAnchor: ListViewItemResizeAnchor?
+
+    override public var resizeAnchor: ListViewItemResizeAnchor? {
+        return self.toggleResizeAnchor
+    }
 
     override public var visibility: ListViewItemNodeVisibility {
         didSet {
@@ -217,7 +318,13 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
         self.lastExpandedPendingDetailsIndex = nil
         // Defensive: streaming is exempt from whole-content updates, so these are already inert.
         self.currentRevealCostMap = nil
+        self.currentRevealLayout = nil
         self.lastAppliedRevealedCount = 0
+        // Its rects are in the old page's coordinate space.
+        if let quoteHighlightingNode = self.quoteHighlightingNode {
+            self.quoteHighlightingNode = nil
+            quoteHighlightingNode.removeFromSupernode()
+        }
     }
 
     /// Fades `outgoing` out and hands it to `fadingOutPageView` for the duration. Durations match
@@ -251,11 +358,11 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
         })
     }
 
-    required public init(lottieSettings: LottieRenderingSettings) {
+    required public init() {
         self.containerNode = ContainerNode()
         self.containerNode.clipsToBounds = true
 
-        super.init(lottieSettings: lottieSettings)
+        super.init()
 
         self.addSubnode(self.containerNode)
     }
@@ -354,9 +461,13 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
         // so refresh it up front — ahead of every reuse branch, including the early returns. The
         // rebuild path picks the same value up through the render context's initializer.
         self.pageView?.renderContext?.updateCaptureProtected(ChatMessageRichDataBubbleContentNode.isCaptureProtected(item: item))
+        // Likewise the direction the audio and document rows take their palette from.
+        self.pageView?.renderContext?.updateIsIncoming(item.message.effectivelyIncoming(item.context.account.peerId))
 
+        // MARK: NAGRAM — Rebind media when its containing chat or expiry policy changes.
+        let sourceLocation = InstantPageSourceLocation(userLocation: .peer(item.message.id.peerId), peerType: item.associatedData.automaticDownloadPeerType, sourceMessageIsSelfExpiring: item.message.isSelfExpiring)
         let key = (stableId: item.message.stableId, messageId: item.message.id, stableVersion: item.message.stableVersion, pendingEditKey: (item.attributes.updatingMedia?.richText).map({ ObjectIdentifier($0) }), richPageKey: richPageKey, showMoreExpanded: showMoreExpanded, structure: structure)
-        if let existing = self.pageView, let current = self.pageViewMessageKey, current.stableId == key.stableId {
+        if let existing = self.pageView, let current = self.pageViewMessageKey, current.stableId == key.stableId, existing.renderContext?.sourceLocation.userLocation == sourceLocation.userLocation, existing.renderContext?.sourceLocation.allowsSensitiveMediaDiskCache == sourceLocation.allowsSensitiveMediaDiskCache {
             if current.stableVersion == key.stableVersion && current.messageId == key.messageId && current.pendingEditKey == key.pendingEditKey && current.richPageKey == key.richPageKey && current.showMoreExpanded == key.showMoreExpanded {
                 // `structure` is not compared here: `richPageKey` carries the page object's
                 // ObjectIdentifier, so an equal key already implies the same page and therefore
@@ -433,11 +544,10 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
         let autoDownloadNetworkType = item.associatedData.automaticDownloadNetworkType
         let autoDownloadContactsPeerIds = item.associatedData.contactsPeerIds
         let messageAuthorPeerId = item.message.author?.id
-        let messagePeerId = item.message.id.peerId
         let renderContext = InstantPageV2RenderContext(
             context: item.context,
             webpage: webpage,
-            sourceLocation: InstantPageSourceLocation(userLocation: .peer(messagePeerId), peerType: autoDownloadPeerType),
+            sourceLocation: sourceLocation, // MARK: NAGRAM
             imageReference: closures.image,
             fileReference: closures.file,
             present: { [weak self] controller, args in
@@ -453,10 +563,10 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                 self?.item?.controllerInteraction.navigationController()
             },
             shouldAutoDownloadImage: { image in
-                return shouldDownloadMediaAutomatically(settings: autoDownloadSettings, peerType: autoDownloadPeerType, networkType: autoDownloadNetworkType, authorPeerId: messageAuthorPeerId, contactsPeerIds: autoDownloadContactsPeerIds, media: image)
+                return shouldDownloadMediaAutomatically(settings: autoDownloadSettings, peerType: autoDownloadPeerType, networkType: autoDownloadNetworkType, authorPeerId: messageAuthorPeerId, contactsPeerIds: autoDownloadContactsPeerIds, media: .image(image))
             },
             shouldAutoDownloadFile: { file in
-                return shouldDownloadMediaAutomatically(settings: autoDownloadSettings, peerType: autoDownloadPeerType, networkType: autoDownloadNetworkType, authorPeerId: messageAuthorPeerId, contactsPeerIds: autoDownloadContactsPeerIds, media: file)
+                return shouldDownloadMediaAutomatically(settings: autoDownloadSettings, peerType: autoDownloadPeerType, networkType: autoDownloadNetworkType, authorPeerId: messageAuthorPeerId, contactsPeerIds: autoDownloadContactsPeerIds, media: .file(file))
             },
             shouldAutoplayVideo: { file in
                 let enabled = file.isAnimated ? policyContext.sharedContext.energyUsageSettings.autoplayGif : policyContext.sharedContext.energyUsageSettings.autoplayVideo
@@ -467,6 +577,7 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                 return self?.item?.controllerInteraction.presentationContext.backgroundNode
             },
             captureProtected: ChatMessageRichDataBubbleContentNode.isCaptureProtected(item: item),
+            isIncoming: item.message.effectivelyIncoming(item.context.account.peerId),
             message: messageReference
         )
         let view = InstantPageV2View(renderContext: renderContext)
@@ -488,10 +599,21 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
             let current = self.currentExpandedDetails[index] ?? self.defaultExpanded(forDetailsIndex: index)
             self.currentExpandedDetails[index] = !current
             if let item = self.item {
-                item.controllerInteraction.requestMessageUpdate(item.message.id, false, nil)
+                self.requestRelayoutKeepingTop(item: item, messageId: item.message.id)
             }
         }
         return view
+    }
+
+    /// Relayouts the message after the reader toggled something in it (a details block, a collapsed quote, Show more),
+    /// keeping the bubble's top where it is on screen: what was tapped stays under the finger and the content below it
+    /// moves. Without an anchor the chat keeps the row's bottom, so the tapped title and everything above it slid up
+    /// (#209). The chat reads `resizeAnchor` while the request is made (`ChatHistoryListNodeImpl.requestMessageUpdate`),
+    /// and its CoreList backend keeps the edge (`keepingEdge`; at the chat's bottom it grows upward to the top inset).
+    private func requestRelayoutKeepingTop(item: ChatMessageBubbleContentItem, messageId: EngineMessage.Id) {
+        self.toggleResizeAnchor = .top
+        item.controllerInteraction.requestMessageUpdate(messageId, false, nil)
+        self.toggleResizeAnchor = nil
     }
 
     /// True when the rendered page is the message's primary (non-translated, non-full,
@@ -515,7 +637,9 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
         // (`fullInstantPage`) rendering carries the same key but a different page object, so an
         // identity check excludes it. `originalAttribute` is Optional (it is the pending edit's
         // attribute in the `.pendingEdit` case).
-        guard let attribute = resolved.originalAttribute, resolved.instantPage === attribute.instantPage else {
+        // A suspicious sender's shown page is a copy of the stored one, with the same paths.
+        let page = resolved.suspiciousSenderPage?.original ?? resolved.instantPage
+        guard let attribute = resolved.originalAttribute, page === attribute.instantPage else {
             return false
         }
         return item.controllerInteraction.canEditMessageRichText(item.message)
@@ -550,8 +674,18 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
     /// layout pass. Mirrors `ChatMessageTextBubbleContentNode.codeHighlightState`.
     private var codeHighlightState: (id: EngineMessage.Id, specs: [CachedMessageSyntaxHighlight.Spec], disposable: MetaDisposable)?
 
+    /// The highlights of this row's drafts, kept in memory. A live draft is not a stored message, so the
+    /// stored highlight (`asyncUpdateMessageSyntaxHighlight`) has nowhere to go: they come from
+    /// `asyncStanaloneSyntaxHighlight` (libprisma on its own queue) instead. A draft's code that grew since
+    /// shows the last draft's colours until its own arrive (`instantPageSyntaxHighlight(for:from:)`), and the
+    /// final message that takes over the row shows the last draft's until its stored highlight lands. Keyed by
+    /// the row (`stableId`): the final message keeps it.
+    private var draftCodeHighlight: (stableId: UInt32, value: CachedMessageSyntaxHighlight)?
+    private var draftCodeHighlightState: (stableId: UInt32, specs: [CachedMessageSyntaxHighlight.Spec], disposable: MetaDisposable)?
+
     deinit {
         self.codeHighlightState?.disposable.dispose()
+        self.draftCodeHighlightState?.disposable.dispose()
         self.linkProgressDisposable?.dispose()
         self.relativeDateTimer?.timer.invalidate()
         self.requestFullRichTextDisposable?.dispose()
@@ -562,6 +696,7 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
         let currentPageLayout = self.currentPageLayout
         let currentExpandedDetails = self.currentExpandedDetails
         let currentExpandedQuotePaths = self.currentExpandedQuotePaths
+        let currentSuspiciousSenderPage = self.suspiciousSenderPage
         let showMoreExpandedState = self.showMoreExpanded
         let statusLayout = ChatMessageDateAndStatusNode.asyncLayout(self.statusNode)
         let showMoreTextLayout = TextNode.asyncLayout(self.showMoreTextNode)
@@ -570,6 +705,11 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
         // to this revealed prefix during streaming, so it grows with the reveal rather
         // than being final-sized from the first chunk.
         let currentMaxGlyphCount: Int? = self.textRevealController?.currentGlyphCount
+        let previousRevealCostMap = self.currentRevealCostMap
+        let previousRevealLayout = self.currentRevealLayout
+        let currentDraftCodeHighlight = self.draftCodeHighlight
+        // The media height limit applies on an iPad only (`instantPageV2ChatMaxMediaHeight`).
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
 
         return { [weak self] item, layoutConstants, _, _, _, _ in
             // Structural detector (model-only): does the effective rich page end with full-width
@@ -611,7 +751,11 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                 /// apply step can drive the async job from them.
                 var codeHighlightSpecs: [CachedMessageSyntaxHighlight.Spec] = []
                 var cachedMessageSyntaxHighlight: CachedMessageSyntaxHighlight?
+                // What the page is laid out with: the stored highlight, else this row's drafts' (above).
+                var layoutCodeHighlight: CachedMessageSyntaxHighlight?
                 var pageLayout: InstantPageV2Layout?
+                // A new draft or the final message laid out anew: the reveal position is carried to it by content.
+                var pageLayoutRebuilt = false
                 // Built alongside pageLayout so the apply closure can hand it to ensurePageView.
                 var pageWebpage: TelegramMediaWebpage?
                 // Shape-only fingerprint of the resolved page, decided in the layout pass (pure,
@@ -624,7 +768,10 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                 // edge + side inset, mirroring TextBubble's bubbleInsets. The page itself is inset by
                 // `pageContentInset` (below), so the value handed to the layout is smaller by that
                 // much; these two must not be conflated, or the status and date drift off the text.
-                let pageHorizontalInset: CGFloat = 11.0
+                // Without bubbles an incoming page has no bubble to inset from: it starts on the text column like a
+                // plain message, and nothing clips its media, code bands and quotes, which round themselves.
+                let isBubblelessPage = item.bubbleStyle == .bubbleless
+                let pageHorizontalInset: CGFloat = isBubblelessPage ? 0.0 : 11.0
 
                 // The whole page is inset by this much on all four sides, so full-width media sits
                 // INSIDE the bubble background (corners clipped by the rounded container) instead of
@@ -637,7 +784,12 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                 // each side: the first point only reaches the background edge (which is why the old
                 // container sat at x = 1 and read as flush), and the second is the visible inset.
                 // Measure any change to this against the background, not against these bounds.
-                let pageContentInset: CGFloat = 2.0
+                let pageContentInset: CGFloat = isBubblelessPage ? 0.0 : 2.0
+                // On an iPad a photo, a video or a carousel in the page is never taller than a photo message here. A
+                // channel post spans the chat there, so a carousel capped only by its width took the chat's whole height
+                // (issue #270). A phone passes no limit: its media stay capped at the page's width alone, as before.
+                let maxMediaHeight = instantPageV2ChatMaxMediaHeight(isPad: isPad, photoMaxHeight: layoutConstants.image.maxDimensions.height)
+                let containerStyle: InstantPageV2ContainerStyle = isBubblelessPage ? .bubbleless(mainRadius: layoutConstants.image.defaultCornerRadius, blockCornerRadius: chatMessageBubblelessInlineBlockCornerRadius, codeBlockMinimumPadding: chatMessageBubblelessCodeBlockMinimumPadding, separateMediaSpacing: chatMessageBubblelessSeparateMediaSpacing) : .bubble
 
                 // The text inset INSIDE the page — what the layout is given, and the origin that
                 // page-space frames are measured from. Smaller than `pageHorizontalInset` by the
@@ -717,8 +869,30 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                     primaryText: messageTheme.primaryTextColor,
                     secondaryText: messageTheme.secondaryTextColor
                 )
-                let tableHeaderColor = isDark || !isIncoming ? messageTheme.accentControlColor.withMultipliedAlpha(0.1) : UIColor(white: 0.0, alpha: 0.05)
-                
+                // On a neutral surface (an incoming bubble in a light theme, or the page itself without a bubble) tables
+                // and code blocks take neutral grays; inside a dark or coloured bubble, a tint of its accent.
+                let neutralBlocks = isIncoming && (!isDark || isBubblelessPage)
+                let tableHeaderColor: UIColor
+                let tableBorderColor: UIColor
+                if neutralBlocks {
+                    tableHeaderColor = isDark ? UIColor(white: 1.0, alpha: 0.1) : UIColor(white: 0.0, alpha: 0.05)
+                    tableBorderColor = isDark ? UIColor(white: 1.0, alpha: 0.2) : UIColor(white: 0.0, alpha: 0.1)
+                } else {
+                    tableHeaderColor = messageTheme.accentControlColor.withMultipliedAlpha(0.1)
+                    tableBorderColor = messageTheme.accentControlColor.withMultipliedAlpha(0.25)
+                }
+                // A code block reads as a highlighted table row, not as an accent-tinted quote — the same fill a
+                // filled table cell gets, except in an outgoing bubble of a dark theme: that bubble is coloured, and
+                // its accent is white, so the code takes the darker fill a plain message's code block has there.
+                let codeBlockBackgroundColor = !isIncoming && isDark ? UIColor(white: 0.0, alpha: 0.2) : tableHeaderColor
+                // The cached syntax highlight is libprisma's light palette; under light text it is recoloured to read on
+                // this bubble under the code band.
+                let codeSyntaxPalette = MessageSyntaxHighlightPalette(
+                    textColor: messageTheme.primaryTextColor,
+                    bubbleFills: [messageTheme.bubble.withWallpaper.fill, messageTheme.bubble.withoutWallpaper.fill],
+                    blockFillColor: codeBlockBackgroundColor
+                )
+
                 let checkboxFill = isIncoming ? item.presentationData.theme.theme.list.itemCheckColors.fillColor : messageTheme.accentControlColor
                 var checkboxForeground = isIncoming ? item.presentationData.theme.theme.list.itemCheckColors.foregroundColor : item.presentationData.theme.theme.list.itemCheckColors.foregroundColor
                 if isDark && checkboxForeground == checkboxFill {
@@ -741,10 +915,9 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                     pageBackgroundColor: .clear,
                     textCategories: textCategories,
                     serif: false,
-                    // A code block reads as a highlighted table row, not as an accent-tinted quote
-                    // — the same fill a filled table cell gets. (V1 Instant View still reads this
-                    // field for its own gray box; only the value THIS host passes changes.)
-                    codeBlockBackgroundColor: tableHeaderColor,
+                    // (V1 Instant View still reads this field for its own gray box; only the value THIS host passes
+                    // changes.)
+                    codeBlockBackgroundColor: codeBlockBackgroundColor,
                     linkColor: messageTheme.linkTextColor,
                     textHighlightColor: messageTheme.accentTextColor.withMultipliedAlpha(0.1),
                     linkHighlightColor: messageTheme.linkTextColor.withMultipliedAlpha(0.1),
@@ -754,7 +927,7 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                     panelPrimaryColor: messageTheme.primaryTextColor,
                     panelSecondaryColor: messageTheme.secondaryTextColor,
                     panelAccentColor: messageTheme.accentTextColor,
-                    tableBorderColor: isDark || !isIncoming ? messageTheme.accentControlColor.withMultipliedAlpha(0.25) : UIColor(white: 0.0, alpha: 0.1),
+                    tableBorderColor: tableBorderColor,
                     tableHeaderColor: tableHeaderColor,
                     controlColor: messageTheme.accentControlColor,
                     imageTintColor: nil,
@@ -771,21 +944,36 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                     neutralButtonBackgroundColor: tableHeaderColor,
                     neutralButtonForegroundColor: isIncoming ? messageTheme.primaryTextColor : messageTheme.accentControlColor,
                     unsupportedPillFillColor: selectDateFillStaticColor(theme: item.presentationData.theme.theme, wallpaper: item.presentationData.theme.wallpaper),
-                    unsupportedPillPrimaryColor: serviceColor.primaryText
+                    unsupportedPillPrimaryColor: serviceColor.primaryText,
+                    codeSyntaxPalette: codeSyntaxPalette
                 )
                 
                 var hasDraft = false
                 if item.message.attributes.contains(where: { $0 is TypingDraftMessageAttribute }) {
                     hasDraft = true
                 }
-                var hadDraft = false
-                if let previousItem, previousItem.message.attributes.contains(where: { $0 is TypingDraftMessageAttribute }) {
-                    hadDraft = true
-                }
+                // The reveal follows a LIVE draft: a stopped one (kept on screen, `isStopped`) ended its stream, so its
+                // reveal finishes as at the final message, and it lays out as a draft otherwise (no date, its padding).
+                let draftIsLive = item.message.attributes.contains(where: { ($0 as? TypingDraftMessageAttribute)?.isStopped == false })
+                let hadLiveDraft = previousItem?.message.attributes.contains(where: { ($0 as? TypingDraftMessageAttribute)?.isStopped == false }) ?? false
+                // The reveal outlives the stream: it is still running on the pass that delivers the
+                // final message (`hadLiveDraft`) and on the passes after it, which the reveal itself
+                // requests as the bubble grows, until the cursor reaches the end. Until then the bubble
+                // stays sized to the revealed prefix, as while streaming; sized to the full message, it
+                // would scroll the list to a bottom that is not revealed yet, an empty screen.
+                let isRevealing = draftIsLive || hadLiveDraft || currentMaxGlyphCount != nil
 
                 // Resolve the node-local expand state for THIS message (collapsed for any other).
                 let showMoreExpanded = (showMoreExpandedState?.messageId == item.message.id) ? (showMoreExpandedState?.value ?? false) : false
-                let resolvedContent = ChatMessageRichDataBubbleContentNode.resolvedRichDataContent(item: item, showMoreExpanded: showMoreExpanded)
+                var resolvedContent = ChatMessageRichDataBubbleContentNode.resolvedRichDataContent(item: item, showMoreExpanded: showMoreExpanded)
+                // A suspicious sender's links show as text and their buttons not at all, as in a plain
+                // message from them (`ChatMessageTextBubbleContentNode`).
+                var suspiciousSenderPage: SuspiciousSenderPage?
+                if let content = resolvedContent, item.associatedData.isSuspiciousPeer, item.message.effectivelyIncoming(item.context.account.peerId) {
+                    let page = SuspiciousSenderPage(original: content.instantPage, previous: currentSuspiciousSenderPage)
+                    suspiciousSenderPage = page
+                    resolvedContent = content.showing(page)
+                }
 
                 if let resolvedContent {
                     #if DEBUG && false
@@ -835,6 +1023,8 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                                 }
                             }
                         }
+                        let rowDraftCodeHighlight = currentDraftCodeHighlight?.stableId == item.message.stableId ? currentDraftCodeHighlight?.value : nil
+                        layoutCodeHighlight = instantPageSyntaxHighlight(for: codeHighlightSpecs, from: [cachedMessageSyntaxHighlight, rowDraftCodeHighlight])
                     }
 
                     let presentationThemeIdentity = ObjectIdentifier(item.presentationData.theme.theme)
@@ -860,7 +1050,9 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                        // node's. Without this clause a newly-arrived highlight could be computed,
                        // persisted, and never painted, because the node would keep serving the layout it
                        // cached before the job finished.
-                       current.codeHighlight == cachedMessageSyntaxHighlight,
+                       current.codeHighlight == layoutCodeHighlight,
+                       current.containerStyle == containerStyle,
+                       current.maxMediaHeight == maxMediaHeight,
                        current.layout.formattedDateUpdatePeriod == nil {
                         // Reuse the cached layout only when it has no relative `textDate`. A relative
                         // date's formatted string ("N minutes ago") is baked into the laid-out text at
@@ -870,6 +1062,7 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                         // Forcing a recompute for relative-date pages keeps the timer's tick visible.
                         pageLayout = current.layout
                     } else {
+                        pageLayoutRebuilt = true
                         pageLayout = layoutInstantPageV2(
                             webpage: webpage,
                             instantPage: instantPage,
@@ -879,21 +1072,35 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                             theme: pageTheme,
                             strings: item.presentationData.strings,
                             dateTimeFormat: item.presentationData.dateTimeFormat,
-                            cachedMessageSyntaxHighlight: cachedMessageSyntaxHighlight,
+                            cachedMessageSyntaxHighlight: layoutCodeHighlight,
                             expandedDetails: currentExpandedDetails,
                             expandedQuotePaths: currentExpandedQuotePaths,
                             fitToWidth: true,
-                            computeRevealCharacterRects: hasDraft || hadDraft,
+                            computeRevealCharacterRects: isRevealing,
                             edgeSpacingReduction: pageContentInset,
-                            contentScale: instantPageChatMessageContentScale(baseFontSize: baseFontSize)
+                            contentScale: instantPageChatMessageContentScale(baseFontSize: baseFontSize),
+                            containerStyle: containerStyle,
+                            maxMediaHeight: maxMediaHeight
                         )
                     }
                 }
                 
                 // Cost map computed here (not in apply) so we can size the bubble to the
                 // revealed prefix this layout pass. Mirrors TextBubble's clippedGlyphCountLayout.
-                let revealCostMap: InstantPageV2RevealCostMap? = (hasDraft || hadDraft) ? pageLayout?.computeRevealCostMap() : nil
-                let revealedGlyphCount: Int? = (hasDraft || hadDraft) ? (currentMaxGlyphCount ?? 0) : nil
+                let revealCostMap: InstantPageV2RevealCostMap? = isRevealing ? pageLayout?.computeRevealCostMap() : nil
+                var revealedGlyphCount: Int? = isRevealing ? (currentMaxGlyphCount ?? 0) : nil
+                // The new page can be formatted or structured differently (the final message closes bold the drafts
+                // showed plain, or makes lines a list): the same count of ink-width points would reveal less of it,
+                // and text already shown would vanish until the cursor came back to it.
+                if pageLayoutRebuilt, let count = revealedGlyphCount, let revealCostMap, let pageLayout, let previousRevealCostMap, let previousRevealLayout {
+                    revealedGlyphCount = instantPageV2RevealedCount(carrying: count, from: previousRevealCostMap, layout: previousRevealLayout, to: revealCostMap, layout: pageLayout)
+                }
+                // The status (date) waits for the end of the reveal, so it does not take its place
+                // below the full text while most of that text is still hidden.
+                var isRevealIncomplete = hasDraft
+                if let revealCostMap, let revealedGlyphCount, revealedGlyphCount < revealCostMap.total {
+                    isRevealIncomplete = true
+                }
 
                 if let pageLayout {
                     let effectiveSize: CGSize
@@ -921,17 +1128,17 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                 // header strip anymore, so the page content starts at the top of the bubble.
                 let streamingHeaderOffset: CGFloat = 0.0
 
-                if hasDraft {
+                if isRevealIncomplete {
                     // The bubble's bottom inset is supplied by the `statusBottomEdge + 6.0`
                     // max() in the measure closure below — but that branch is gated by
-                    // `!hasDraft`, so during streaming the bubble has only its 1pt bottom rim
+                    // `!isRevealIncomplete`, so during the reveal the bubble has only its 1pt bottom rim
                     // past `revealedContentSize.height` (= bounds.maxY + closingPad). Without
                     // this, descenders of the last revealed line sit cramped against the
                     // bubble's bottom edge and the bubble visibly grows by 6pt when streaming
                     // ends and the status node fades in. 6pt matches the constant inside the
                     // status max() (which itself tracks `TextBubble`'s `bubbleInsets.bottom`).
-                    // `hadDraft && !hasDraft` (the finalize pass) doesn't need this because
-                    // `!hasDraft` re-enables the status max(), which supplies the inset for it.
+                    // Once the reveal is complete, `!isRevealIncomplete` re-enables the status
+                    // max(), which supplies the inset instead.
                     boundingSize.height += 6.0
                 }
 
@@ -956,9 +1163,7 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                     } else if let attribute = attribute as? ViewCountMessageAttribute {
                         viewCount = attribute.count
                     } else if let attribute = attribute as? ReplyThreadMessageAttribute, case .peer = item.chatLocation {
-                        if let channel = item.message.peers[item.message.id.peerId] as? TelegramChannel, case .group = channel.info {
-                            dateReplies = Int(attribute.count)
-                        }
+                        dateReplies = chatMessageDateReplyCount(message: item.message, attribute: attribute)
                     } else if let attribute = attribute as? PaidStarsMessageAttribute, item.message.id.peerId.namespace == Namespaces.Peer.CloudChannel {
                         starsCount = attribute.stars.value
                     }
@@ -997,6 +1202,10 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                 } else if case let .messageOptions(_, _, info) = item.associatedData.subject, case let .link(link) = info, link.isCentered {
                     displayStatus = false
                 }
+                if item.bubbleStyle.hidesIncomingStatus {
+                    // Without bubbles the time is in the author header.
+                    displayStatus = false
+                }
                 
                 if displayStatus {
                     let outgoingStatus: ChatMessageDateAndStatusOutgoingType
@@ -1028,7 +1237,8 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
 
                 // "Show more" affordance for partial rich messages: laid out as a bubble-owned text
                 // node below the page content. Shown only when the page is incomplete AND the user
-                // has not expanded it yet (showMoreExpanded == false), the message is not streaming,
+                // has not expanded it yet (showMoreExpanded == false), the message is not streaming
+                // or still being revealed (the link sits below the full text),
                 // it is a Cloud message (requestFullRichText is a no-op otherwise), and we are not in
                 // a preview / messageOptions context. When present, the date trails the link's line
                 // by substituting its frame for the last-text-line frame the status machinery consumes.
@@ -1038,7 +1248,7 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                    resolvedContent?.isTranslating != true,
                    !showMoreExpanded,
                    !attribute.instantPage.isComplete,
-                   !hasDraft,
+                   !isRevealIncomplete,
                    item.message.id.namespace == Namespaces.Message.Cloud,
                    !item.presentationData.isPreview {
                     if let subject = item.associatedData.subject, case .messageOptions = subject {
@@ -1074,6 +1284,12 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                     boundingSize.height = max(boundingSize.height, 1.0 + frame.maxY + 6.0)
                 }
 
+                // Reactions under a trailing audio row take the music message's larger gap (8pt): the
+                // row brings no bottom padding of its own, so the 3pt inset meant to follow a text line
+                // left them ~4pt under the cover.
+                // Not when "Show more" follows the row: the status then trails the link's text line.
+                let reactionsFollowAudioRow = lastTextLineFrame == nil && (pageLayout.map(instantPageV2EndsWithAudioRow) ?? false)
+
                 var statusSuggestedWidthAndContinue: (CGFloat, (CGFloat) -> (CGSize, (ListViewItemUpdateAnimation) -> ChatMessageDateAndStatusNode))?
                 if let statusType = statusType {
                     var isReplyThread = false
@@ -1098,7 +1314,7 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                         dateLayoutInput = .standalone(reactionSettings: item.presentationData.isPreview ? nil : inlineReactionSettings)
                     } else {
                         let trailingWidthToMeasure: CGFloat = lastTextLineFrame.map { $0.maxX - pageLayoutHorizontalInset } ?? 10000.0
-                        dateLayoutInput = .trailingContent(contentWidth: trailingWidthToMeasure, reactionSettings: ChatMessageDateAndStatusNode.TrailingReactionSettings(displayInline: shouldDisplayInlineDateReactions(message: EngineMessage(item.message), isPremium: item.associatedData.isPremium, forceInline: item.associatedData.forceInlineReactions), preferAdditionalInset: false))
+                        dateLayoutInput = .trailingContent(contentWidth: trailingWidthToMeasure, reactionSettings: ChatMessageDateAndStatusNode.TrailingReactionSettings(displayInline: shouldDisplayInlineDateReactions(message: EngineMessage(item.message), isPremium: item.associatedData.isPremium, forceInline: item.associatedData.forceInlineReactions), preferAdditionalInset: reactionsFollowAudioRow))
                     }
 
                     statusSuggestedWidthAndContinue = statusLayout(ChatMessageDateAndStatusNode.Arguments(
@@ -1133,7 +1349,7 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                     ))
                 }
 
-                if let statusSuggestedWidthAndContinue, !hasDraft, mediaStatusFrame == nil {
+                if let statusSuggestedWidthAndContinue, !isRevealIncomplete, mediaStatusFrame == nil {
                     // Mirrors TextBubble: max(contentWidth, statusWidth + sideInsets), where
                     // sideInsets = left + right text inset (= pageHorizontalInset on each side).
                     // Skipped for the overlaid pill — the media already defines the bubble width.
@@ -1150,7 +1366,7 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                     // the suggested width for the standalone image status.
                     let statusContinueWidth: CGFloat = mediaStatusFrame != nil ? (statusSuggestedWidthAndContinue?.0 ?? 0.0) : (boundingWidth - pageHorizontalInset * 2.0)
                     let statusSizeAndApply = statusSuggestedWidthAndContinue?.1(statusContinueWidth)
-                    if let statusSizeAndApply, !hasDraft, mediaStatusFrame == nil {
+                    if let statusSizeAndApply, !isRevealIncomplete, mediaStatusFrame == nil {
                         // Status node anchor Y in the content node's space — mirrors the apply
                         // closure below.
                         let statusAnchorY: CGFloat
@@ -1301,10 +1517,40 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                             self.statusNode?.pressed = nil
                         }
 
+                        // A live draft's code is highlighted in memory (`draftCodeHighlight`): it is not stored, so
+                        // the job below could not keep its answer. A newer draft replaces the job in flight; the
+                        // answer lays the row out again.
+                        let isDraft = item.message.attributes.contains(where: { $0 is TypingDraftMessageAttribute })
+                        let stableId = item.message.stableId
+                        if let draftCodeHighlight = self.draftCodeHighlight, draftCodeHighlight.stableId != stableId {
+                            self.draftCodeHighlight = nil
+                        }
+                        if let draftCodeHighlightState = self.draftCodeHighlightState, draftCodeHighlightState.stableId != stableId {
+                            draftCodeHighlightState.disposable.dispose()
+                            self.draftCodeHighlightState = nil
+                        }
+                        if isDraft, !codeHighlightSpecs.isEmpty {
+                            let draftHighlight = self.draftCodeHighlight?.value
+                            let isAnswered = codeHighlightSpecs.allSatisfy { draftHighlight?.values[$0] != nil }
+                            if !isAnswered, self.draftCodeHighlightState?.specs != codeHighlightSpecs {
+                                let disposable = self.draftCodeHighlightState?.disposable ?? MetaDisposable()
+                                self.draftCodeHighlightState = (stableId, codeHighlightSpecs, disposable)
+                                let specs = codeHighlightSpecs
+                                disposable.set((asyncStanaloneSyntaxHighlight(current: draftHighlight, specs: specs)
+                                |> deliverOnMainQueue).startStrict(next: { [weak self] value in
+                                    guard let self, self.draftCodeHighlightState?.specs == specs, self.item?.message.stableId == stableId else {
+                                        return
+                                    }
+                                    self.draftCodeHighlight = (stableId, value)
+                                    self.requestFullUpdate?(nil)
+                                }))
+                            }
+                        }
+
                         // Kick the highlight job for any spec set we do not already have an answer for.
                         // Persisting mutates the message, which re-lays-out this bubble into a cache hit.
                         // Mirrors ChatMessageTextBubbleContentNode's codeHighlightState loop.
-                        if !codeHighlightSpecs.isEmpty {
+                        if !codeHighlightSpecs.isEmpty, !isDraft {
                             if let current = self.codeHighlightState, current.id == item.message.id, current.specs == codeHighlightSpecs {
                             } else {
                                 if let codeHighlightState = self.codeHighlightState {
@@ -1321,6 +1567,7 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                             codeHighlightState.disposable.dispose()
                         }
 
+                        self.suspiciousSenderPage = suspiciousSenderPage
                         if let pageLayout, let pageWebpage, let resolvedContent {
                             self.currentPageLayout = (
                                 suggestedBoundingWidth,
@@ -1332,9 +1579,20 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                                 (item.attributes.updatingMedia?.richText).map({ ObjectIdentifier($0) }),
                                 resolvedContent.key,
                                 showMoreExpanded,
-                                cachedMessageSyntaxHighlight,
+                                layoutCodeHighlight,
+                                containerStyle,
+                                maxMediaHeight,
                                 pageLayout
                             )
+                            if case .original = resolvedContent.key, !resolvedContent.isTranslated, !resolvedContent.isTranslating, let quotablePage = resolvedContent.quotablePage {
+                                if self.quotablePage !== quotablePage {
+                                    self.quotablePage = quotablePage
+                                    self.quotableNodes = quotablePage.quotableNodes
+                                }
+                            } else {
+                                self.quotablePage = nil
+                                self.quotableNodes = []
+                            }
                             let pageView = self.ensurePageView(
                                 item: item,
                                 webpage: pageWebpage,
@@ -1342,7 +1600,7 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                                 richPageKey: resolvedContent.key,
                                 showMoreExpanded: showMoreExpanded,
                                 structure: pageStructure,
-                                isStreaming: hasDraft || hadDraft,
+                                isStreaming: isRevealing,
                                 animation: animation
                             )
                             if self.checkboxesInteractive(item: item, resolved: resolvedContent) {
@@ -1385,8 +1643,10 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                                 size: pageLayout.contentSize
                             )
                             self.updatePageViewVisibilityRect()
-                            if self.displayContentsUnderSpoilers {
-                                pageView.setDisplayContentsUnderSpoilers(true, atLocation: nil, animated: false)
+                            // MARK: NAGRAM
+                            let spoilersAreVisible = self.displayContentsUnderSpoilers
+                            if pageView.displayContentsUnderSpoilers != spoilersAreVisible {
+                                pageView.setDisplayContentsUnderSpoilers(spoilersAreVisible, atLocation: nil, animated: false)
                             }
                             let showTextAsPlaceholder = item.associatedData.showTextAsPlaceholder
                             var isTranslating = resolvedContent.isTranslating
@@ -1410,8 +1670,30 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                                     self.scrollToAnchor(pendingAnchor)
                                 }
                             }
+                            if let subject = item.associatedData.subject, case let .messageOptions(_, _, info) = subject, case let .reply(replyInfo) = info, self.textSelectionNode == nil {
+                                self.updateIsExtractedToContextPreview(true)
+                                if let initialQuote = replyInfo.quote, initialQuote.messageId == item.message.id, self.quotablePage != nil, let adapter = self.textSelectionAdapter {
+                                    let ranges = adapter.ranges(showing: richReplyQuoteNodeRanges(nodes: self.quotableNodes, quoteText: initialQuote.text, offset: initialQuote.offset))
+                                    // Display order is not document order (a spanned table cell), so the
+                                    // selection spans the outermost ranges rather than the first and last.
+                                    if let lower = ranges.map(\.location).min(), let upper = ranges.map({ $0.location + $0.length }).max() {
+                                        self.beginTextSelection(range: NSRange(location: lower, length: upper - lower), displayMenu: true)
+                                    }
+                                }
+                                if self.textSelectionState == nil {
+                                    self.textSelectionState = Promise(self.selectionState(range: self.textSelectionNode?.getSelection()))
+                                }
+                                if let textSelectionState = self.textSelectionState {
+                                    replyInfo.selectionState.set(textSelectionState.get())
+                                }
+                            }
+                            if let quoteHighlight = self.currentQuoteHighlight {
+                                self.updateQuoteTextHighlightState(text: quoteHighlight.text, offset: quoteHighlight.offset, color: quoteHighlight.color, animated: false)
+                            }
                         } else {
                             self.currentPageLayout = nil
+                            self.quotablePage = nil
+                            self.quotableNodes = []
                             self.updateIsTranslating(false, showTextAsPlaceholder: false)
                             self.pageView?.update(
                                 layout: InstantPageV2Layout(contentSize: .zero, items: [], detailsIndices: []),
@@ -1476,14 +1758,24 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                         // guard requires a cost map), aborting the finalize before it can
                         // clear the mask and restore the status alpha.
                         if let revealCostMap {
+                            // Carried by content to the rebuilt layout, from where the cursor is now (it moved on
+                            // since the layout pass).
+                            if pageLayoutRebuilt, let controller = self.textRevealController, let previousMap = self.currentRevealCostMap, let previousLayout = self.currentRevealLayout, let pageLayout {
+                                controller.rebase(
+                                    revealedCount: instantPageV2RevealedCount(carrying: controller.currentGlyphCount, from: previousMap, layout: previousLayout, to: revealCostMap, layout: pageLayout),
+                                    latestLength: instantPageV2RevealedCount(carrying: controller.latestLength, from: previousMap, layout: previousLayout, to: revealCostMap, layout: pageLayout)
+                                )
+                            }
                             self.currentRevealCostMap = revealCostMap
+                            self.currentRevealLayout = pageLayout
                         } else if self.textRevealController == nil {
                             self.currentRevealCostMap = nil
+                            self.currentRevealLayout = nil
                         }
 
                         // 2. Drive the reveal controller.
-                        let previousAnimateGlyphCount: Int? = (hasDraft || hadDraft) ? (self.textRevealController?.currentGlyphCount ?? 0) : nil
-                        if previousAnimateGlyphCount != nil || self.textRevealController != nil || hasDraft || hadDraft {
+                        let previousAnimateGlyphCount: Int? = (draftIsLive || hadLiveDraft) ? (self.textRevealController?.currentGlyphCount ?? 0) : nil
+                        if previousAnimateGlyphCount != nil || self.textRevealController != nil || draftIsLive || hadLiveDraft {
                             if hasDraft {
                                 self.statusNode?.alpha = 0.0
                             }
@@ -1498,8 +1790,9 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                                                        animated: false)
                             self.lastAppliedRevealedCount = seedCount
                             self.updateTextRevealAnimation(previousGlyphCount: previousAnimateGlyphCount ?? 0,
-                                                           hasDraft: hasDraft,
-                                                           hadDraft: hadDraft)
+                                                           hasDraft: draftIsLive,
+                                                           hadDraft: hadLiveDraft,
+                                                           layoutAwaitedReveal: isRevealIncomplete)
                         }
                     })
                 })
@@ -1507,7 +1800,7 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
         }
     }
     
-    private func updateTextRevealAnimation(previousGlyphCount: Int, hasDraft: Bool, hadDraft: Bool) {
+    private func updateTextRevealAnimation(previousGlyphCount: Int, hasDraft: Bool, hadDraft: Bool, layoutAwaitedReveal: Bool) {
         let toCount = self.currentRevealCostMap?.total ?? 0
         let now = CACurrentMediaTime()
 
@@ -1517,7 +1810,8 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
         }
 
         if self.textRevealController == nil && (hasDraft || hadDraft) {
-            self.textRevealController = TextRevealController(initialRevealedCount: previousGlyphCount, initialLength: toCount, durationMultiplier: 10.0)
+            // The reveal cost is in points of glyph ink width: about 6 per character of body text (spaces have none).
+            self.textRevealController = TextRevealController(initialRevealedCount: previousGlyphCount, initialLength: toCount, unitsPerCharacter: 6.0)
         }
 
         guard let controller = self.textRevealController else { return }
@@ -1539,6 +1833,12 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
             if let item = self.item, let statusNode = self.statusNode,
                !item.message.attributes.contains(where: { $0 is TypingDraftMessageAttribute }) {
                 ContainedViewLayoutTransition.animated(duration: 0.2, curve: .easeInOut).updateAlpha(node: statusNode, alpha: 1.0)
+            }
+            // This pass was laid out while the reveal still ran (the cursor reached the end
+            // between layout and apply), so the bubble has no room for the status or "Show more"
+            // yet. The display-link branch below requests the same update.
+            if layoutAwaitedReveal {
+                self.requestFullUpdate?(ControlledTransition(duration: 0.15, curve: .easeInOut, interactive: false))
             }
             return
         }
@@ -1954,7 +2254,7 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
             } else {
                 self.currentExpandedQuotePaths.insert(path)
             }
-            item.controllerInteraction.requestMessageUpdate(item.message.id, false, nil)
+            self.requestRelayoutKeepingTop(item: item, messageId: item.message.id)
         }))
     }
 
@@ -1985,7 +2285,7 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
         guard !self.displayContentsUnderSpoilers, let pageView = self.pageView else {
             return
         }
-        self.displayContentsUnderSpoilers = true
+        self.manuallyRevealedSpoilers = true // MARK: NAGRAM
         let local = self.view.convert(point, to: pageView)
         pageView.setDisplayContentsUnderSpoilers(true, atLocation: local, animated: true)
     }
@@ -2194,19 +2494,26 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
             self.textSelectionAdapter = nil
             adapter.removeFromSupernode()
         }
+        self.textSelectionState = nil
         guard let textSelectionNode = self.textSelectionNode else {
             return
         }
         self.textSelectionNode = nil
+        let textSelectionKnobSurface = self.textSelectionKnobSurface
+        self.textSelectionKnobSurface = nil
         if animated {
             textSelectionNode.highlightAreaNode.layer.animateAlpha(from: 1.0, to: 0.0, duration: 0.2, removeOnCompletion: false)
             textSelectionNode.layer.animateAlpha(from: 1.0, to: 0.0, duration: 0.2, removeOnCompletion: false, completion: { [weak textSelectionNode] _ in
                 textSelectionNode?.highlightAreaNode.removeFromSupernode()
                 textSelectionNode?.removeFromSupernode()
             })
+            textSelectionKnobSurface?.layer.animateAlpha(from: 1.0, to: 0.0, duration: 0.2, removeOnCompletion: false, completion: { [weak textSelectionKnobSurface] _ in
+                textSelectionKnobSurface?.removeFromSuperview()
+            })
         } else {
             textSelectionNode.highlightAreaNode.removeFromSupernode()
             textSelectionNode.removeFromSupernode()
+            textSelectionKnobSurface?.removeFromSuperview()
         }
     }
 
@@ -2233,26 +2540,9 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
             return
         }
 
-        // pageView sits flush at (0, 0) inside containerNode; the adapter is placed at
-        // containerNode.bounds, so shift each item's page-space origin into
-        // containerNode-local coords for the adapter to operate in.
-        let pageOrigin = pageView.frame.origin
-        let entries = pageView.selectableTextItems()
-            .filter { $0.item.selectable && !$0.item.attributedString.string.isEmpty }
-            .map { entry in
-                InstantPageMultiTextAdapter.Entry(
-                    item: entry.item,
-                    frameOrigin: CGPoint(
-                        x: entry.parentOffset.x + pageOrigin.x,
-                        y: entry.parentOffset.y + pageOrigin.y
-                    )
-                )
-            }
-        guard !entries.isEmpty else {
+        guard let adapter = self.makeTextAdapter(pageView: pageView) else {
             return
         }
-
-        let adapter = InstantPageMultiTextAdapter(entries: entries)
         adapter.frame = self.containerNode.bounds
         self.textSelectionAdapter = adapter
         self.containerNode.addSubnode(adapter)
@@ -2262,6 +2552,8 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
         let selectionColor = incoming ? theme.chat.message.incoming.textSelectionColor : theme.chat.message.outgoing.textSelectionColor
         let knobColor = incoming ? theme.chat.message.incoming.textSelectionKnobColor : theme.chat.message.outgoing.textSelectionKnobColor
 
+        let textSelectionKnobSurface = UIView()
+        textSelectionKnobSurface.isUserInteractionEnabled = false
         let textSelectionNode = TextSelectionNode(
             theme: TextSelectionTheme(selection: selectionColor, knob: knobColor, isDark: theme.overallDarkAppearance),
             strings: messageItem.presentationData.strings,
@@ -2280,6 +2572,7 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
             rootView: { [weak rootNode] in
                 return rootNode?.view
             },
+            externalKnobSurface: textSelectionKnobSurface,
             performAction: { [weak self] text, action in
                 guard let self, let item = self.item else {
                     return
@@ -2297,6 +2590,16 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
                 item.controllerInteraction.performTextSelectionAction(item.message, true, text, nil, action)
             }
         )
+        textSelectionNode.updateRange = { [weak self, weak textSelectionNode] range in
+            guard let self else {
+                return
+            }
+            let state = self.selectionState(range: range)
+            // Text no quote can hold (a document caption, a title block) would otherwise turn Quote
+            // into a plain reply.
+            textSelectionNode?.enableQuote = self.selectionEnablesQuote && state.quote != nil
+            self.textSelectionState?.set(.single(state))
+        }
 
         let enableCopy = (!messageItem.associatedData.isCopyProtectionEnabled && !messageItem.message.isCopyProtected()) || messageItem.message.id.peerId.isVerificationCodes
         textSelectionNode.enableCopy = enableCopy
@@ -2306,7 +2609,28 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
             enableOtherActions = false
         }
 
-        textSelectionNode.enableQuote = false
+        // As in the text bubble. The controller's `.quote` asks this node for the quote
+        // (`currentReplyQuote`): the selection's range is in the adapter's combined text, not the message's.
+        var enableQuote = self.quotablePage != nil
+        if !messageItem.controllerInteraction.canSendMessages() && !enableCopy {
+            enableQuote = false
+        }
+        if messageItem.message.id.peerId.namespace == Namespaces.Peer.SecretChat || messageItem.message.id.peerId.isVerificationCodes {
+            enableQuote = false
+        }
+        if messageItem.message.containsSecretMedia {
+            enableQuote = false
+        }
+        if messageItem.message.id.namespace == Namespaces.Message.EphemeralLocal, ephemeralReplyBotPeerId(messageItem.message, accountPeerId: messageItem.context.account.peerId) == nil {
+            enableQuote = false
+        }
+        if messageItem.associatedData.hostHandlesGestures {
+            // A feed post's card: no chat to quote into, and a part of the text can be shared.
+            enableQuote = false
+            textSelectionNode.enableShareForPartialSelection = true
+        }
+        self.selectionEnablesQuote = enableQuote
+        textSelectionNode.enableQuote = enableQuote
         textSelectionNode.enableTranslate = enableOtherActions
         textSelectionNode.enableShare = enableOtherActions && enableCopy
         textSelectionNode.enableLookup = true
@@ -2317,6 +2641,10 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
         self.containerNode.insertSubnode(textSelectionNode.highlightAreaNode, at: 0)
         self.containerNode.addSubnode(textSelectionNode)
         self.textSelectionNode = textSelectionNode
+        // Above everything in this node, the container included, over the selection node.
+        self.textSelectionKnobSurface = textSelectionKnobSurface
+        self.view.addSubview(textSelectionKnobSurface)
+        textSelectionKnobSurface.frame = self.containerNode.view.convert(textSelectionNode.frame, to: self.view)
     }
 
     override public func transitionNode(messageId: EngineMessage.Id, media: EngineRawMedia, adjustRect: Bool) -> (ASDisplayNode, CGRect, () -> (UIView?, UIView?))? {
@@ -2443,7 +2771,7 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
         // Full page already cached on the attribute — expand immediately, no network, no shimmer.
         if attribute.fullInstantPage != nil {
             self.showMoreExpanded = (messageId, true)
-            item.controllerInteraction.requestMessageUpdate(messageId, false, nil)
+            self.requestRelayoutKeepingTop(item: item, messageId: messageId)
             return
         }
         // Otherwise fetch it; keep the link visible and shimmering until it arrives.
@@ -2462,7 +2790,7 @@ public class ChatMessageRichDataBubbleContentNode: ChatMessageBubbleContentNode 
             }
             self.finishShowMore()
             if let item = self.item, item.message.id == messageId {
-                item.controllerInteraction.requestMessageUpdate(messageId, false, nil)
+                self.requestRelayoutKeepingTop(item: item, messageId: messageId)
             }
         }, completed: { [weak self] in
             self?.finishShowMore()
@@ -2527,5 +2855,181 @@ private func richDataBlockEndsWithVisualMedia(_ block: InstantPageBlock) -> Bool
         return richDataBlockEndsWithVisualMedia(inner)
     default:
         return false
+    }
+}
+
+extension ChatMessageRichDataBubbleContentNode: ChatMessageQuoteSourceContentNode {
+    /// A selection adapter over the page's selectable text, in `containerNode` coordinates: the page
+    /// view sits inside `containerNode`, so each item's page-space origin is shifted by the page
+    /// view's origin. Nil when the page has no selectable text.
+    private func makeTextAdapter(pageView: InstantPageV2View) -> InstantPageMultiTextAdapter? {
+        let pageOrigin = pageView.frame.origin
+        let entries = pageView.selectableTextItems()
+            .filter { $0.item.selectable && !$0.item.attributedString.string.isEmpty }
+            .map { entry in
+                InstantPageMultiTextAdapter.Entry(
+                    item: entry.item,
+                    frameOrigin: CGPoint(
+                        x: entry.parentOffset.x + pageOrigin.x,
+                        y: entry.parentOffset.y + pageOrigin.y
+                    )
+                )
+            }
+        guard !entries.isEmpty else {
+            return nil
+        }
+        return InstantPageMultiTextAdapter(entries: entries)
+    }
+
+    private func selectionQuote(range: NSRange?, maxLength: Int) -> EngineMessageReplyQuote? {
+        guard self.quotablePage != nil, let range, range.length > 0, let adapter = self.textSelectionAdapter else {
+            return nil
+        }
+        let nodes = self.quotableNodes
+        guard let boundaries = richQuoteSelectionBoundaries(nodes: nodes, runs: adapter.richQuoteRuns(for: range)) else {
+            return nil
+        }
+        return makeRichReplyQuote(nodes: nodes, start: boundaries.start, end: boundaries.end, maxLength: maxLength)
+    }
+
+    private func selectionState(range: NSRange?) -> ChatControllerSubject.MessageOptionsInfo.SelectionState {
+        var quote: ChatControllerSubject.MessageOptionsInfo.Quote?
+        if let item = self.item, let replyQuote = self.selectionQuote(range: range, maxLength: quoteMaxLength(appConfig: item.context.currentAppConfiguration.with({ $0 }))) {
+            quote = ChatControllerSubject.MessageOptionsInfo.Quote(messageId: item.message.id, text: replyQuote.text, offset: replyQuote.offset)
+        }
+        return ChatControllerSubject.MessageOptionsInfo.SelectionState(canQuote: true, quote: quote)
+    }
+
+    public var hasTextSelection: Bool {
+        return (self.textSelectionNode?.getSelection()?.length ?? 0) > 0
+    }
+
+    public func currentReplyQuote(maxLength: Int) -> EngineMessageReplyQuote? {
+        return self.selectionQuote(range: self.textSelectionNode?.getSelection(), maxLength: maxLength)
+    }
+
+    public func beginTextSelection(range: NSRange?, displayMenu: Bool) {
+        guard let textSelectionNode = self.textSelectionNode, let text = self.textSelectionAdapter?.currentText else {
+            return
+        }
+        textSelectionNode.setSelection(range: range ?? NSRange(location: 0, length: text.length), displayMenu: displayMenu)
+    }
+
+    public func cancelTextSelection() {
+        self.textSelectionNode?.cancelSelection()
+    }
+
+    /// The rects (in `containerNode` coordinates) of the text a rich quote shows: its flat text is
+    /// located among the page's quotable nodes, then mapped to display ranges through the stamps.
+    private func quoteRects(text: String?, offset: Int?) -> [CGRect] {
+        guard let text, !text.isEmpty, self.quotablePage != nil, let pageView = self.pageView else {
+            return []
+        }
+        guard let adapter = self.textSelectionAdapter ?? self.makeTextAdapter(pageView: pageView) else {
+            return []
+        }
+        var rects: [CGRect] = []
+        for range in adapter.ranges(showing: richReplyQuoteNodeRanges(nodes: self.quotableNodes, quoteText: text, offset: offset)) {
+            if let result = adapter.textRangeRects(in: range) {
+                rects.append(contentsOf: result.rects)
+            }
+        }
+        return rects
+    }
+
+    public func getQuoteRect(quote: String, offset: Int?) -> CGRect? {
+        let rects = self.quoteRects(text: quote, offset: offset)
+        guard var rect = rects.first else {
+            return nil
+        }
+        for other in rects.dropFirst() {
+            rect = rect.union(other)
+        }
+        return self.containerNode.view.convert(rect, to: self.view)
+    }
+
+    public func updateQuoteTextHighlightState(text: String?, offset: Int?, color: UIColor, animated: Bool) {
+        if let text, !text.isEmpty {
+            self.currentQuoteHighlight = (text, offset, color)
+        } else {
+            self.currentQuoteHighlight = nil
+        }
+        let rects = self.quoteRects(text: text, offset: offset)
+        if rects.isEmpty, let text, !text.isEmpty {
+            self.expandShowMoreIfQuoteIsHidden(text: text, offset: offset)
+        }
+        if !rects.isEmpty {
+            let highlightingNode: LinkHighlightingNode
+            if let current = self.quoteHighlightingNode {
+                highlightingNode = current
+            } else {
+                highlightingNode = LinkHighlightingNode(color: color)
+                highlightingNode.useModernPathCalculation = true
+                self.quoteHighlightingNode = highlightingNode
+                self.containerNode.insertSubnode(highlightingNode, at: 0)
+            }
+            highlightingNode.frame = self.containerNode.bounds
+            highlightingNode.updateRects(rects)
+        } else if let quoteHighlightingNode = self.quoteHighlightingNode {
+            self.quoteHighlightingNode = nil
+            if animated {
+                quoteHighlightingNode.layer.animateAlpha(from: 1.0, to: 0.0, duration: 0.2, removeOnCompletion: false, completion: { [weak quoteHighlightingNode] _ in
+                    quoteHighlightingNode?.removeFromSupernode()
+                })
+            } else {
+                quoteHighlightingNode.removeFromSupernode()
+            }
+        }
+    }
+
+    /// A long message shows a partial page until Show more, and a quote may lie in the part not shown.
+    /// Expands to the full page when it holds the quote (or has not been fetched yet, so it might);
+    /// the highlight is re-applied after that layout.
+    private func expandShowMoreIfQuoteIsHidden(text: String, offset: Int?) {
+        guard let item = self.item, let attribute = item.message.richText, !attribute.instantPage.isComplete, let page = self.quotablePage, page === attribute.instantPage else {
+            return
+        }
+        if let fullPage = attribute.fullInstantPage, richReplyQuoteNodeRanges(nodes: fullPage.quotableNodes, quoteText: text, offset: offset).isEmpty {
+            return
+        }
+        // Not from inside a layout pass: the expansion asks for a message update.
+        Queue.mainQueue().justDispatch { [weak self] in
+            self?.activateShowMore()
+        }
+    }
+
+    /// Morphs the bubble-wide highlight into the quote's own rects, as the text bubble does.
+    public func animateQuoteTextHighlightIn(sourceFrame: CGRect, transition: ContainedViewLayoutTransition) -> CGRect? {
+        guard let quoteHighlightingNode = self.quoteHighlightingNode else {
+            return nil
+        }
+        var currentRect = CGRect()
+        for rect in quoteHighlightingNode.rects {
+            if currentRect.isEmpty {
+                currentRect = rect
+            } else {
+                currentRect = currentRect.union(rect)
+            }
+        }
+        if currentRect.isEmpty {
+            return nil
+        }
+        currentRect = currentRect.insetBy(dx: -quoteHighlightingNode.inset, dy: -quoteHighlightingNode.inset)
+        let innerRect = currentRect.offsetBy(dx: quoteHighlightingNode.frame.minX, dy: quoteHighlightingNode.frame.minY)
+
+        quoteHighlightingNode.layer.animateAlpha(from: 0.0, to: 1.0, duration: 0.1, delay: 0.04)
+
+        let fromScale = CGPoint(x: sourceFrame.width / innerRect.width, y: sourceFrame.height / innerRect.height)
+        var fromTransform = CATransform3DIdentity
+        let fromOffset = CGPoint(x: sourceFrame.midX - innerRect.midX, y: sourceFrame.midY - innerRect.midY)
+        fromTransform = CATransform3DTranslate(fromTransform, fromOffset.x, fromOffset.y, 0.0)
+        fromTransform = CATransform3DTranslate(fromTransform, -quoteHighlightingNode.bounds.width * 0.5 + currentRect.midX, -quoteHighlightingNode.bounds.height * 0.5 + currentRect.midY, 0.0)
+        fromTransform = CATransform3DScale(fromTransform, fromScale.x, fromScale.y, 1.0)
+        fromTransform = CATransform3DTranslate(fromTransform, quoteHighlightingNode.bounds.width * 0.5 - currentRect.midX, quoteHighlightingNode.bounds.height * 0.5 - currentRect.midY, 0.0)
+
+        quoteHighlightingNode.transform = fromTransform
+        transition.updateTransform(node: quoteHighlightingNode, transform: CGAffineTransformIdentity)
+
+        return currentRect.offsetBy(dx: quoteHighlightingNode.frame.minX, dy: quoteHighlightingNode.frame.minY)
     }
 }

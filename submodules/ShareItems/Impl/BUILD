@@ -19,6 +19,8 @@ objc_library(
         "//submodules/MtProtoKit:MtProtoKit",
         "//submodules/PhoneNumberFormat:PhoneNumberFormat",
         "//submodules/MimeTypes:MimeTypes",
+        "//submodules/LegacyComponents:LegacyComponents",
+        "//submodules/MozjpegBinding:MozjpegBinding",
     ],
     sdk_frameworks = [
         "Foundation",
