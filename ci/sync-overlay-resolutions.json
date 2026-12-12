@@ -818,5 +818,19 @@
         "replacement": "        \"//Nagram/MessageHistory\",  # MARK: NEXTGRAM — MessageAttribute storage below TelegramCore.\n"
       }
     ]
+  },
+  "Nagram/SettingsUI/BUILD": {
+    "inputs": [
+      "024ee55d1c019041ec4fbb4cb9db25f47ab7a3f1d83f4ab87aeda0ad3795f327",
+      "913b763153be39bb36fc2d4525f27bd45e87f0d58dbe544db41a7526abcd42e0",
+      "1ec42a7c2ae45f7e787344bddc8837b0d9fda776cebf0f3b8bcf7f836ff1d1d2"
+    ],
+    "edits": [
+      {
+        "startLine": 29,
+        "endLine": 28,
+        "replacement": "        \"//Nagram/MessageHistory:NagramMessageHistory\",  # MARK: NEXTGRAM\n"
+      }
+    ]
   }
 }

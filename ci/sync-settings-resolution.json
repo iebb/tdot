@@ -7,8 +7,8 @@
   "edits": [
     {
       "startLine": 10,
-      "endLine": 9,
-      "replacement": "import NagramSensitiveMedia\nimport NagramSettingsSignal\n"
+      "endLine": 13,
+      "replacement": "import NagramSensitiveMedia\nimport NagramSettingsSignal\nimport NagramStrings\nimport PresentationDataUtils\nimport SwiftSignalKit\n"
     },
     {
       "startLine": 71,
