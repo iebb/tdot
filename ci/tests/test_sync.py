@@ -224,6 +224,20 @@ searchKey = "ChatListCompact"'''
             with self.assertRaisesRegex(RuntimeError, "Unresolved merge markers"):
                 self.plan({}, {}, {path: upstream})
 
+    def test_split_removes_legacy_source_only_with_all_reviewed_replacements(self):
+        old, first, second = "Nagram/Old.swift", "Nagram/A.swift", "Nagram/B.swift"
+        def digest(data):
+            return hashlib.sha256(data).hexdigest()
+        resolution = {"inputs": [digest(b"base"), digest(b"local"), None],
+                      "movedTo": {first: digest(b"a"), second: digest(b"b")}}
+        with patch.object(sync, "overlay_resolutions", return_value={old: resolution}):
+            self.assertIsNone(sync.merge(old, b"base", b"local", None, None))
+            self.assertEqual(sync.merge(old, b"base", b"user", None, None), b"user")
+            sync.validate_changes({old: None, first: b"a", second: b"b"})
+            for changed in ({}, {second: b"other"}, {second: None}):
+                with self.assertRaisesRegex(RuntimeError, "overlay replacement"):
+                    sync.validate_changes({old: None, first: b"a", **changed})
+
     def test_invalid_bazel_quotes_are_rejected_before_signing(self):
         sync.validate_changes({"Telegram/BUILD": b'resources = [":WidgetRuntimeExtension_ExtensionPoint"]'})
         with self.assertRaisesRegex(RuntimeError, "Invalid Telegram/BUILD syntax"):

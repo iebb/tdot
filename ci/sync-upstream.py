@@ -441,10 +441,13 @@ def merge(path, base, ours, theirs, reviewer):
     # Replay only the reviewed three-way inputs. This also covers new upstream
     # executors that now send receipts previously handled by patched files.
     resolution = overlay_resolutions().get(path)
-    if resolution and theirs is not None:
+    if resolution:
         inputs = [hashlib.sha256(data).hexdigest() if data is not None else None
                   for data in (base, ours, theirs)]
         if inputs == resolution["inputs"]:
+            if theirs is None and resolution.get("movedTo"):
+                # validate_changes verifies every replacement before removal.
+                return None
             resolved = numbered_edits(theirs.decode(), resolution["edits"]).encode()
             scan(resolved)
             return resolved
@@ -601,6 +604,10 @@ def validate_changes(changes, modes=None, renames=None):
     for path, value in changes.items():
         if path not in GENERATED and not allowed(path):
             raise RuntimeError("Sync attempted to modify a protected path")
+        if value is None:
+            for target, digest in overlay_resolutions().get(path, {}).get("movedTo", {}).items():
+                if not changes.get(target) or hashlib.sha256(changes[target]).hexdigest() != digest:
+                    raise RuntimeError(f"Missing or changed overlay replacement for {path}: {target}")
         if value is not None:
             total += len(value)
             scan(value)

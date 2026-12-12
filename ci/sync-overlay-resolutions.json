@@ -355,7 +355,7 @@
       {
         "startLine": 226,
         "endLine": 225,
-        "replacement": "    // MARK: NEXTGRAM — Resolve a local mention action without disclosing viewing.\n    if NagramSettings.shared.suppressReadReceipts {\n        return postbox.transaction { transaction -> Void in\n            transaction.setPendingMessageAction(type: .consumeUnseenPersonalMessage, id: id, action: nil)\n            transaction.updateMessage(id, update: { message in\n                var tags = message.tags\n                tags.remove(.unseenPersonalMessage)\n                let attributes: [MessageAttribute] = message.attributes.map { attribute in\n                    if attribute is ConsumablePersonalMentionMessageAttribute {\n                        return ConsumablePersonalMentionMessageAttribute(consumed: true, pending: false)\n                    }\n                    return attribute\n                }\n                return .update(StoreMessage(id: message.id, customStableId: nil, globallyUniqueId: message.globallyUniqueId, groupingKey: message.groupingKey, threadId: message.threadId, timestamp: message.timestamp, flags: StoreMessageFlags(message.flags), tags: tags, globalTags: message.globalTags, localTags: message.localTags, forwardInfo: message.forwardInfo.flatMap(StoreMessageForwardInfo.init), authorId: message.author?.id, text: message.text, attributes: attributes, media: message.media))\n            })\n        }\n    }\n\n"
+        "replacement": "    // MARK: NEXTGRAM — Resolve a local mention action without disclosing viewing.\n    if NagramSettings.shared.suppressReadReceipts {\n        return postbox.transaction { transaction -> Void in\n            transaction.setPendingMessageAction(type: .consumeUnseenPersonalMessage, id: id, action: nil)\n            transaction.updateMessage(id, update: { message in\n                let attributes: [MessageAttribute] = message.attributes.map { attribute in\n                    if attribute is ConsumablePersonalMentionMessageAttribute {\n                        return ConsumablePersonalMentionMessageAttribute(consumed: true, pending: false)\n                    }\n                    return attribute\n                }\n                return .update(StoreMessage(id: message.id, customStableId: nil, globallyUniqueId: message.globallyUniqueId, groupingKey: message.groupingKey, threadId: message.threadId, timestamp: message.timestamp, flags: StoreMessageFlags(message.flags), tags: message.tags, globalTags: message.globalTags, localTags: message.localTags, forwardInfo: message.forwardInfo.flatMap(StoreMessageForwardInfo.init), authorId: message.author?.id, text: message.text, attributes: attributes, media: message.media))\n            })\n        }\n    }\n\n"
       },
       {
         "startLine": 295,
@@ -830,6 +830,134 @@
         "startLine": 29,
         "endLine": 28,
         "replacement": "        \"//Nagram/MessageHistory:NagramMessageHistory\",  # MARK: NEXTGRAM\n"
+      }
+    ]
+  },
+  "submodules/TelegramCore/Sources/State/Sync/StateReplay+Messages.swift": {
+    "inputs": [
+      null,
+      null,
+      "080eb8349b32fa12adaf7059ccff4928b821a9598cef1917bdde48b9b5291c31"
+    ],
+    "edits": [
+      {
+        "startLine": 7,
+        "endLine": 6,
+        "replacement": "import NagramMessageHistory // MARK: NEXTGRAM\nimport NagramSettings // MARK: NEXTGRAM\n\n// MARK: NEXTGRAM — Remote message preservation helpers.\nprivate func nagramMessageWasSentByBot(_ message: Message, transaction: Transaction) -> Bool {\n    if let peer = transaction.getPeer(message.id.peerId) as? TelegramUser, peer.botInfo != nil {\n        return true\n    }\n    if let author = message.author as? TelegramUser, author.botInfo != nil {\n        return true\n    }\n    return false\n}\n\nprivate func nagramAntiRecallEntity(_ peer: Peer) -> NagramAntiRecallEntity? {\n    if let user = peer as? TelegramUser {\n        var usernames = user.usernames.map(\\.username)\n        if let username = user.username, !username.isEmpty {\n            usernames.append(username)\n        }\n        return NagramAntiRecallEntity(id: user.id.id._internalGetInt64Value(), usernames: usernames, kind: user.botInfo == nil ? .user : .bot)\n    } else if let group = peer as? TelegramGroup {\n        return NagramAntiRecallEntity(id: group.id.id._internalGetInt64Value(), usernames: [], kind: .group)\n    } else if let channel = peer as? TelegramChannel {\n        var usernames = channel.usernames.map(\\.username)\n        if let username = channel.username, !username.isEmpty {\n            usernames.append(username)\n        }\n        let kind: NagramAntiRecallEntityKind\n        switch channel.info {\n        case .group:\n            kind = .group\n        case .broadcast:\n            kind = .channel\n        }\n        return NagramAntiRecallEntity(id: channel.id.id._internalGetInt64Value(), usernames: usernames, kind: kind)\n    }\n    return nil\n}\n\nprivate func nagramShouldPreserveDeletedMessage(_ message: Message, transaction: Transaction) -> (preserve: Bool, preservedBotMessage: Bool) {\n    let settings = NagramSettings.shared\n    var entities: [NagramAntiRecallEntity] = []\n    if let peer = transaction.getPeer(message.id.peerId), let entity = nagramAntiRecallEntity(peer) {\n        entities.append(entity)\n    }\n    if let author = message.author, author.id != message.id.peerId, let entity = nagramAntiRecallEntity(author) {\n        entities.append(entity)\n    }\n    guard settings.antiRecallFilters.shouldPreserve(entities: entities, text: message.text) else {\n        return (false, false)\n    }\n    let preserveBotMessage = settings.preserveBotMessages && nagramMessageWasSentByBot(message, transaction: transaction)\n    // MARK: NEXTGRAM\n    return (settings.antiRecallEnabled || preserveBotMessage || nagramShouldKeepLocalChatHistory(transaction: transaction, peerId: message.id.peerId), preserveBotMessage)\n}\n\nprivate func nagramMarkMessageAsDeleted(_ message: Message, transaction: Transaction, preservedBotMessage: Bool) {\n    transaction.updateMessage(message.id, update: { currentMessage in\n        if currentMessage.attributes.contains(where: { $0 is NagramDeletedMessageAttribute }) {\n            return .skip\n        }\n        var attributes = currentMessage.attributes\n        attributes.append(NagramDeletedMessageAttribute(\n            timestamp: Int32(clamping: Int64(Date().timeIntervalSince1970)),\n            preservedBotMessage: preservedBotMessage\n        ))\n        return .update(StoreMessage(\n            id: currentMessage.id,\n            customStableId: nil,\n            globallyUniqueId: currentMessage.globallyUniqueId,\n            groupingKey: currentMessage.groupingKey,\n            threadId: currentMessage.threadId,\n            timestamp: currentMessage.timestamp,\n            flags: StoreMessageFlags(currentMessage.flags),\n            tags: currentMessage.tags,\n            globalTags: currentMessage.globalTags,\n            localTags: currentMessage.localTags,\n            forwardInfo: currentMessage.forwardInfo.flatMap(StoreMessageForwardInfo.init),\n            authorId: currentMessage.author?.id,\n            text: currentMessage.text,\n            attributes: attributes,\n            media: currentMessage.media\n        ))\n    })\n}\n"
+      },
+      {
+        "startLine": 329,
+        "endLine": 329,
+        "replacement": "        // MARK: NEXTGRAM — Resolve global IDs before removing any stored content.\n        let storedIds = transaction.messageIdsForGlobalIds(ids)\n        let attributed = storedIds.count\n        let retained = Set(storedIds.filter { self.retainRemoteDeletion($0) }.map { $0.id })\n        let deleted = ids.filter { !retained.contains($0) }\n"
+      },
+      {
+        "startLine": 331,
+        "endLine": 331,
+        "replacement": "        transaction.deleteMessagesWithGlobalIds(deleted, forEachMedia: { media in\n"
+      },
+      {
+        "startLine": 337,
+        "endLine": 337,
+        "replacement": "        deletedMessageIds.append(contentsOf: deleted.map { .global($0) })\n"
+      },
+      {
+        "startLine": 343,
+        "endLine": 342,
+        "replacement": "    // MARK: NEXTGRAM — Preserve the message locally before Postbox removes its media.\n    private func retainRemoteDeletion(_ id: MessageId) -> Bool {\n        guard let message = transaction.getMessage(id) else {\n            return false\n        }\n        let preservation = nagramShouldPreserveDeletedMessage(message, transaction: transaction)\n        if preservation.preserve {\n            nagramMarkMessageAsDeleted(message, transaction: transaction, preservedBotMessage: preservation.preservedBotMessage)\n        }\n        return preservation.preserve\n    }\n\n"
+      },
+      {
+        "startLine": 344,
+        "endLine": 343,
+        "replacement": "        // MARK: NEXTGRAM\n        let ids = ids.filter { !self.retainRemoteDeletion($0) }\n"
+      },
+      {
+        "startLine": 351,
+        "endLine": 350,
+        "replacement": "        // MARK: NEXTGRAM — Apply the same preservation rules to a remote history clear.\n        if NagramSettings.shared.antiRecallEnabled || NagramSettings.shared.preserveBotMessages || nagramShouldKeepLocalChatHistory(transaction: transaction, peerId: id.peerId) {\n            var candidates: [MessageId] = []\n            transaction.withAllMessages(peerId: id.peerId, namespace: id.namespace, { message in\n                if message.id.id <= id.id {\n                    candidates.append(message.id)\n                }\n                return true\n            })\n            let deleted = candidates.filter { !self.retainRemoteDeletion($0) }\n            if deleted.count < candidates.count {\n                if !deleted.isEmpty {\n                    _internal_deleteMessages(transaction: transaction, mediaBox: mediaBox, ids: deleted, manualAddMessageThreadStatsDifference: { messageId, add, remove in\n                        self.addMessageThreadStatsDifference(threadKey: messageId, remove: remove, addedMessagePeer: nil, addedMessageId: nil, isOutgoing: false)\n                    })\n                }\n                return\n            }\n        }\n"
+      }
+    ]
+  },
+  "submodules/TelegramCore/Sources/State/ServerMessageMerge.swift": {
+    "inputs": [
+      null,
+      null,
+      "6462cf320a02614cc0d8bb6ccfa453418d8ffc71d4c99f0bcf96117dfa622a01"
+    ],
+    "edits": [
+      {
+        "startLine": 2,
+        "endLine": 1,
+        "replacement": "import NagramMessageHistory // MARK: NEXTGRAM\nimport NagramSettings // MARK: NEXTGRAM\n"
+      },
+      {
+        "startLine": 44,
+        "endLine": 43,
+        "replacement": "    // MARK: NEXTGRAM — Carry local history across API edits and append the replaced text when enabled.\n    if let retainedDeletion = previousMessage.attributes.first(where: { $0 is NagramDeletedMessageAttribute }) as? NagramDeletedMessageAttribute {\n        updatedAttributes.removeAll(where: { $0 is NagramDeletedMessageAttribute })\n        updatedAttributes.append(retainedDeletion)\n    }\n    let existingHistory = previousMessage.attributes.first(where: { $0 is NagramMessageHistoryAttribute }) as? NagramMessageHistoryAttribute\n    updatedAttributes.removeAll(where: { $0 is NagramMessageHistoryAttribute })\n    if NagramSettings.shared.saveMessageEditHistory && previousMessage.text != message.text {\n        let editTimestamp = (message.attributes.first(where: { $0 is EditedMessageAttribute }) as? EditedMessageAttribute)?.date\n            ?? Int32(clamping: Int64(Date().timeIntervalSince1970))\n        updatedAttributes.append(NagramMessageHistoryAttribute(\n            appending: NagramMessageEditVersion(text: previousMessage.text, timestamp: editTimestamp),\n            to: existingHistory\n        ))\n    } else if let existingHistory {\n        updatedAttributes.append(existingHistory)\n    }\n\n\n"
+      }
+    ]
+  },
+  "submodules/TelegramCore/Sources/State/AccountStateManagementUtils.swift": {
+    "inputs": [
+      "9c419d69fe37015701d40bdffd81558659737e34afe745ff1538489cd943dad2",
+      "464e4687998f9aa914349ba2166c81f0cbca69a7a88936d75f0280af416ee52a",
+      null
+    ],
+    "movedTo": {
+      "submodules/TelegramCore/Sources/State/Sync/StateReplay+Messages.swift": "5599f49710f6e9d273086a1d94671adb740d3b2dc180d7aa54eda9a4d6a8ab72",
+      "submodules/TelegramCore/Sources/State/ServerMessageMerge.swift": "20c57f248b23e06ddb7dd155f8aff174fe89b90a1bc899f2ada4ca804fabef0c"
+    }
+  },
+  "submodules/TelegramCore/Sources/TelegramEngine/Messages/MarkMessageContentAsConsumedInteractively.swift": {
+    "inputs": [
+      "7edb96f0b47f52615843cd46381b55799025d76faa946d1bebfa93f32f4482c3",
+      "a0651e955ad8de6ed0e868f260ccdb38e2aa3ca838c001fb7b4e5546ea77b4cb",
+      "9c065a6016f8517f64b6eadadb81e92394b25a2a98c5ab8ff5d914621e1312e4"
+    ],
+    "edits": [
+      {
+        "startLine": 2,
+        "endLine": 1,
+        "replacement": "import NagramSettings // MARK: NEXTGRAM\n"
+      },
+      {
+        "startLine": 18,
+        "endLine": 18,
+        "replacement": "                        if message.id.peerId.namespace == Namespaces.Peer.SecretChat && !NagramSettings.shared.suppressReadReceipts { // MARK: NEXTGRAM\n"
+      },
+      {
+        "startLine": 40,
+        "endLine": 40,
+        "replacement": "                        } else if !NagramSettings.shared.suppressReadReceipts { // MARK: NEXTGRAM\n"
+      },
+      {
+        "startLine": 45,
+        "endLine": 46,
+        "replacement": "                    // MARK: NEXTGRAM — Local mention state is independent of its read receipt.\n                    if NagramSettings.shared.suppressReadReceipts {\n                        updatedAttributes[i] = ConsumablePersonalMentionMessageAttribute(consumed: true, pending: false)\n                        updateMessage = true\n                    } else {\n                        transaction.setPendingMessageAction(type: .consumeUnseenPersonalMessage, id: messageId, action: ConsumePersonalMessageAction())\n                        updatedAttributes[i] = ConsumablePersonalMentionMessageAttribute(consumed: attribute.consumed, pending: true)\n                    }\n"
+      },
+      {
+        "startLine": 58,
+        "endLine": 58,
+        "replacement": "                        if messageId.peerId.namespace == Namespaces.Peer.SecretChat && !NagramSettings.shared.suppressReadReceipts { // MARK: NEXTGRAM\n"
+      },
+      {
+        "startLine": 86,
+        "endLine": 86,
+        "replacement": "                        if messageId.peerId.namespace == Namespaces.Peer.SecretChat && !NagramSettings.shared.suppressReadReceipts { // MARK: NEXTGRAM\n"
+      },
+      {
+        "startLine": 138,
+        "endLine": 138,
+        "replacement": "                        if !NagramSettings.shared.suppressReadReceipts { // MARK: NEXTGRAM\n                            transaction.setPendingMessageAction(type: .readReactionOrPollVote, id: messageId, action: ReadReactionAction())\n                        }\n"
+      },
+      {
+        "startLine": 149,
+        "endLine": 149,
+        "replacement": "                        if !NagramSettings.shared.suppressReadReceipts { // MARK: NEXTGRAM\n                            transaction.setPendingMessageAction(type: .readReactionOrPollVote, id: messageId, action: ReadReactionAction())\n                        }\n"
+      },
+      {
+        "startLine": 271,
+        "endLine": 270,
+        "replacement": "\n// MARK: NEXTGRAM — Use the normal expiry pipeline, and never expire ordinary media.\nfunc _internal_expireMessageMediaLocally(postbox: Postbox, network: Network, messageId: MessageId) -> Signal<Void, NoError> {\n    return postbox.transaction { transaction -> Void in\n        guard let message = transaction.getMessage(messageId),\n              message.autoclearAttribute != nil || message.autoremoveAttribute != nil,\n              message.media.contains(where: { media in\n                  media is TelegramMediaImage || (media as? TelegramMediaFile)?.isVideo == true\n              }) else {\n            return\n        }\n        let timestamp = Int32(clamping: Int64(Date().timeIntervalSince1970 + network.globalTimeDifference)) - 1\n        transaction.updateMessage(messageId, update: { currentMessage in\n            let attributes: [MessageAttribute] = currentMessage.attributes.map { attribute in\n                if attribute is AutoclearTimeoutMessageAttribute {\n                    return AutoclearTimeoutMessageAttribute(timeout: 1, countdownBeginTime: timestamp)\n                } else if attribute is AutoremoveTimeoutMessageAttribute {\n                    return AutoremoveTimeoutMessageAttribute(timeout: 1, countdownBeginTime: timestamp)\n                }\n                return attribute\n            }\n            return .update(StoreMessage(id: currentMessage.id, customStableId: nil, globallyUniqueId: currentMessage.globallyUniqueId, groupingKey: currentMessage.groupingKey, threadId: currentMessage.threadId, timestamp: currentMessage.timestamp, flags: StoreMessageFlags(currentMessage.flags), tags: currentMessage.tags, globalTags: currentMessage.globalTags, localTags: currentMessage.localTags, forwardInfo: currentMessage.forwardInfo.flatMap(StoreMessageForwardInfo.init), authorId: currentMessage.author?.id, text: currentMessage.text, attributes: attributes, media: currentMessage.media))\n        })\n    }\n}\n"
       }
     ]
   }
