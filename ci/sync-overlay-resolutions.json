@@ -804,5 +804,19 @@
         "replacement": "        // MARK: NEXTGRAM — Settle pushes locally, including retries. Keep validation active.\n        if case .push = request, NagramSettings.shared.suppressReadReceipts {\n            signal = .single(.pushed(content: SyncCoreReadStateAnswerBox(.nothing)))\n        } else if let threadId = slot.threadId {\n"
       }
     ]
+  },
+  "submodules/Postbox/BUILD": {
+    "inputs": [
+      "dd252bd7230c43289a1da8afb26b1e0435819a356074a92c3f6c633b6dc6e1d9",
+      "dd252bd7230c43289a1da8afb26b1e0435819a356074a92c3f6c633b6dc6e1d9",
+      "ae8bc3f2ededf78d292037f65ec70108947353390c0590994ab58963efae9aa3"
+    ],
+    "edits": [
+      {
+        "startLine": 10,
+        "endLine": 9,
+        "replacement": "        \"//Nagram/MessageHistory\",  # MARK: NEXTGRAM — MessageAttribute storage below TelegramCore.\n"
+      }
+    ]
   }
 }
