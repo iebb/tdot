@@ -1,6 +1,6 @@
 # Nagram upstream and the t. overlay
 
-The canonical app base is [NextAlone/Nagram-iOS](https://github.com/NextAlone/Nagram-iOS), currently `70de8619f463493ff298e407ad48297220b1452a`. `versions.json` records the revision. The initial imported snapshot was `db0722d6`.
+The canonical app base is [NextAlone/Nagram-iOS](https://github.com/NextAlone/Nagram-iOS), currently `cd69660e2fa3ca7671d599b65eaf32e4f7662cd0`. `versions.json` records the revision. The initial imported snapshot was `db0722d6`.
 
 t. keeps its independent branding, private API and signing configuration, App Store metadata, CI, and these Ayu features on top:
 

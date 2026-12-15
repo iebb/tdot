@@ -5,5 +5,5 @@
     "bazel": "9.2.0:dd466352a3e4d3581b8898740ee1ff208866ccbe25f8d367c5dcb950219587e6",
     "macos": "27",
     "tdot_revision": 7,
-    "nagram_revision": "70de8619f463493ff298e407ad48297220b1452a"
+    "nagram_revision": "cd69660e2fa3ca7671d599b65eaf32e4f7662cd0"
 }
