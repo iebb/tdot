@@ -270,6 +270,10 @@ private func nagramRowDeepLinkAliases(titleKey: String) -> [String] {
         return ["HidePhone", "hidePhoneInSettings"]
     case "Nagram.ConfirmCalls":
         return ["AskBeforeCalling", "ConfirmCalls"]
+    case "Nagram.HideChannelStarsReaction":
+        return ["HideChannelStarsReaction", "HideStarsReaction", "StarsReaction", "ChannelStars"]
+    case "Nagram.ConfirmStarsReaction":
+        return ["ConfirmStarsReaction", "AskBeforeStarsReaction", "StarsReaction"]
     case "Nagram.ConfirmUnpin":
         return ["ConfirmUnpin", "AskBeforeUnpin", "UnpinConfirmation"]
     case "Nagram.DisableFiltering":
@@ -475,6 +479,7 @@ private func nagramSensitiveMediaFooterKey() -> String {
 }
 
 private func nagramGroups(
+    isPremium: @escaping () -> Bool = { true },
     hideCalls: @escaping () -> Bool,
     setHideCalls: @escaping (Bool) -> Void,
     sensitiveContentConfiguration: @escaping () -> ContentSettingsConfiguration?,
@@ -594,6 +599,8 @@ private func nagramGroups(
             // MARK: NEXTGRAM — Keep these Nagram controls in the native category.
             .toggle(titleKey: "Nagram.ShowChannelForwardCount", get: { NagramSettings.shared.showChannelForwardCount }, set: { NagramSettings.shared.showChannelForwardCount = $0 }),
             .toggle(titleKey: "Nagram.HideChannelForwardButton", get: { NagramSettings.shared.wideChannelPosts }, set: { NagramSettings.shared.wideChannelPosts = $0 }),
+            // MARK: NEXTGRAM — Keep Nagram’s Premium check in the Messages category.
+            .toggleWithEnabled(titleKey: "Nagram.HideChannelStarsReaction", get: { isPremium() && NagramSettings.shared.hideChannelStarsReaction }, set: { if isPremium() { NagramSettings.shared.hideChannelStarsReaction = $0 } }, enabled: isPremium, enableInteractiveChanges: true),
         ]),
         NagramGroup(tab: .chat, headerKey: "Nagram.Section.Translation", footerKey: "Nagram.Section.Translation.Footer", rows: [
             // MARK: NEXTGRAM — Keep these Nagram controls in the native category.
@@ -629,6 +636,8 @@ private func nagramGroups(
             .toggle(titleKey: "Nagram.MemberAdminActionsOnMemberList", get: { NagramSettings.shared.memberAdminActionsOnMemberList }, set: { NagramSettings.shared.memberAdminActionsOnMemberList = $0 }),
             .navigation(titleKey: "Nagram.MessageMenu", action: messageMenuAction),
             .toggle(titleKey: "Nagram.ConfirmUnpin", get: { NagramSettings.shared.confirmUnpin }, set: { NagramSettings.shared.confirmUnpin = $0 }),
+            // MARK: NEXTGRAM — Keep Nagram’s Premium check in the Messages category.
+            .toggleWithEnabled(titleKey: "Nagram.ConfirmStarsReaction", get: { isPremium() && NagramSettings.shared.confirmStarsReaction }, set: { if isPremium() { NagramSettings.shared.confirmStarsReaction = $0 } }, enabled: isPremium, enableInteractiveChanges: true),
         ]),
         NagramGroup(tab: .chat, headerKey: "Nagram.Section.Filtering", footerKey: "Nagram.RegexFilters.Main.Footer", rows: [
             // MARK: NEXTGRAM — Keep these Nagram controls in the native category.
@@ -1186,7 +1195,10 @@ func nagramSettingsPageController(context: AccountContext, deepLinkPath: String?
         })
         presentControllerImpl?(picker, nil)
     }
-    let groups = nagramGroups(hideCalls: {
+    var currentIsPremium = context.isPremium
+    let groups = nagramGroups(isPremium: {
+        return currentIsPremium
+    }, hideCalls: {
         return !currentShowCallsTab
     }, setHideCalls: { hidden in
         var bottomBarSettings = NagramSettings.shared.bottomBarSettings
@@ -1502,9 +1514,14 @@ func nagramSettingsPageController(context: AccountContext, deepLinkPath: String?
         nagramMaskSensitiveMediaSignal(),
         nagramSensitiveMediaBackendSignal()
     ))
+    let premiumSignal = context.engine.data.subscribe(TelegramEngine.EngineData.Item.Peer.Peer(id: context.account.peerId))
+    |> map { peer -> Bool in
+        return peer?.isPremium ?? false
+    }
+    |> distinctUntilChanged
     let signal = combineLatest(queue: .mainQueue(),
         context.sharedContext.presentationData,
-        combineLatest(updatePromise.get(), nagramCoreMLModelChanges(), detectionSettings.get(), nagramChatListRowLayoutSignal()),
+        combineLatest(updatePromise.get(), nagramCoreMLModelChanges(), detectionSettings.get(), nagramChatListRowLayoutSignal(), premiumSignal),
         contentSettingsConfigurationPromise.get(),
         context.sharedContext.accountManager.sharedData(keys: [ApplicationSpecificSharedDataKeys.callListSettings])
         |> map { sharedData -> Bool in
@@ -1520,7 +1537,8 @@ func nagramSettingsPageController(context: AccountContext, deepLinkPath: String?
         }
     )
     |> deliverOnMainQueue
-    |> map { presentationData, _, contentSettingsConfiguration, showCallsTab, folderTitles -> (ItemListControllerState, (ItemListNodeState, Any)) in
+    |> map { presentationData, triggers, contentSettingsConfiguration, showCallsTab, folderTitles -> (ItemListControllerState, (ItemListNodeState, Any)) in
+        currentIsPremium = triggers.4
         currentShowCallsTab = showCallsTab
         currentContentSettingsConfiguration = contentSettingsConfiguration
         let lang = presentationData.strings.baseLanguageCode
@@ -1590,16 +1608,22 @@ func nagramSettingsPageController(context: AccountContext, deepLinkPath: String?
 
             let footerStableId = stableId
             stableId += 1
-            if isCurrent, let footerKey = group.footerKey {
-                // MARK: NEXTGRAM — Preserve the sensitive media status on the Privacy page.
-                var footer = ngI18n(footerKey, lang)
-                if footerKey == "Nagram.MaskSensitiveMedia.Footer" {
+            if isCurrent {
+                // MARK: NEXTGRAM — Show Nagram's Premium hint beside each gated Star reaction control.
+                var footer = group.footerKey.map { ngI18n($0, lang) } ?? ""
+                if !currentIsPremium && (group.headerKey == "Nagram.Section.Channels" || group.headerKey == "Nagram.Section.MessageMenu") {
+                    if !footer.isEmpty { footer += "\n\n" }
+                    footer += ngI18n("Nagram.StarsReaction.PremiumRequired.Footer", lang)
+                }
+                if group.footerKey == "Nagram.MaskSensitiveMedia.Footer" {
                     footer = ngI18n("Nagram.MaskSensitiveMedia.ExperimentalNotice", lang) + "\n\n" + ngI18n(nagramSensitiveMediaFooterKey(), lang)
                     if NagramSettings.shared.maskSensitiveMedia, NagramSettings.shared.sensitiveMediaBackend == .coreML {
                         footer += "\n" + ngI18n("Nagram.MaskSensitiveMedia.Model.Requirements", lang)
                     }
                 }
-                entries.append(.footer(stableId: footerStableId, section: sectionId, text: footer))
+                if !footer.isEmpty {
+                    entries.append(.footer(stableId: footerStableId, section: sectionId, text: footer))
+                }
             }
         }
 

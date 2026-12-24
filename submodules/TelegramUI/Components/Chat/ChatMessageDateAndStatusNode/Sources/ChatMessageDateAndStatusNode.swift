@@ -993,7 +993,7 @@ public class ChatMessageDateAndStatusNode: ASDisplayNode {
                         )
                     }
                     
-                    if arguments.areStarReactionsEnabled && !hadStars && !mappedReactions.isEmpty {
+                    if arguments.areStarReactionsEnabled && !NagramSettings.shared.shouldHideChannelStarsReaction(isPremium: arguments.context.isPremium) && !hadStars && !mappedReactions.isEmpty { // MARK: NAGRAM
                         var centerAnimation: TelegramMediaFile?
                         let animationFileId: Int64? = nil
                         
