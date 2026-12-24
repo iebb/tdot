@@ -27,7 +27,7 @@ RELEASE_FILES = {"build-system/example-configuration/variables.bzl", "build-syst
 TOOLCHAIN_KEYS = {"xcode", "deploy_xcode", "bazel", "macos"}
 OWNED_ROOTS = (".github/", "ci/", "docs/", "scripts/", "build/", "build-input/", ".git/", ".jj/")
 MAX_CALLS = 40
-FREE_MODELS = ["poolside/laguna-s-2.1:free", "nvidia/nemotron-3-ultra-550b-a55b:free", "cohere/north-mini-code:free"]
+FREE_MODELS = ["z-ai/glm-5.3:free", "nvidia/nemotron-3-ultra-550b-a55b:free", "prime-intellect/intellect-4:free"]
 MAX_SOURCE_BYTES = 512_000_000
 MAX_FILE_BYTES = 64_000_000
 MARKER = re.compile(rb"(?m)^(?:<{7}|>{7}|\|{7})(?:[ \t]+[^\r\n]*)?\r?$")
@@ -656,28 +656,30 @@ def validate_changes(changes, modes=None, renames=None):
         old = Path(path).read_text(errors="replace")
         new = "" if value is None else value.decode("utf-8", errors="replace")
         if path == "Nagram/Settings/NagramSettings.swift":
-            # Nagram moved these literals into constants. Accept equivalent
-            # declarations only while the stored preference keys stay identical.
-            if 'autoShowMaskedContentKey = "nagram.skipSensitiveContentWarning"' in new:
-                new = new.replace("@NagramDefault(NagramSettings.autoShowMaskedContentKey,",
-                                  '@NagramDefault("nagram.skipSensitiveContentWarning",')
-            if 'chatListMessagePreviewStyleKey = "nagram.chatListMessagePreviewStyle"' in new:
-                new = new.replace("@NagramDefault(NagramSettings.chatListMessagePreviewStyleKey,",
-                                  '@NagramDefault("nagram.chatListMessagePreviewStyle",')
+            # Compare both snapshots by the persisted key, including the first
+            # update after a migration from literal keys to Swift constants.
             share_path = "Nagram/Settings/NagramShareFolderPreference.swift"
-            share = changes.get(share_path)
-            if share is None and share_path not in changes and Path(share_path).is_file() and not Path(share_path).is_symlink():
-                share = Path(share_path).read_bytes()
-            if share and b'static let key = "nagram.showFoldersInShareSheet"' in share:
-                new = new.replace("@NagramDefault(NagramShareFolderPreference.key,",
-                                  '@NagramDefault("nagram.showFoldersInShareSheet",')
-            keys = re.findall(r'@NagramDefault\([^\n]*', old)
+            share_file = Path(share_path)
+            old_share = share_file.read_bytes() if share_file.is_file() and not share_file.is_symlink() else b""
+
+            def preferences(source, share):
+                for key, literal in (("autoShowMaskedContentKey", "nagram.skipSensitiveContentWarning"),
+                                     ("chatListMessagePreviewStyleKey", "nagram.chatListMessagePreviewStyle")):
+                    if f'{key} = "{literal}"' in source:
+                        source = source.replace(f"@NagramDefault(NagramSettings.{key},", f'@NagramDefault("{literal}",')
+                if share and b'static let key = "nagram.showFoldersInShareSheet"' in share:
+                    source = source.replace("@NagramDefault(NagramShareFolderPreference.key,",
+                                            '@NagramDefault("nagram.showFoldersInShareSheet",')
+                return set(re.findall(r'@NagramDefault\([^\n]*', source))
+
+            keys = preferences(old, old_share)
+            proposed = preferences(new, changes.get(share_path, old_share))
             if ('legacyChatListCompactKey = "nagram.chatListCompact"' in new and
                     'chatListRowSizeKey = "nagram.chatListRowSize"' in new and
                     'return defaults.bool(forKey: Self.legacyChatListCompactKey) ? .compact : .standard' in new and
                     'NagramSettingsCloudSync.shared.set(newValue.rawValue, forKey: Self.chatListRowSizeKey)' in new):
-                keys = [key for key in keys if key != '@NagramDefault("nagram.chatListCompact", false)']
-            if any(key not in new for key in keys):
+                keys.discard('@NagramDefault("nagram.chatListCompact", false)')
+            if keys - proposed:
                 raise RuntimeError("An existing preference declaration changed; retry automatic resolution")
         if path.startswith("Nagram/SettingsUI/"):
             validate_settings_ui(path, old, new)

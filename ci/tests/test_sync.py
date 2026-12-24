@@ -388,6 +388,17 @@ searchKey = "ChatListCompact"'''
         with patch.object(sync.urllib.request, "urlopen", return_value=io.BytesIO(b"")):
             self.assertEqual(sync.api(sync.REPO, "/dispatches", {}), {})
 
+    def test_additions_after_preference_key_migrations(self):
+        path = "Nagram/Settings/NagramSettings.swift"
+        source = (Path(__file__).parents[2] / path).read_bytes()
+        added = source + b'\n@NagramDefault("nagram.newPreference", false)\n'
+        sync.validate_changes({path: added})
+        for key in (b'nagram.skipSensitiveContentWarning', b'nagram.chatListMessagePreviewStyle'):
+            with self.assertRaisesRegex(RuntimeError, "preference declaration"):
+                sync.validate_changes({path: added.replace(key, b'nagram.wrongKey')})
+        with self.assertRaisesRegex(RuntimeError, "preference declaration"):
+            sync.validate_changes({path: added, "Nagram/Settings/NagramShareFolderPreference.swift": b''})
+
     def test_changed_preference_and_settings_row_blocked(self):
         path = "Nagram/Settings/NagramSettings.swift"
         if Path(path).exists():
