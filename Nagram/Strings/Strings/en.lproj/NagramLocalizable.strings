@@ -608,6 +608,7 @@ With iCloud Keychain sync on, backups follow your other devices and appear on th
 "TDot.Settings.Automation.Summary" = "Inline bots, sessions and iCloud sync";
 "TDot.Settings.Advanced" = "Advanced";
 "TDot.Settings.Advanced.Summary" = "Network, links and experiments";
+"TDot.Settings.DeveloperHint" = "For developer tools, tap the Settings tab 10 times quickly, then choose Ayu in Debug Settings.";
 "TDot.Settings.Section.Personalize" = "Personalize";
 "TDot.Settings.Section.PrivacyAndProfile" = "Privacy & Profile";
 "TDot.Settings.Section.Tools" = "Tools";

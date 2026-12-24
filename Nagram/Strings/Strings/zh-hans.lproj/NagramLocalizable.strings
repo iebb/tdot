@@ -608,6 +608,7 @@
 "TDot.Settings.Automation.Summary" = "内联机器人、会话与 iCloud 同步";
 "TDot.Settings.Advanced" = "高级设置";
 "TDot.Settings.Advanced.Summary" = "网络、链接与实验功能";
+"TDot.Settings.DeveloperHint" = "如需使用开发者工具，请快速轻点“设置”标签 10 次，然后在“Debug Settings”中选择“Ayu”。";
 "TDot.Settings.Section.Personalize" = "个性化";
 "TDot.Settings.Section.PrivacyAndProfile" = "隐私与资料页";
 "TDot.Settings.Section.Tools" = "工具";

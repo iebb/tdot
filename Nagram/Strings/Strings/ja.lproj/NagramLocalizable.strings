@@ -608,6 +608,7 @@ iCloud キーチェーン同期を有効にすると、バックアップは他�
 "TDot.Settings.Automation.Summary" = "インラインボット・セッション・iCloud同期";
 "TDot.Settings.Advanced" = "詳細設定";
 "TDot.Settings.Advanced.Summary" = "通信・リンク・実験的機能";
+"TDot.Settings.DeveloperHint" = "開発者向けツールを開くには、「設定」タブをすばやく10回タップし、「Debug Settings」で「Ayu」を選びます。";
 "TDot.Settings.Section.Personalize" = "カスタマイズ";
 "TDot.Settings.Section.PrivacyAndProfile" = "プライバシーとプロフィール";
 "TDot.Settings.Section.Tools" = "ツール";

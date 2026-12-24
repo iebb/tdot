@@ -15,6 +15,10 @@ There is one client identity. Compatibility variants and other clients' API cred
 
 Builds use your own private API registration.
 
+## Developer settings
+
+After signing in, tap the **Settings** tab ten times quickly and choose **Ayu** in **Debug Settings**. This opens the same tools for every signed-in user. They include Ghost Mode, local message history and archives, secret chat screenshot settings, and local Premium UI experiments. Local Premium does not grant a Telegram subscription. [Feature details](docs/upstream-sync.md)
+
 ## Build and distribution
 
 GitHub Actions builds a signed arm64 App Store IPA with Share, Notification Content, Notification Service, Siri, Widget, and Broadcast Upload extensions, then uploads it to App Store Connect. See [CI setup](docs/tdot-ci.md) for signing requirements and [build notes](docs/build.md) for Bazel and Xcode details.

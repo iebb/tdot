@@ -83,11 +83,13 @@ enum TDotSettingsCategory: Int32, CaseIterable {
 private enum TDotSettingsCategoryEntry: ItemListNodeEntry {
     case header(Int32, String)
     case category(TDotSettingsCategory, String, String)
+    case developerHint(String)
 
     var section: ItemListSectionId {
         switch self {
         case let .header(section, _): return section
         case let .category(category, _, _): return category.section
+        case .developerHint: return TDotSettingsCategory.advanced.section
         }
     }
 
@@ -95,6 +97,7 @@ private enum TDotSettingsCategoryEntry: ItemListNodeEntry {
         switch self {
         case let .header(section, _): return 100 + section
         case let .category(category, _, _): return category.rawValue
+        case .developerHint: return 103
         }
     }
 
@@ -102,6 +105,7 @@ private enum TDotSettingsCategoryEntry: ItemListNodeEntry {
         switch self {
         case let .header(section, _): return [-1, 7, 11][Int(section)]
         case let .category(category, _, _): return category.rawValue * 2
+        case .developerHint: return Int32.max
         }
     }
 
@@ -114,6 +118,8 @@ private enum TDotSettingsCategoryEntry: ItemListNodeEntry {
         switch self {
         case let .header(section, title):
             return ItemListSectionHeaderItem(presentationData: presentationData, text: title, sectionId: section)
+        case let .developerHint(text):
+            return ItemListTextItem(presentationData: presentationData, text: .plain(text), sectionId: self.section)
         case let .category(category, title, summary):
             let attributedTitle = NSAttributedString(string: title, font: Font.regular(presentationData.fontSize.itemListBaseFontSize), textColor: presentationData.theme.list.itemPrimaryTextColor)
             return ItemListDisclosureItem(presentationData: presentationData, systemStyle: .glass, icon: category.icon(), title: title, attributedTitle: attributedTitle, label: summary, labelStyle: .multilineDetailText, sectionId: category.section, style: .blocks, action: {
@@ -137,6 +143,8 @@ func tdotSettingsCategoriesController(context: AccountContext) -> ViewController
                 entries.append(.category(category, ngI18n(category.titleKey, lang), ngI18n(category.summaryKey, lang)))
             }
         }
+        // MARK: NEXTGRAM — Document the shared Debug Settings gesture for all users.
+        entries.append(.developerHint(ngI18n("TDot.Settings.DeveloperHint", lang)))
         let open: (TDotSettingsCategory) -> Void = { openCategory?($0) }
         return (
             ItemListControllerState(presentationData: ItemListPresentationData(presentationData), title: .text("t."), leftNavigationButton: nil, rightNavigationButton: nil, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back)),
