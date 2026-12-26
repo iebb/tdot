@@ -820,6 +820,12 @@ final class ChatListV2ScreenComponent: Component {
                 ownCompletion?()
                 return
             }
+            // MARK: NAGRAM
+            self.page?.data.interactionHost.updateState { state in
+                var state = state
+                state.peerIdWithRevealedOptions = nil
+                return state
+            }
             if id == component.shared.selectedFolder {
                 self.scrollToTop()
                 ownCompletion?()
@@ -873,8 +879,9 @@ final class ChatListV2ScreenComponent: Component {
             }
             let order = component.shared.folders?.order ?? [.all]
             let previousId = component.shared.selectedFolder
-            let previousIndex = order.firstIndex(of: previousId) ?? 0
-            let index = order.firstIndex(of: id) ?? previousIndex
+            // MARK: NAGRAM — place hidden All Chats to the left of visible folders for slide direction.
+            let previousIndex = order.firstIndex(of: previousId) ?? (previousId == .all ? -1 : 0)
+            let index = order.firstIndex(of: id) ?? (id == .all ? -1 : previousIndex)
             let wasLoaded = self.pages[id] != nil
             guard let page = self.ensurePage(id) else {
                 return
@@ -1165,6 +1172,12 @@ final class ChatListV2ScreenComponent: Component {
             switch recognizer.state {
             case .began:
                 screen.dismissAllUndoControllers()
+                // MARK: NAGRAM
+                self.page?.data.interactionHost.updateState { state in
+                    var state = state
+                    state.peerIdWithRevealedOptions = nil
+                    return state
+                }
                 self.pagerFractionOffset = 0.0
                 let presentedFraction = self.page?.layer.presentation().flatMap { $0.frame.minX / size.width } ?? 0.0
                 if canOpenStoryCamera, !hasLiveStream, self.pagerFraction.isZero, abs(presentedFraction) <= 0.001 {
